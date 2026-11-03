@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""RAW intake + provenance manifest for INGEST (steps 1-3 of wiki/AGENTS.md).
+
+  scan    (default, dry-run) hash RAW files in intake/cache and classify them:
+          new | known | conflict (same filename, different hash) | blocked_zero_byte
+  scan --apply   append manifest rows for `new` files only. Conflicts are reported, never overwritten.
+  record  update a manifest row after conversion / summary creation.
+
+The manifest is append-only JSONL; the newest row per source_id wins.
+RAW files themselves are never modified, moved, or deleted.
+
+Usage:
+  python3 12-shared/scripts/raw_intake.py scan [PATH ...] [--apply] [--json]
+  python3 12-shared/scripts/raw_intake.py record --sha <sha256> [--converted P] [--summary P] [--status S]
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+from _operator_utils import markdown_table, read_text, rel, vault_root
+
+MANIFEST = Path("raw-sources/provenance/raw-local-manifest.jsonl")
+# Where the RAW binary lives, e.g. "local_macbook". The plugins pass OBSIDIAN_DEVICE_ID from their config.
+SOURCE_AVAILABILITY = os.environ.get("OBSIDIAN_SOURCE_AVAILABILITY") or f"local_{os.environ.get('OBSIDIAN_DEVICE_ID') or 'device'}"
+DEFAULT_DIRS = [Path("raw-sources/00 RAW INBOX"), Path("raw-sources/pdfs")]
+TYPES = {
+    ".pdf": "pdf", ".docx": "docx", ".doc": "docx", ".md": "note", ".txt": "note",
+    ".html": "article", ".htm": "article", ".epub": "book", ".mp4": "video", ".zip": "archive",
+}
+
+
+def now() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%dT%H:%M")
+
+
+def slugify(name: str) -> str:
+    s = re.sub(r"[^\w가-힣]+", "-", Path(name).stem.lower(), flags=re.UNICODE)
+    return re.sub(r"-{2,}", "-", s).strip("-") or "source"
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_manifest(root: Path) -> dict[str, dict]:
+    rows: dict[str, dict] = {}
+    for line in read_text(root / MANIFEST).splitlines():
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if item.get("source_id"):
+            rows[item["source_id"]] = item
+    return rows
+
+
+def append_rows(root: Path, rows: list[dict]) -> None:
+    path = root / MANIFEST
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def scan(root: Path, targets: list[Path]) -> list[dict]:
+    manifest = load_manifest(root)
+    by_name: dict[str, list[dict]] = {}
+    for row in manifest.values():
+        by_name.setdefault(row.get("source_filename", ""), []).append(row)
+    batch = dt.datetime.now().strftime("%Y%m%dT%H%M%S")
+    results = []
+    files: list[Path] = []
+    for t in targets:
+        t = t if t.is_absolute() else root / t
+        if t.is_file():
+            files.append(t)
+        elif t.is_dir():
+            files.extend(p for p in sorted(t.rglob("*")) if p.is_file() and not p.name.startswith("."))
+    for path in files:
+        size = path.stat().st_size
+        digest = sha256(path) if size else ""
+        source_id = f"sha256:{digest}" if digest else ""
+        slug = slugify(path.name)
+        if size == 0:
+            status = "blocked_zero_byte"
+        elif source_id in manifest:
+            status = "known"
+        elif any(r.get("sha256") != digest for r in by_name.get(path.name, [])):
+            status = "conflict"
+        else:
+            status = "new"
+        results.append({
+            "status": status,
+            "source_id": source_id,
+            "source_filename": path.name,
+            "source_type": TYPES.get(path.suffix.lower(), "unknown"),
+            "sha256": digest,
+            "size_bytes": size,
+            "local_cache_path": rel(path, root),
+            "source_availability": SOURCE_AVAILABILITY,
+            "archive_status": "blocked_zero_byte" if size == 0 else "local_verified",
+            "external_archive_uri": "",
+            "converted_path": f"raw-sources/converted/{slug}.md",
+            "wiki_summary_path": f"wiki/summaries/summary-{slug}.md",
+            "import_batch_id": batch,
+            "updated_at": now(),
+        })
+    return results
+
+
+def record(root: Path, sha: str, converted: str | None, summary: str | None, status: str | None) -> dict:
+    manifest = load_manifest(root)
+    key = sha if sha.startswith("sha256:") else f"sha256:{sha}"
+    if key not in manifest:
+        raise SystemExit(f"source not in manifest: {key}")
+    row = dict(manifest[key])
+    if converted:
+        row["converted_path"] = converted
+    if summary:
+        row["wiki_summary_path"] = summary
+    if status:
+        row["archive_status"] = status
+    row["updated_at"] = now()
+    append_rows(root, [row])
+    return row
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("scan")
+    s.add_argument("paths", nargs="*")
+    s.add_argument("--apply", action="store_true", help="append manifest rows for new files")
+    s.add_argument("--json", action="store_true")
+    r = sub.add_parser("record")
+    r.add_argument("--sha", required=True)
+    r.add_argument("--converted")
+    r.add_argument("--summary")
+    r.add_argument("--status")
+    args = ap.parse_args()
+    root = Path(args.vault).expanduser().resolve()
+
+    if args.cmd == "record":
+        print(json.dumps(record(root, args.sha, args.converted, args.summary, args.status), ensure_ascii=False, indent=2))
+        return 0
+
+    paths = [Path(p).expanduser() for p in getattr(args, "paths", [])] or DEFAULT_DIRS
+    results = scan(root, paths)
+    applied = []
+    if getattr(args, "apply", False):
+        applied = [{k: v for k, v in row.items() if k != "status"} for row in results if row["status"] == "new"]
+        append_rows(root, applied)
+    if getattr(args, "json", False):
+        print(json.dumps({"results": results, "applied": len(applied)}, ensure_ascii=False, indent=2))
+        return 0
+    print(f"# RAW intake — {'APPLY' if applied or getattr(args, 'apply', False) else 'dry-run'}\n")
+    if not results:
+        print("No RAW files found in: " + ", ".join(p.as_posix() for p in paths))
+        return 0
+    print(markdown_table(
+        ["status", "file", "type", "size", "sha256", "converted_path"],
+        [[x["status"], x["local_cache_path"], x["source_type"], x["size_bytes"], x["sha256"][:12], x["converted_path"]] for x in results],
+    ))
+    conflicts = [x for x in results if x["status"] in ("conflict", "blocked_zero_byte")]
+    if conflicts:
+        print("\n⚠ conflict/zero-byte files must NOT be ingested or overwritten. Report to the user; move to raw-sources/quarantine/ only with approval.")
+    if getattr(args, "apply", False):
+        print(f"\nmanifest: appended {len(applied)} row(s) → {MANIFEST.as_posix()}")
+    else:
+        print("\nDry-run. Re-run with --apply to record `new` files in the manifest.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

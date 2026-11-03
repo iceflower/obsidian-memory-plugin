@@ -1,0 +1,216 @@
+"use strict";
+
+// Shared helpers for the obsidian-memory Claude Code plugin.
+// Port of https://github.com/kkonstvol-lab/obsidian-memory (MIT) for Claude Code.
+
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const crypto = require("crypto");
+const { execFileSync } = require("child_process");
+
+// Host runtime. This core is shared by the Claude Code, Antigravity, Codex and Hermes plugins;
+// the Antigravity/Codex/Hermes wrappers set OBSIDIAN_RUNTIME before loading it.
+const RUNTIMES = {
+  claude: {
+    configDir: () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+    agentPrefix: "claude",
+    label: "Claude Code plugin (obsidian-memory)",
+    summaryHint: "`/obsidian-memory:session-summary`",
+  },
+  antigravity: {
+    configDir: () => path.join(os.homedir(), ".gemini"),
+    agentPrefix: "antigravity",
+    label: "Antigravity plugin (obsidian-memory)",
+    summaryHint: "the `session-summary` skill",
+  },
+  codex: {
+    configDir: () => process.env.CODEX_HOME || path.join(os.homedir(), ".codex"),
+    agentPrefix: "codex",
+    label: "Codex plugin (obsidian-memory)",
+    summaryHint: "the `obsidian-memory:session-summary` skill",
+  },
+  hermes: {
+    configDir: () => process.env.HERMES_HOME || path.join(os.homedir(), ".hermes"),
+    agentPrefix: "hermes",
+    label: "Hermes Agent plugin (obsidian-memory)",
+    summaryHint: "the `obsidian-memory:session-summary` skill",
+  },
+};
+const RUNTIME_NAME = RUNTIMES[process.env.OBSIDIAN_RUNTIME] ? process.env.OBSIDIAN_RUNTIME : "claude";
+const RUNTIME = RUNTIMES[RUNTIME_NAME];
+
+// Config file: $OBSIDIAN_MEMORY_CONFIG > <runtime config dir>/obsidian-memory.json
+// (Claude: ${CLAUDE_CONFIG_DIR:-~/.claude}, Antigravity: ~/.gemini, Codex: ${CODEX_HOME:-~/.codex}, Hermes: ${HERMES_HOME:-~/.hermes})
+const CONFIG_FILE = process.env.OBSIDIAN_MEMORY_CONFIG || path.join(RUNTIME.configDir(), "obsidian-memory.json");
+
+// The memory CLI the agent should call (the Antigravity/Codex wrappers set OBSIDIAN_CLI to themselves).
+const CLI_PATH = process.env.OBSIDIAN_CLI || path.join(__dirname, "memory.js");
+
+// "MacBook-Pro.local" → "macbook-pro"
+function hostSlug() {
+  return (
+    os
+      .hostname()
+      .replace(/\.(local|lan|home)$/i, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "device"
+  );
+}
+
+// The OS "Documents" folder, honoring XDG user dirs on Linux (e.g. ~/문서 on a Korean locale).
+function documentsDir() {
+  if (process.env.XDG_DOCUMENTS_DIR) return expandHome(process.env.XDG_DOCUMENTS_DIR.replace(/^\$HOME/, "~"));
+  try {
+    const dirs = fs.readFileSync(path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config"), "user-dirs.dirs"), "utf8");
+    const m = dirs.match(/^XDG_DOCUMENTS_DIR="?([^"\n]+)"?/m);
+    if (m) return expandHome(m[1].replace(/^\$HOME/, "~"));
+  } catch {}
+  return path.join(os.homedir(), "Documents");
+}
+
+const DEFAULT_VAULT = path.join(documentsDir(), "agent-memory");
+
+function expandHome(p) {
+  return String(p || "").replace(/^~(?=$|\/)/, os.homedir());
+}
+
+function parseJson(raw, fallback = {}) {
+  try {
+    return raw && raw.trim() ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function readStdin() {
+  try {
+    return fs.readFileSync(0, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function readSafe(filePath, maxChars = Infinity) {
+  try {
+    if (!filePath || !fs.existsSync(filePath)) return "";
+    const text = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+    return text.length > maxChars ? `${text.slice(0, maxChars)}\n...[truncated]` : text;
+  } catch {
+    return "";
+  }
+}
+
+// Priority: env (OBSIDIAN_*) > plugin userConfig (CLAUDE_PLUGIN_OPTION_*) > config file > defaults.
+// Every machine-specific value lives here, never in skills/docs.
+function loadSettings() {
+  const file = parseJson(readSafe(CONFIG_FILE));
+  const env = process.env;
+  const pick = (envKeys, fileKey, fallback) => {
+    for (const k of envKeys) if (env[k]) return env[k];
+    return file[fileKey] !== undefined && file[fileKey] !== "" ? file[fileKey] : fallback;
+  };
+  const vaultPath = path.resolve(expandHome(pick(["OBSIDIAN_VAULT_PATH", "CLAUDE_PLUGIN_OPTION_VAULT_PATH"], "vaultPath", DEFAULT_VAULT)));
+  const deviceId = String(pick(["OBSIDIAN_DEVICE_ID"], "deviceId", hostSlug()));
+  const agentId = String(pick(["OBSIDIAN_AGENT_ID", "CLAUDE_PLUGIN_OPTION_AGENT_ID"], "agentId", `${RUNTIME.agentPrefix}-${deviceId}`));
+  const sharedName = String(pick(["OBSIDIAN_SHARED_ROOT"], "sharedRoot", "12-shared"));
+  const privateName = String(pick(["OBSIDIAN_PRIVATE_ROOT"], "privateRoot", `12-${agentId}`));
+  return {
+    runtimeName: RUNTIME_NAME,
+    runtime: RUNTIME.label,
+    summaryHint: RUNTIME.summaryHint,
+    cli: CLI_PATH,
+    configFile: CONFIG_FILE,
+    vaultPath,
+    agentId,
+    deviceId,
+    language: String(pick(["OBSIDIAN_LANGUAGE"], "language", "English")),
+    python: String(pick(["OBSIDIAN_PYTHON"], "python", process.platform === "win32" ? "python" : "python3")),
+    sharedName,
+    privateName,
+    sharedRoot: path.join(vaultPath, sharedName),
+    privateRoot: path.join(vaultPath, privateName),
+    draftRoot: path.join(vaultPath, privateName, "session-drafts"),
+    maxContextChars: Number(pick(["OBSIDIAN_CONTEXT_MAX_CHARS"], "maxContextChars", 14000)),
+    vaultExists: fs.existsSync(vaultPath),
+  };
+}
+
+// Env passed to the vault's Python tools so they record the right agent/device.
+function toolEnv(S) {
+  return {
+    ...process.env,
+    OBSIDIAN_AGENT_ID: S.agentId,
+    OBSIDIAN_PRIVATE_ROOT: S.privateName,
+    OBSIDIAN_DEVICE_ID: S.deviceId,
+    PYTHONDONTWRITEBYTECODE: "1",
+  };
+}
+
+function today() {
+  // Local date (YYYY-MM-DD), not UTC, so entries match the user's calendar.
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function shortHash(...parts) {
+  return crypto.createHash("sha1").update(parts.join("␟")).digest("hex").slice(0, 10);
+}
+
+function gitValue(cwd, args) {
+  try {
+    return execFileSync("git", ["-C", cwd, ...args], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 2000,
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function repoInfo(cwd) {
+  const root = gitValue(cwd, ["rev-parse", "--show-toplevel"]);
+  if (!root) return { cwd, gitRoot: "", branch: "", remote: "", needles: [path.basename(cwd || "")].filter(Boolean) };
+  const branch = gitValue(root, ["branch", "--show-current"]);
+  const remote = gitValue(root, ["remote", "get-url", "origin"]);
+  const remoteSlug = remote
+    .replace(/^git@[^:]+:/, "")
+    .replace(/^https?:\/\/[^/]+\//, "")
+    .replace(/\.git$/, "");
+  return { cwd, gitRoot: root, branch, remote, needles: [path.basename(root), remoteSlug].filter(Boolean) };
+}
+
+// Is `target` inside `dir` (or equal to it)?
+function isInside(target, dir) {
+  const rel = path.relative(path.resolve(dir), path.resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function ensureFile(filePath, initial) {
+  if (fs.existsSync(filePath)) return false;
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, initial, "utf8");
+  return true;
+}
+
+module.exports = {
+  CLI_PATH,
+  CONFIG_FILE,
+  DEFAULT_VAULT,
+  documentsDir,
+  hostSlug,
+  toolEnv,
+  ensureFile,
+  expandHome,
+  isInside,
+  loadSettings,
+  parseJson,
+  readSafe,
+  readStdin,
+  repoInfo,
+  shortHash,
+  today,
+};

@@ -1,0 +1,47 @@
+---
+description: Operate the Obsidian vault LLM Wiki — INGEST / QUERY / LINT / GRAPH review
+---
+
+Request: $ARGUMENTS
+(If empty, ask in one sentence what to do — ingest / query / lint / graph review.)
+
+> The agent is the operator. Obsidian is the IDE. The wiki is the codebase.
+
+**First `memory_read` path `wiki/AGENTS.md`** — the canonical source of page types, frontmatter, and rules (shared by every agent using this vault). This command only covers how to run it in OpenCode.
+Check the vault path and other settings via `memory_configure`. Create/edit files directly at the vault absolute path with OpenCode edit tools.
+Never use another agent's memory CLI such as the Claude Code plugin's memory.js (it records under that agent's id).
+
+## INGEST — add a source
+1. Copy the original into `raw-sources/00 RAW INBOX/` (for web articles, treat a markdown file of the body as the RAW). If web search returns nothing or a page is blocked, follow AGENTS.md → INGEST → *Web sources* (public routes only; no paywall/bot-challenge bypass).
+2. `memory_raw_intake` → apply=true only for `new`. **Never ingest conflict / blocked_zero_byte — report them.**
+3. Convert: `raw-sources/converted/{slug}.md` (use the intake result's converted_path as the slug). For PDFs, extract text with `pdftotext` etc. and add frontmatter (`title`, `source_type`, `source_sha256`, `source_local_cache`). Never modify RAW originals.
+4. Read the converted file **to the end**, then write `wiki/summaries/summary-{slug}.md` following `templates/wiki-summary.md` — `source_file: "[[raw-sources/converted/{slug}]]"` and `source_sha256` are required.
+5. Create/update entity (2+ sources or strategic importance), concept, and domain MOCs. If a page exists, update it instead of creating a new one and refresh `updated:`.
+6. Add a row to the matching table in `wiki/index.md` → `memory_raw_record` (sha, converted, summary).
+7. At the top of `wiki/log.md` (above INIT): `## YYYY-MM-DD — INGEST | <source title>` + list of created/modified files.
+8. Run `memory_wiki_lint` to check the newly created pages for broken links or missing index entries.
+
+When ingesting multiple sources at once, finish one completely first to lock the format, then proceed with the rest.
+
+## QUERY — answer with the wiki
+1. `memory_read` `wiki/index.md` → `memory_search "<keyword>"` (and `raw-sources/converted/` if needed) → read the key pages.
+2. If more candidates are needed, run `memory_graph` then `memory_retrieve "<question>"`. Candidates are not evidence — always read the actual source pages.
+3. End the answer with an **Evidence** section: list the pages used as `[[wikilinks]]`.
+4. If 3+ sources were woven together or the question recurs, **propose** creating `wiki/synthesis/synthesis-{topic}.md` (create + index + log only after approval).
+5. If the wiki lacks the content, say so. When filling in with general knowledge, clearly distinguish it from wiki evidence.
+6. Write vault entries and respond to the user in the configured language (`Language:` line of the memory context).
+7. If search missed a page that turned out to answer the question, propose recording it: `memory_op` name=retrieval_eval args="record-miss --query … --expected-path <page> --reason …" (dry-run; `--apply` with `MEMORY_OPERATOR_APPROVED=1` after approval).
+
+## LINT — check
+`memory_wiki_lint` (read-only; json, staleDays) for structure, `memory_op` name=wiki_review for semantic-review candidates. Summarize and report the results; agree on the scope with the user before fixing anything directly. Record meaningful LINT runs and fixes in `wiki/log.md` as a `LINT` entry.
+
+## GRAPH — review link suggestions
+1. `memory_graph` → `memory_read` `12-shared/graph/graphify-out/GRAPH_READY.md`.
+2. Review each item with the user: accepted → edit the wiki directly to add the link. Rejected → append to `12-shared/graph/review-state.jsonl`:
+   `{"id":"gq-…","status":"skipped","reason":"…","source":"<agentId>","date":"YYYY-MM-DD"}` (use `accepted` for accepted).
+3. graphify-out is derived output. Never cite it as canonical.
+
+## Safety rules
+- Never overwrite RAW files (`raw-sources/pdfs`, `00 RAW INBOX`) — permission policy requires confirmation.
+- Synthesis and bulk changes require user approval.
+- Do not create a wiki in any other vault or notes folder. Use only the configured vault.

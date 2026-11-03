@@ -1,0 +1,115 @@
+---
+title: "Vault Operator Schema"
+type: domain
+created: {{date}}
+updated: {{date}}
+status: active
+confidence: high
+tags:
+  - wiki
+  - system
+---
+
+Vault operating rules to read before wiki work (INGEST / QUERY / LINT / graph / operator). Every agent using this vault (Claude Code, OpenCode, etc., each with its own `12-<agentId>/`) follows them.
+(upstream: kkonstvol-lab/obsidian-memory `assets/vault-CLAUDE.md`, MIT · pattern: Andrej Karpathy's LLM Wiki — X post 2026-04-02, gist `llm-wiki.md` 2026-04-04)
+
+## Layers
+
+| Layer | Path | Content |
+|---|---|---|
+| Wiki | `wiki/` | Source-based knowledge (summaries / entities / concepts / synthesis / domains) |
+| Converted & provenance | `raw-sources/converted/`, `raw-sources/provenance/` | Markdown converted from sources, manifest — tracked in Git |
+| RAW cache | `raw-sources/pdfs/`, `raw-sources/00 RAW INBOX/`, `raw-sources/quarantine/` | Original binaries — local only |
+| Memory | `12-shared/`, `12-{agent}/` | Agent operating context (not knowledge) |
+| Tools | `12-shared/scripts/`, `12-shared/graph/` | Shared operator / graph scripts (Python 3, no external packages) |
+
+The wiki is "what we know + evidence"; memory is "how we work". Do not duplicate content between them.
+
+## Page types
+
+| type | Folder | Filename | Purpose |
+|---|---|---|---|
+| summary | `wiki/summaries/` | `summary-{slug}.md` | Summary of one source |
+| entity | `wiki/entities/` | `{name}.md` | Person, company, tool, product (only if in 2+ sources or strategically important) |
+| concept | `wiki/concepts/` | `{name}.md` | Method, framework, idea |
+| synthesis | `wiki/synthesis/` | `synthesis-{topic}.md` | Answer/analysis combining sources (create after user approval) |
+| domain | `wiki/domains/` | `domain-{name}.md` | Map of Content |
+
+Templates: `templates/wiki-*.md` (optional: `drawer.md`, `wing-project.md`, `wing-person.md`).
+
+## Required frontmatter
+
+```yaml
+---
+title: "Page title"
+type: summary | entity | concept | synthesis | domain
+created: YYYY-MM-DD
+updated: YYYY-MM-DDTHH:MM
+domain: []
+status: active | draft | stale
+confidence: high | medium | low
+tags: [wiki, wiki/summary]
+---
+```
+
+Summaries also fill provenance fields such as `source_file: "[[raw-sources/converted/{slug}]]"`, `source_type`, `source_sha256`, `source_size_bytes`, `source_local_cache`.
+
+## INGEST
+
+1. Put the RAW file in `raw-sources/00 RAW INBOX/` (or `pdfs/`).
+2. `python3 12-shared/scripts/raw_intake.py scan` → check status (new / known / conflict / blocked_zero_byte).
+3. Record only `new` into the manifest (`raw-sources/provenance/raw-local-manifest.jsonl`) with `scan --apply`. **Do not ingest conflict or zero-byte; report them to the user.**
+4. Convert the source to `raw-sources/converted/{slug}.md` and add source frontmatter.
+5. **Actually read** the converted file, then write `wiki/summaries/summary-{slug}.md`.
+6. Create/update entities / concepts only when needed; update the related domain MOC.
+7. Update `wiki/index.md` → `raw_intake.py record --sha <hash> --converted ... --summary ...`.
+8. Add `## YYYY-MM-DD — INGEST | <source>` at the top of `wiki/log.md`.
+
+### Web sources (when the built-in web search returns nothing or a page is blocked)
+
+Use public routes only, and record the route in the RAW frontmatter (`access_routes`):
+- Discovery: Google News RSS `https://news.google.com/rss/search?q=<terms>&hl=en-US&gl=US&ceid=US:en` (resolve `news.google.com/rss/articles/<id>` redirects to the publisher URL) · HN Algolia `https://hn.algolia.com/api/v1/search?query=<terms>&tags=story`.
+- Blocked publisher page (403): Internet Archive `https://archive.org/wayback/available?url=<url>` → fetch `http://web.archive.org/web/<timestamp>id_/<url>` with `curl --compressed`; or a syndicated copy of the same wire story.
+- X/Twitter posts: public mirror API `https://api.fxtwitter.com/<user>/status/<id>` (full text and counts).
+- Primary sources first (company blog, author's own post) to confirm press claims.
+- Do **not** bypass bot challenges, logins, or paywalls (no paywall-removal services). If only a headline is reachable, say "headline only" in the summary and keep the claim unverified.
+
+## QUERY
+
+1. Read `wiki/index.md` → 2. search the wiki and, if needed, `raw-sources/converted/` → 3. read the strongest evidence pages
+4. Answer + **evidence section** (pages used, as `[[wikilink]]`)
+   If search/retrieve missed a page that turned out to answer the question, record the miss so search upgrades are decided from data: `retrieval_eval.py record-miss --query ... --expected-path ... --reason ...` (dry-run; `--apply` with `MEMORY_OPERATOR_APPROVED=1` after user approval).
+5. If combining 3+ sources or the question will recur, only **propose** a synthesis page (create after approval).
+6. (Optional) `python3 12-shared/graph/hybrid_retrieval.py "<question>"` gives extra candidates — candidates, not evidence.
+
+## LINT
+
+`python3 12-shared/scripts/wiki_lint.py` (read-only): broken links, orphan pages, missing frontmatter, stale pages, converted files without summaries, missing index rows, duplicate entities, provenance gaps.
+Make fixes deliberately by hand, and record meaningful LINT runs in `wiki/log.md`.
+
+`python3 12-shared/scripts/wiki_review.py` (read-only) lists **semantic-review candidates** for the LLM to judge: pages older than a summary that links to them (newer evidence may contradict them), oversized pages, concept/synthesis pages without a limits/counter-view section, new entity/concept/synthesis pages with fewer than 2 content links. Candidates, not findings — read the pages, then edit (bump `updated:`) or, if the newer sources change nothing, add `reviewed: YYYY-MM-DD` instead of bumping `updated:`.
+
+## Graph (Graphify style, derived output)
+
+```bash
+cd 12-shared/graph && python3 extract_vault.py && python3 suggest_wikilinks.py
+```
+Output goes to `12-shared/graph/graphify-out/` (safe to delete and regenerate). `GRAPH_READY.md` is a **review queue**, not canonical. Add links only after review; append rejected suggestions to `review-state.jsonl` as `skipped`. The scripts never modify `wiki/` or `raw-sources/`.
+
+## Operator tools (read-only advisory)
+
+`12-shared/scripts/` — `bridge_health.py --status` (gaps between layers), `lesson_lint.py`·`lesson_review_board.py` (corrections→lessons), `decision_review_board.py` (decision candidates), `retrieval_eval.py query --query ...` (retrieval quality), `branch_close_pack.py`·`release_status.py` (close/release checks), `operation_registry.py` (command registry).
+Run agent-specific scripts with `OBSIDIAN_AGENT_ID=<your agentId>`. Writes that need `--apply` or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
+
+## Rules
+
+1. Write all wiki content in {{language}} (this vault's primary language; set at setup from each agent's `language` config). These instructions are in English only to save tokens.
+2. The filename is the title, so do not add an H1 equal to the filename.
+3. Internal wiki links use `[[wikilink]]`. External URLs go in provenance fields.
+4. Every canonical page must be reachable from the index, a domain MOC, or a related page.
+5. Bump `updated:` on pages you edit.
+6. Never edit or overwrite RAW binaries. Same name with a different hash → quarantine/report.
+7. Do not mix in other agents' private memory.
+8. Do not write just because you read — write only when it improves findability, traceability, or safety.
+9. Governance: concept and synthesis pages carry a limits / counter-view section (what argues against this, where it fails). A new entity/concept/synthesis page links to at least 2 existing content pages (domain MOCs and index don't count). When a newer source contradicts a page, record both claims with dates and sources instead of silently overwriting.
+10. Page size: keep entity/concept pages as digests. Past ~12,000 characters or ~25 bullets in one section, move dated detail into summaries or sub-pages and link them.

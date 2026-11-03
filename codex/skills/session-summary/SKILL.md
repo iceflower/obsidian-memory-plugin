@@ -1,0 +1,21 @@
+---
+name: session-summary
+description: Review autosaved session drafts (12-<agentId>/session-drafts/, status draft) and the current conversation, and promote them into canonical memory (memory_active, memory_decisions, memory_corrections). Use for "세션 정리", "메모리 정리", "session summary", "초안 정리", or when wrapping up long work.
+---
+
+# Session Summary — promote drafts to canonical memory
+
+Scope: what the user asked for — `current` (this conversation), `drafts`, or `all` (default = current conversation + unreviewed drafts)
+
+1. Get the unreviewed drafts with `node "<plugin>/scripts/memory.js" status` and `drafts`.
+2. Read each draft (and the current conversation if `current`) and extract only:
+   - **Meaningful finished work** → `done "<what/where/output location>"`
+   - **Ongoing work, next actions** → edit Current Focus/Blockers in memory_active
+   - **Durable decisions, user preferences** → `decision` (`--by user` if the user said it)
+   - **My process mistakes** → `correction`
+   - Improvement ideas → `backlog`
+   Skip anything already in memory (check with `search`). Trivial sessions (one or two questions) promote nothing. Write entries in the configured language (`Language:` line of the session-start context).
+3. The draft's `transcript:` frontmatter points at the original transcript; read parts of it only when needed.
+4. Set processed drafts' frontmatter to `status: reviewed` and add `reviewed: YYYY-MM-DD`. Suggest deleting reviewed drafts older than 30 days to the user (do not delete them yourself).
+5. If Recently Done in memory_active.md exceeds 15 lines, prune old lines.
+6. Finally, report the promoted items briefly, grouped by file.

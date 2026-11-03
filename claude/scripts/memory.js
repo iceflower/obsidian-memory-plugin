@@ -1,0 +1,357 @@
+#!/usr/bin/env node
+"use strict";
+
+// obsidian-memory CLI — safe, format-preserving writes into the Obsidian memory vault.
+//
+//   node memory.js status
+//   node memory.js init
+//   node memory.js done "<text>"                       # memory_active.md → Recently Done
+//   node memory.js focus "<text>"                      # memory_active.md → Current Focus (append)
+//   node memory.js decision "<text>" [--by user|agent|source]
+//   node memory.js correction --title T --error E --context C --cause R --fix F
+//   node memory.js backlog "<idea>" [--impact H|M|L] [--effort H|M|L] [--source user|session]
+//   node memory.js search "<regex>" [--all]           # --all also searches other agents' private roots
+//   node memory.js drafts                              # list unreviewed session drafts
+//   node memory.js context [--cwd DIR]                 # print the SessionStart context block
+//   --- wiki / graph / operator (vault tools in 12-shared/) ---
+//   node memory.js setup [--apply] [--update-tools]   # install wiki/raw-sources/templates + shared tools
+//   node memory.js lint [--json] [--stale-days N]     # wiki LINT (read-only)
+//   node memory.js intake [PATH ...] [--apply]        # RAW intake → provenance manifest (dry-run default)
+//   node memory.js record --sha H [--converted P] [--summary P]   # update manifest after INGEST
+//   node memory.js graph                              # rebuild derived graph + GRAPH_READY review queue
+//   node memory.js retrieve "<query>"                 # graph/hybrid retrieval candidates (advisory)
+//   node memory.js op <name> [args...]                # run operator script (bridge_health, lesson_lint, ...)
+
+const fs = require("fs");
+const path = require("path");
+const { execFileSync } = require("child_process");
+const { ensureFile, isInside, loadSettings, readSafe, today, toolEnv } = require("./lib");
+
+const S = loadSettings();
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) flags[key] = true;
+      else {
+        flags[key] = next;
+        i += 1;
+      }
+    } else positional.push(a);
+  }
+  return { positional, flags };
+}
+
+function fail(msg) {
+  process.stderr.write(`obsidian-memory: ${msg}\n`);
+  process.exit(1);
+}
+
+function requireVault() {
+  if (!S.vaultExists) fail(`vault not found: ${S.vaultPath}`);
+}
+
+// --- templates (no H1: the vault uses the filename as the title) ---
+
+const T = {
+  active: () =>
+    `---\nupdated: ${today()}\ntype: memory-active\nagent: ${S.agentId}\n---\n\n## Current Focus\n- none\n\n## Blockers\n- none\n\n## Recently Done\n`,
+  corrections: () =>
+    `---\ntype: memory-corrections\nagent: ${S.agentId}\n---\n\nPrepend-only log of logic/process mistakes (newest first). Not for style preferences.\n\n<!-- entries below -->\n`,
+  backlog: () =>
+    `---\ntype: memory-backlog\nagent: ${S.agentId}\n---\n\n## Active\n\n## In Progress\n\n## Done\n`,
+  decisions: () => `---\ntype: memory-decisions\nupdated: ${today()}\n---\n\nAppend-only log of durable decisions.\n\n`,
+};
+
+const P = {
+  active: () => path.join(S.privateRoot, "memory_active.md"),
+  corrections: () => path.join(S.privateRoot, "memory_corrections.md"),
+  backlog: () => path.join(S.privateRoot, "memory_improvements_backlog.md"),
+  decisions: () => path.join(S.sharedRoot, "memory_decisions.md"),
+};
+
+function init() {
+  requireVault();
+  const created = [];
+  for (const key of ["active", "corrections", "backlog", "decisions"]) {
+    if (ensureFile(P[key](), T[key]())) created.push(path.relative(S.vaultPath, P[key]()));
+  }
+  fs.mkdirSync(S.draftRoot, { recursive: true });
+  return created;
+}
+
+function oneLine(text) {
+  return String(text || "").replace(/\s*\n\s*/g, " ").trim();
+}
+
+function bumpUpdated(md) {
+  if (/^---\n[\s\S]*?\n---/.test(md) && /^updated:.*$/m.test(md)) {
+    return md.replace(/^updated:.*$/m, `updated: ${today()}`);
+  }
+  return md;
+}
+
+// Insert `line` at the end of the `## heading` section (before the next ## or EOF).
+function appendToSection(md, heading, line) {
+  const lines = md.split("\n");
+  const start = lines.findIndex((l) => l.trim().toLowerCase() === `## ${heading}`.toLowerCase());
+  if (start === -1) {
+    return `${md.replace(/\s*$/, "")}\n\n## ${heading}\n${line}\n`;
+  }
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  // drop placeholder "- none" and trailing blanks inside the section
+  let body = lines.slice(start + 1, end).filter((l) => l.trim() !== "- none");
+  while (body.length && !body[body.length - 1].trim()) body.pop();
+  body.push(line);
+  const after = lines.slice(end);
+  return [...lines.slice(0, start + 1), ...body, ...(after.length ? ["", ...after] : [""])].join("\n");
+}
+
+function writeActive(heading, text) {
+  init();
+  const file = P.active();
+  const line = heading === "Recently Done" ? `- ${today()}: ${oneLine(text)}` : `- ${oneLine(text)}`;
+  fs.writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), heading, line)), "utf8");
+  return `${path.relative(S.vaultPath, file)} [${heading}] ← ${line}`;
+}
+
+function decision(text, by) {
+  init();
+  const attribution = ["user", "agent", "source"].includes(by) ? by : "agent";
+  const body = oneLine(text).replace(/\s*\.?$/, ".");
+  const line = `- ${today()}: ${body} Attribution: ${attribution} (${S.agentId}). Status: active.`;
+  const file = P.decisions();
+  const current = readSafe(file);
+  fs.writeFileSync(file, `${bumpUpdated(current)}${current.endsWith("\n") ? "" : "\n"}${line}\n`, "utf8");
+  return `${path.relative(S.vaultPath, file)} ← ${line}`;
+}
+
+function correction(f) {
+  if (!f.title || !f.error || !f.fix) fail("correction needs --title, --error and --fix (plus optional --context, --cause)");
+  init();
+  const entry = [
+    `## ${today()} — ${oneLine(f.title)}`,
+    `- Error: ${oneLine(f.error)}`,
+    `- Context: ${oneLine(f.context || "-")}`,
+    `- Root cause: ${oneLine(f.cause || "-")}`,
+    `- Fix: ${oneLine(f.fix)}`,
+    "",
+  ].join("\n");
+  const file = P.corrections();
+  const md = readSafe(file);
+  const marker = "<!-- entries below -->\n";
+  let next;
+  if (md.includes(marker)) next = md.replace(marker, `${marker}\n${entry}`);
+  else {
+    const idx = md.search(/^##\s+/m);
+    next = idx === -1 ? `${md.replace(/\s*$/, "")}\n\n${entry}` : `${md.slice(0, idx)}${entry}\n${md.slice(idx)}`;
+  }
+  fs.writeFileSync(file, next, "utf8");
+  return `${path.relative(S.vaultPath, file)} ← prepended "${oneLine(f.title)}"`;
+}
+
+function backlog(text, f) {
+  init();
+  const imp = f.impact || "M";
+  const eff = f.effort || "M";
+  const src = f.source || "session";
+  const line = `- [ ] ${oneLine(text)} — Impact: ${imp} | Effort: ${eff} | Source: ${src} | Added: ${today()}`;
+  const file = P.backlog();
+  fs.writeFileSync(file, appendToSection(readSafe(file), "Active", line), "utf8");
+  return `${path.relative(S.vaultPath, file)} [Active] ← ${line}`;
+}
+
+function otherPrivateRoots() {
+  try {
+    return fs
+      .readdirSync(S.vaultPath, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^12-/.test(d.name) && d.name !== S.sharedName && d.name !== S.privateName)
+      .map((d) => d.name);
+  } catch {
+    return [];
+  }
+}
+
+function search(query, all) {
+  requireVault();
+  if (!query) fail("search needs a query");
+  const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash"];
+  if (!all) for (const d of otherPrivateRoots()) exclude.push(`--exclude-dir=${d}`);
+  try {
+    return execFileSync("grep", ["-rniE", "--include=*.md", ...exclude, query, "."], {
+      cwd: S.vaultPath,
+      encoding: "utf8",
+      maxBuffer: 8 * 1024 * 1024,
+    })
+      .split("\n")
+      .filter(Boolean)
+      .slice(0, 200)
+      .map((l) => (l.length > 400 ? `${l.slice(0, 400)}…` : l))
+      .join("\n");
+  } catch (e) {
+    if (e.status === 1) return "(no matches)";
+    throw e;
+  }
+}
+
+function listDrafts() {
+  try {
+    return fs
+      .readdirSync(S.draftRoot)
+      .filter((f) => f.endsWith(".md"))
+      .filter((f) => /^status:\s*draft\s*$/m.test(readSafe(path.join(S.draftRoot, f), 2000)))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+// --- vault tools (Python, installed into 12-shared/ by `setup`) ---
+
+const OPS = [
+  "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
+  "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
+  "wiki_lint", "raw_intake", "wiki_review",
+];
+
+function py(script, args, cwd) {
+  const full = path.join(S.vaultPath, script);
+  if (!fs.existsSync(full)) fail(`${script} not installed — run: node memory.js setup --apply`);
+  try {
+    return execFileSync(S.python, [full, ...args], {
+      cwd: cwd || S.vaultPath,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      env: toolEnv(S),
+    }).trimEnd();
+  } catch (e) {
+    return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim();
+  }
+}
+
+function passthroughArgs() {
+  // everything after the subcommand, verbatim (flags included)
+  return process.argv.slice(3);
+}
+
+function status() {
+  const lines = [
+    `config:       ${S.configFile}`,
+    `vault:        ${S.vaultPath}${S.vaultExists ? "" : "  (MISSING)"}`,
+    `agent_id:     ${S.agentId}`,
+    `device_id:    ${S.deviceId}`,
+    `language:     ${S.language}`,
+    `python:       ${S.python}`,
+    `private_root: ${S.privateRoot}`,
+    `shared_root:  ${S.sharedRoot}`,
+    `drafts:       ${listDrafts().length} unreviewed in ${path.relative(S.vaultPath, S.draftRoot)}/`,
+    `other agents: ${otherPrivateRoots().join(", ") || "(none)"}  — private, do not read/write without explicit request`,
+  ];
+  for (const key of ["active", "corrections", "backlog", "decisions"]) {
+    lines.push(`${key.padEnd(13)} ${fs.existsSync(P[key]()) ? "ok" : "missing"}  ${path.relative(S.vaultPath, P[key]())}`);
+  }
+  return lines.join("\n");
+}
+
+function main() {
+  const [cmd, ...rest] = process.argv.slice(2);
+  const { positional, flags } = parseArgs(rest);
+  const text = positional.join(" ");
+  let out;
+  switch (cmd) {
+    case "status":
+      out = status();
+      break;
+    case "init": {
+      const created = init();
+      out = created.length ? `created:\n${created.map((c) => `  ${c}`).join("\n")}` : "already initialized";
+      break;
+    }
+    case "done":
+      if (!text) fail("done needs text");
+      out = writeActive("Recently Done", text);
+      break;
+    case "focus":
+      if (!text) fail("focus needs text");
+      out = writeActive("Current Focus", text);
+      break;
+    case "decision":
+      if (!text) fail("decision needs text");
+      out = decision(text, flags.by);
+      break;
+    case "correction":
+      out = correction(flags);
+      break;
+    case "backlog":
+      if (!text) fail("backlog needs text");
+      out = backlog(text, flags);
+      break;
+    case "search":
+      out = search(text, Boolean(flags.all));
+      break;
+    case "drafts":
+      out = listDrafts().map((f) => path.join(S.draftRoot, f)).join("\n") || "(no unreviewed drafts)";
+      break;
+    case "setup":
+      out = require("./setup").runSetup(S, { apply: Boolean(flags.apply), updateTools: Boolean(flags["update-tools"]) });
+      if (flags.apply) {
+        const created = init();
+        if (created.length) out += `\n  created ${created.join(", ")}`;
+      }
+      break;
+    case "lint":
+      out = py("12-shared/scripts/wiki_lint.py", passthroughArgs());
+      break;
+    case "intake":
+      out = py("12-shared/scripts/raw_intake.py", ["scan", ...passthroughArgs()]);
+      break;
+    case "record":
+      out = py("12-shared/scripts/raw_intake.py", ["record", ...passthroughArgs()]);
+      break;
+    case "graph": {
+      const dir = path.join(S.vaultPath, "12-shared/graph");
+      out = [py("12-shared/graph/extract_vault.py", [], dir), py("12-shared/graph/suggest_wikilinks.py", [], dir)].join("\n")
+        + `\n→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md`;
+      break;
+    }
+    case "retrieve":
+      if (!text) fail("retrieve needs a query");
+      out = py("12-shared/graph/hybrid_retrieval.py", [text], path.join(S.vaultPath, "12-shared/graph"));
+      break;
+    case "op": {
+      const [name, ...opArgs] = passthroughArgs();
+      if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);
+      const agentOps = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"];
+      if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
+      out = py(`12-shared/scripts/${name}.py`, opArgs);
+      break;
+    }
+    case "context":
+      out = require("./context").buildContext(typeof flags.cwd === "string" ? flags.cwd : process.cwd());
+      break;
+    default:
+      out = fs
+        .readFileSync(__filename, "utf8")
+        .split("\n")
+        .slice(3)
+        .filter((l, i, a) => a.slice(0, i + 1).every((x) => x.startsWith("//")))
+        .map((l) => l.replace(/^\/\/ ?/, ""))
+        .join("\n");
+  }
+  process.stdout.write(`${out}\n`);
+}
+
+module.exports = { appendToSection, isInside, listDrafts, main, otherPrivateRoots, init };
+
+if (require.main === module) main();

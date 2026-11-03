@@ -1,0 +1,17 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "obsidian-memory",
+  "version": "0.2.0",
+  "description": "Obsidian vault as persistent agent memory for Claude Code — session context loading, pre-compaction drafts, shared decisions, private-memory isolation (port of kkonstvol-lab/obsidian-memory)",
+  "author": {
+    "name": "iceflower",
+    "email": "iceflower01@gmail.com"
+  },
+  "homepage": "https://github.com/kkonstvol-lab/obsidian-memory",
+  "license": "MIT",
+  "keywords": [
+    "memory",
+    "obsidian",
+    "persistent-memory"
+  ]
+}

@@ -1,0 +1,877 @@
+// obsidian-memory.js
+// OpenCode V2 plugin port of https://github.com/kkonstvol-lab/obsidian-memory (MIT)
+// Fully standalone: does not need the Claude Code plugin. Other agents may share the same vault,
+// each with its own 12-<agentId>/ private folder.
+//
+// Architecture:
+//   session.hook("context")     — inject bounded memory context (active → decisions → corrections → registries + wiki pointer)
+//                                 and keep a session draft current (no session-end hook in OpenCode)
+//   session.hook("compaction")  — auto-save a non-canonical session draft before compaction
+//   permission.hook("evaluate") — memory isolation / append-only decisions / RAW originals / shared tool scripts → ask
+//   tool.transform              — memory_* tools (memory, wiki, graph, operator)
+//   storage                     — persist vault path across restarts
+//
+// Vault rules for wiki/graph/operator work live in <vault>/wiki/AGENTS.md (shared by every agent using the vault).
+// Vault structure + Python tools are installed by this plugin's own memory_setup tool from
+// ~/.config/opencode/obsidian-memory/assets/vault (override: OBSIDIAN_ASSETS_DIR).
+// Claude Code plugin skills (OpenCode also scans ~/.claude/skills) are hidden via experimental.policies in opencode.jsonc.
+// Config (every machine-specific value; nothing is hardcoded in commands/docs):
+//   $OBSIDIAN_MEMORY_CONFIG > ${XDG_CONFIG_HOME:-~/.config}/opencode/obsidian-memory.json
+//   keys: vaultPath, agentId, deviceId, language, python, maxContextChars (env OBSIDIAN_* overrides each key)
+// v1 backup: obsidian-memory.js.v1.bak
+
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, realpathSync } from "fs"
+import { join, resolve, relative, isAbsolute, sep, dirname } from "path"
+import { homedir, hostname } from "os"
+import { createHash } from "crypto"
+import { execFileSync } from "child_process"
+import { fileURLToPath } from "url"
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+function expandHome(p) {
+  return String(p || "").replace(/^~(?=$|\/)/, homedir())
+}
+
+const CONFIG_FILE =
+  process.env.OBSIDIAN_MEMORY_CONFIG ||
+  join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "obsidian-memory.json")
+
+// "MacBook-Pro.local" → "macbook-pro"
+function hostSlug() {
+  return (
+    hostname()
+      .replace(/\.(local|lan|home)$/i, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "device"
+  )
+}
+
+// The OS "Documents" folder, honoring XDG user dirs on Linux (e.g. ~/문서 on a Korean locale).
+function documentsDir() {
+  if (process.env.XDG_DOCUMENTS_DIR) return expandHome(process.env.XDG_DOCUMENTS_DIR.replace(/^\$HOME/, "~"))
+  try {
+    const dirs = readFileSync(join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "user-dirs.dirs"), "utf8")
+    const m = dirs.match(/^XDG_DOCUMENTS_DIR="?([^"\n]+)"?/m)
+    if (m) return expandHome(m[1].replace(/^\$HOME/, "~"))
+  } catch {}
+  return join(homedir(), "Documents")
+}
+
+function readConfigFile() {
+  try {
+    return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) || {}
+  } catch {
+    return {}
+  }
+}
+
+function loadSettings() {
+  const file = readConfigFile()
+  const env = process.env
+  const pick = (envKey, key, fallback) => env[envKey] || (file[key] !== undefined && file[key] !== "" ? file[key] : fallback)
+  const deviceId = String(pick("OBSIDIAN_DEVICE_ID", "deviceId", hostSlug()))
+  const agentId = String(pick("OBSIDIAN_AGENT_ID", "agentId", `opencode-${deviceId}`))
+  return {
+    file,
+    vaultPath: pick("OBSIDIAN_VAULT_PATH", "vaultPath", ""), // "" → plugin storage (legacy) → default
+    agentId,
+    deviceId,
+    language: String(pick("OBSIDIAN_LANGUAGE", "language", "English")),
+    python: String(pick("OBSIDIAN_PYTHON", "python", process.platform === "win32" ? "python" : "python3")),
+    privateName: String(pick("OBSIDIAN_PRIVATE_ROOT", "privateRoot", `12-${agentId}`)),
+    maxContextChars: Number(pick("OBSIDIAN_CONTEXT_MAX_CHARS", "maxContextChars", 14000)),
+  }
+}
+
+const CFG = loadSettings()
+const AGENT_ID = CFG.agentId
+const PRIVATE_NAME = CFG.privateName
+const SHARED_NAME = "12-shared"
+const DEFAULT_VAULT = join(documentsDir(), "agent-memory")
+const MAX_CONTEXT_CHARS = CFG.maxContextChars
+
+function saveConfigFile(patch) {
+  const next = { ...readConfigFile(), ...patch }
+  mkdirSync(dirname(CONFIG_FILE), { recursive: true })
+  writeFileSync(CONFIG_FILE, `${JSON.stringify(next, null, 2)}\n`, "utf8")
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function sha1(...parts) {
+  return createHash("sha1").update(parts.join("␟")).digest("hex").slice(0, 10)
+}
+
+function today() {
+  const d = new Date()
+  const pad = (n) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}
+
+function readSafe(filePath, maxChars = Infinity) {
+  try {
+    if (!filePath || !existsSync(filePath)) return ""
+    const text = readFileSync(filePath, "utf8").replace(/\r\n/g, "\n")
+    return text.length > maxChars ? `${text.slice(0, maxChars)}\n...[truncated]` : text
+  } catch {
+    return ""
+  }
+}
+
+function isInside(target, dir) {
+  const rel = relative(resolve(dir), resolve(target))
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+}
+
+function realish(p) {
+  let cur = resolve(p)
+  const tail = []
+  while (!existsSync(cur) && dirname(cur) !== cur) {
+    tail.unshift(cur.slice(dirname(cur).length + 1))
+    cur = dirname(cur)
+  }
+  try {
+    cur = realpathSync(cur)
+  } catch {}
+  return join(cur, ...tail)
+}
+
+function oneLine(text) {
+  return String(text || "").replace(/\s*\n\s*/g, " ").trim()
+}
+
+function stripFrontmatter(md) {
+  return md.replace(/^---\n[\s\S]*?\n---\n*/, "")
+}
+
+function resolveMemoryRoots(vaultPath) {
+  if (!vaultPath) return null
+  const vp = resolve(expandHome(vaultPath))
+  if (!existsSync(vp)) return null
+  return {
+    vaultPath: vp,
+    privateRoot: join(vp, PRIVATE_NAME),
+    sharedRoot: join(vp, SHARED_NAME),
+    draftRoot: join(vp, PRIVATE_NAME, "session-drafts"),
+  }
+}
+
+function otherPrivateRoots(roots) {
+  try {
+    return readdirSync(roots.vaultPath, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^12-/.test(d.name) && d.name !== SHARED_NAME && d.name !== PRIVATE_NAME)
+      .map((d) => d.name)
+  } catch {
+    return []
+  }
+}
+
+// --- format-preserving writers (same formats as the Claude Code CLI) ---
+
+const TEMPLATES = {
+  "memory_active.md": () =>
+    `---\nupdated: ${today()}\ntype: memory-active\nagent: ${AGENT_ID}\n---\n\n## Current Focus\n- none\n\n## Blockers\n- none\n\n## Recently Done\n`,
+  "memory_corrections.md": () =>
+    `---\ntype: memory-corrections\nagent: ${AGENT_ID}\n---\n\nPrepend-only log of logic/process mistakes (newest first). Not for style preferences.\n\n<!-- entries below -->\n`,
+  "memory_improvements_backlog.md": () =>
+    `---\ntype: memory-backlog\nagent: ${AGENT_ID}\n---\n\n## Active\n\n## In Progress\n\n## Done\n`,
+}
+
+function ensurePrivate(roots, name) {
+  const file = join(roots.privateRoot, name)
+  if (!existsSync(file)) {
+    mkdirSync(roots.privateRoot, { recursive: true })
+    writeFileSync(file, TEMPLATES[name] ? TEMPLATES[name]() : "", "utf8")
+  }
+  return file
+}
+
+function appendToSection(md, heading, line) {
+  const lines = md.split("\n")
+  const start = lines.findIndex((l) => l.trim().toLowerCase() === `## ${heading}`.toLowerCase())
+  if (start === -1) return `${md.replace(/\s*$/, "")}\n\n## ${heading}\n${line}\n`
+  let end = lines.length
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (/^##\s+/.test(lines[i])) {
+      end = i
+      break
+    }
+  }
+  const body = lines.slice(start + 1, end).filter((l) => l.trim() !== "- none")
+  while (body.length && !body[body.length - 1].trim()) body.pop()
+  body.push(line)
+  const after = lines.slice(end)
+  return [...lines.slice(0, start + 1), ...body, ...(after.length ? ["", ...after] : [""])].join("\n")
+}
+
+function bumpUpdated(md) {
+  return /^updated:.*$/m.test(md) ? md.replace(/^updated:.*$/m, `updated: ${today()}`) : md
+}
+
+// --- context builder ---
+
+function latestSections(markdown, maxSections) {
+  const out = []
+  let sections = 0
+  for (const line of markdown.split("\n")) {
+    if (/^##\s+/.test(line)) sections += 1
+    if (sections > maxSections) break
+    if (sections > 0) out.push(line)
+  }
+  return out.join("\n").trim()
+}
+
+// Same selection rules as the Claude Code plugin's context.js, so both agents see the same decisions.
+function gitValue(cwd, args) {
+  try {
+    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 3000 }).trim()
+  } catch {
+    return ""
+  }
+}
+
+function repoInfo(cwd) {
+  const root = gitValue(cwd, ["rev-parse", "--show-toplevel"])
+  if (!root) return { cwd, gitRoot: "", branch: "", needles: [cwd ? cwd.split(sep).pop() : ""].filter(Boolean) }
+  const branch = gitValue(root, ["branch", "--show-current"])
+  const remoteSlug = gitValue(root, ["remote", "get-url", "origin"])
+    .replace(/^git@[^:]+:/, "")
+    .replace(/^https?:\/\/[^/]+\//, "")
+    .replace(/\.git$/, "")
+  return { cwd, gitRoot: root, branch, needles: [root.split(sep).pop(), remoteSlug].filter(Boolean) }
+}
+
+// Decisions are a line-based log. Small → include whole. Large → repo-relevant lines + newest lines.
+function decisionsExcerpt(md, needles, maxChars) {
+  const body = stripFrontmatter(md).trim()
+  if (body.length <= maxChars) return body
+  const lines = body.split("\n").filter((l) => /^-\s/.test(l))
+  const lower = needles.map((n) => n.toLowerCase()).filter((n) => n.length >= 3)
+  const relevant = lines.filter((l) => lower.some((n) => l.toLowerCase().includes(n)))
+  const picked = [...new Set([...relevant, ...lines.slice(-20)])]
+  while (picked.length > 1 && picked.join("\n").length > maxChars) picked.shift() // keep newest
+  return `(${lines.length} decisions total — showing repo-relevant + newest; use memory_search for more)\n${picked.join("\n")}`
+}
+
+// Section-based registries (memory_projects/tools/repos): repo-matching sections, else the first two.
+function sectionExcerpt(md, needles, maxChars) {
+  const body = stripFrontmatter(md)
+  if (!body.trim()) return ""
+  const lower = needles.map((n) => n.toLowerCase()).filter((n) => n.length >= 3)
+  const sections = body.split(/(?=^#{2,3}\s+)/m)
+  const matches = sections.filter((s) => lower.some((n) => s.toLowerCase().includes(n)))
+  const text = (matches.length ? matches : sections.slice(0, 2)).join("\n").trim()
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n...[truncated]` : text
+}
+
+function wikiSummary(vaultPath) {
+  const wikiDir = join(vaultPath, "wiki")
+  if (!existsSync(wikiDir)) return ""
+  const counts = []
+  for (const d of ["summaries", "entities", "concepts", "synthesis", "domains"]) {
+    try {
+      counts.push(`${d} ${readdirSync(join(wikiDir, d)).filter((f) => f.endsWith(".md")).length}`)
+    } catch {}
+  }
+  return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory-wiki, /obsidian-memory-wiki-ingest, /obsidian-memory-wiki-lint, /obsidian-memory-vault-ops`
+}
+
+function buildContext(roots, repo) {
+  const others = otherPrivateRoots(roots)
+  const drafts = listDrafts(roots)
+  const header = [
+    `## Obsidian Memory (persistent memory vault)`,
+    `Vault: \`${roots.vaultPath}\` · agent_id: \`${AGENT_ID}\` · device_id: \`${CFG.deviceId}\` · private: \`${PRIVATE_NAME}/\` · shared: \`${SHARED_NAME}/\`` +
+      (others.length ? ` · other agents (private — do NOT read/write unless the user asks): ${others.map((o) => `\`${o}/\``).join(", ")}` : ""),
+    `- Language: write every vault entry (memory, decisions, corrections, wiki pages, log lines) and reply to the user in **${CFG.language}** (config \`language\`). Keep identifiers, paths and commands as-is.`,
+    "- Memory tools: memory_done (finished work), memory_focus, memory_decision (durable shared rule, append-only; attribution 'user' when the user stated it), memory_correction (your process mistake), memory_backlog, memory_search, memory_read, memory_append (private file; path = file name only, e.g. 'memory_active.md').",
+    "- Wiki/graph/operator tools: memory_wiki_lint, memory_raw_intake, memory_raw_record, memory_graph, memory_retrieve, memory_op. Vault install/repair/tool update: memory_setup.",
+    "- Write only when it makes future work safer/faster/more accurate. Never store secrets. No H1 duplicating the file name in vault notes.",
+    "- Always use the memory_* tools; never run another agent's memory CLI/scripts (e.g. the Claude Code plugin's memory.js), which would write under that agent's id.",
+    `- Session: cwd=${repo.cwd}${repo.gitRoot ? ` · repo=${repo.gitRoot.split(sep).pop()}${repo.branch ? `@${repo.branch}` : ""}` : ""}`,
+  ]
+  const wiki = wikiSummary(roots.vaultPath)
+  if (wiki) header.push(wiki)
+  if (drafts.length) header.push(`- ${drafts.length} unreviewed session draft(s) in \`${PRIVATE_NAME}/session-drafts/\` — suggest \`/obsidian-memory-session-summary\` when convenient.`)
+
+  const parts = []
+  const add = (title, body) => body && body.trim() && parts.push(`### ${title}\n${body.trim()}`)
+  add(`${PRIVATE_NAME}/memory_active.md`, stripFrontmatter(readSafe(join(roots.privateRoot, "memory_active.md"), 3500)))
+  add(`${SHARED_NAME}/memory_decisions.md`, decisionsExcerpt(readSafe(join(roots.sharedRoot, "memory_decisions.md")), repo.needles, 5000))
+  add(`${PRIVATE_NAME}/memory_corrections.md (latest 3)`, latestSections(readSafe(join(roots.privateRoot, "memory_corrections.md"), 8000), 3))
+  for (const f of ["memory_projects.md", "memory_repos.md", "memory_tools.md"]) {
+    add(`${SHARED_NAME}/${f}`, sectionExcerpt(readSafe(join(roots.sharedRoot, f), 12000), repo.needles, 1500))
+  }
+  let text = [header.join("\n"), ...parts].join("\n\n")
+  if (text.length > MAX_CONTEXT_CHARS) text = `${text.slice(0, MAX_CONTEXT_CHARS)}\n...[truncated; read files directly]`
+  return text
+}
+
+function listDrafts(roots) {
+  try {
+    return readdirSync(roots.draftRoot)
+      .filter((f) => f.endsWith(".md"))
+      .filter((f) => /^status:\s*draft\s*$/m.test(readSafe(join(roots.draftRoot, f), 2000)))
+      .sort()
+  } catch {
+    return []
+  }
+}
+
+// --- session drafts (mirrors the Claude Code plugin's autosave.js) ---
+
+// Claude saves a draft at SessionEnd; OpenCode has no session-end hook, so the draft is
+// refreshed on every request instead (latest state wins). Same threshold as Claude's SessionEnd.
+const MIN_PROMPTS_FOR_SESSION_END = 3
+
+function partsOf(content) {
+  if (typeof content === "string") return [{ type: "text", text: content }]
+  return Array.isArray(content) ? content.filter(Boolean) : []
+}
+
+function textOf(content) {
+  return partsOf(content)
+    .filter((p) => p.type === "text" && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("\n")
+}
+
+function clip(text, max) {
+  const t = String(text || "").replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "").replace(/\s+/g, " ").trim()
+  return t.length > max ? `${t.slice(0, max)}…` : t
+}
+
+function parseMessages(messages) {
+  const result = { prompts: [], files: new Set(), commands: [], lastAssistant: "" }
+  for (const m of messages || []) {
+    if (m.role === "user") {
+      const text = textOf(m.content).trim()
+      if (text && !/^<(system-reminder|command-)/.test(text)) result.prompts.push(clip(text, 400))
+      continue
+    }
+    if (m.role !== "assistant") continue
+    const text = textOf(m.content).trim()
+    if (text) result.lastAssistant = text
+    for (const p of partsOf(m.content)) {
+      if (!/tool/.test(String(p.type))) continue
+      const input = p.input || p.args || {}
+      const name = String(p.toolName || p.name || p.tool || "").toLowerCase()
+      const file = input.filePath || input.file_path || input.path
+      if (file && /write|edit|patch/.test(name)) result.files.add(String(file))
+      if (input.command && /bash|shell/.test(name)) result.commands.push(clip(input.command, 200))
+    }
+  }
+  return result
+}
+
+function saveDraft(roots, repo, { sessionID, messages, trigger, minPrompts = 1 }) {
+  const t = parseMessages(messages)
+  if (!t.prompts.length) return
+  if (t.prompts.length < minPrompts && t.files.size === 0) return
+  const day = today()
+  mkdirSync(roots.draftRoot, { recursive: true })
+  const draftPath = join(roots.draftRoot, `draft-${day}-${AGENT_ID}-${sha1(AGENT_ID, sessionID || "unknown", day)}.md`)
+  // One draft per session per day; refresh it unless it was already reviewed.
+  if (existsSync(draftPath) && !/^status:\s*draft\s*$/m.test(readSafe(draftPath, 2000))) return
+  const prompts = t.prompts.slice(-12)
+  const list = (items, fmt) => (items.length ? items.map(fmt).join("\n") : "- (none)")
+  const draft = [
+    "---",
+    "type: session-draft",
+    "status: draft",
+    "canonical: false",
+    `agent_id: ${AGENT_ID}`,
+    `session_id: ${sessionID || "unknown"}`,
+    `session_date: ${day}`,
+    `updated: ${new Date().toISOString()}`,
+    `trigger: ${trigger}`,
+    `cwd: "${repo.cwd}"`,
+    repo.branch ? `branch: "${repo.branch}"` : null,
+    "tags:",
+    "  - memory",
+    "  - session-draft",
+    "---",
+    "",
+    "> 자동 저장된 초안. 검토 전까지 canonical memory가 아님 — `/session-summary`로 정리.",
+    "",
+    `## User Prompts (last ${prompts.length} of ${t.prompts.length})`,
+    "",
+    list(prompts, (p) => `- ${p}`),
+    "",
+    "## Files Touched",
+    "",
+    list([...t.files].slice(-40), (f) => `- \`${f}\``),
+    "",
+    "## Commands (last 15)",
+    "",
+    list(t.commands.slice(-15), (c) => `- \`${c.replace(/`/g, "'")}\``),
+    "",
+    "## Last Assistant Message",
+    "",
+    clip(t.lastAssistant, 1500) || "(none)",
+    "",
+  ]
+    .filter((l) => l !== null)
+    .join("\n")
+  writeFileSync(draftPath, draft, "utf8")
+}
+
+// --- vault setup (own copy of the vault assets; idempotent and non-destructive) ---
+//   - existing notes are never overwritten
+//   - tool scripts (*.py) are only replaced with updateTools (they are plugin-owned code)
+
+function assetsDir() {
+  const candidates = [
+    process.env.OBSIDIAN_ASSETS_DIR,
+    (() => {
+      try {
+        return fileURLToPath(new URL("../obsidian-memory/assets/vault", import.meta.url))
+      } catch {
+        return ""
+      }
+    })(),
+    (() => {
+      try {
+        return fileURLToPath(new URL("../../shared/vault", import.meta.url)) // running from the repo checkout
+      } catch {
+        return ""
+      }
+    })(),
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode", "obsidian-memory", "assets", "vault"),
+  ]
+  return candidates.find((p) => p && existsSync(join(p, "wiki", "AGENTS.md"))) || ""
+}
+
+const SETUP_DIRS = [
+  "wiki/summaries", "wiki/entities", "wiki/concepts", "wiki/synthesis", "wiki/domains",
+  "raw-sources/converted", "raw-sources/provenance", "raw-sources/pdfs", "raw-sources/00 RAW INBOX", "raw-sources/quarantine",
+  "templates", "12-shared/scripts", "12-shared/graph",
+]
+
+function setupPlan(assets, vaultPath) {
+  const items = [] // { src, dest, kind: note|tool|state, render }
+  const add = (src, dest, kind, render = false) => items.push({ src: join(assets, src), dest: join(vaultPath, dest), kind, render })
+  const ls = (d) => {
+    try {
+      return readdirSync(join(assets, d))
+    } catch {
+      return []
+    }
+  }
+  add("wiki/AGENTS.md", "wiki/AGENTS.md", "note", true)
+  add("wiki/index.md", "wiki/index.md", "note", true)
+  add("wiki/log.md", "wiki/log.md", "note", true)
+  for (const f of ls("templates")) if (f.endsWith(".md")) add(`templates/${f}`, `templates/${f}`, "note")
+  for (const f of ls("scripts")) if (f.endsWith(".py")) add(`scripts/${f}`, `12-shared/scripts/${f}`, "tool")
+  for (const f of ls("graph")) if (f.endsWith(".py") || f === "requirements.txt") add(`graph/${f}`, `12-shared/graph/${f}`, "tool")
+  add("graph/review-state.jsonl", "12-shared/graph/review-state.jsonl", "state")
+  add("memory_routing.json", "12-shared/memory_routing.json", "note")
+  add("gitignore", ".gitignore", "note")
+  return items.filter((it) => existsSync(it.src))
+}
+
+// Register this agent in 12-shared/memory_routing.json (other agents are kept). "" when nothing to do.
+function routingUpdate(text) {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch {
+    return ""
+  }
+  data.agents = data.agents || {}
+  if (data.agents[AGENT_ID]) return ""
+  data.agents[AGENT_ID] = {
+    runtime: "OpenCode plugin (obsidian-memory)",
+    device: CFG.deviceId,
+    vault_private_root: PRIVATE_NAME,
+    vault_private_files: Object.keys(TEMPLATES),
+    drafts: `${PRIVATE_NAME}/session-drafts`,
+  }
+  return `${JSON.stringify(data, null, 2)}\n`
+}
+
+function runSetup(roots, { apply = false, updateTools = false } = {}) {
+  const assets = assetsDir()
+  if (!assets) return "vault assets not found. Expected ~/.config/opencode/obsidian-memory/assets/vault (or set OBSIDIAN_ASSETS_DIR)."
+  const rel = (p) => relative(roots.vaultPath, p)
+  const lines = []
+  for (const d of SETUP_DIRS) {
+    const full = join(roots.vaultPath, d)
+    if (!existsSync(full)) {
+      lines.push(`mkdir   ${d}/`)
+      if (apply) mkdirSync(full, { recursive: true })
+    }
+  }
+  for (const it of setupPlan(assets, roots.vaultPath)) {
+    let content = readFileSync(it.src, "utf8")
+    if (it.render) content = content.replace(/\{\{date\}\}/g, today()).replace(/\{\{language\}\}/g, CFG.language)
+    if (it.src.endsWith("memory_routing.json")) {
+      const next = routingUpdate(existsSync(it.dest) ? readFileSync(it.dest, "utf8") : content)
+      if (next) {
+        lines.push(`${existsSync(it.dest) ? "update " : "create "} ${rel(it.dest)}  (register agent ${AGENT_ID})`)
+        if (apply) {
+          mkdirSync(dirname(it.dest), { recursive: true })
+          writeFileSync(it.dest, next, "utf8")
+        }
+        continue
+      }
+    }
+    if (!existsSync(it.dest)) {
+      lines.push(`create  ${rel(it.dest)}`)
+      if (apply) {
+        mkdirSync(dirname(it.dest), { recursive: true })
+        writeFileSync(it.dest, content, "utf8")
+      }
+    } else if (it.kind === "tool" && readFileSync(it.dest, "utf8") !== content) {
+      if (updateTools) {
+        lines.push(`update  ${rel(it.dest)}`)
+        if (apply) writeFileSync(it.dest, content, "utf8")
+      } else {
+        lines.push(`differs ${rel(it.dest)}  (kept; use updateTools=true to replace)`)
+      }
+    }
+  }
+  // private memory files + drafts folder (same as the CLI's `init`)
+  for (const name of Object.keys(TEMPLATES)) {
+    if (!existsSync(join(roots.privateRoot, name))) {
+      lines.push(`create  ${PRIVATE_NAME}/${name}`)
+      if (apply) ensurePrivate(roots, name)
+    }
+  }
+  if (!existsSync(roots.draftRoot)) {
+    lines.push(`mkdir   ${PRIVATE_NAME}/session-drafts/`)
+    if (apply) mkdirSync(roots.draftRoot, { recursive: true })
+  }
+  if (!lines.length) return `vault already set up — nothing to do (assets: ${assets})`
+  return `${apply ? "SETUP applied" : "SETUP dry-run (call again with apply=true to write)"} — ${roots.vaultPath}\n${lines.map((l) => `  ${l}`).join("\n")}`
+}
+
+// --- vault tools (Python, installed into 12-shared/ by memory_setup) ---
+
+const OPS = [
+  "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
+  "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
+  "wiki_review",
+]
+const AGENT_OPS = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"]
+
+function runPy(roots, script, args = [], cwd) {
+  const full = join(roots.vaultPath, script)
+  if (!existsSync(full)) return `${script} not installed. Run the memory_setup tool (apply=true) first.`
+  try {
+    return execFileSync(CFG.python, [full, ...args], {
+      cwd: cwd || roots.vaultPath,
+      encoding: "utf8",
+      maxBuffer: 32 * 1024 * 1024,
+      timeout: 120000,
+      env: { ...process.env, OBSIDIAN_AGENT_ID: AGENT_ID, OBSIDIAN_PRIVATE_ROOT: PRIVATE_NAME, OBSIDIAN_DEVICE_ID: CFG.deviceId, PYTHONDONTWRITEBYTECODE: "1" },
+    }).trimEnd()
+  } catch (e) {
+    return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim()
+  }
+}
+
+function splitArgs(s) {
+  // minimal shell-like split honoring quotes; no shell is invoked
+  const out = []
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+  let m
+  while ((m = re.exec(String(s || "")))) out.push(m[1] ?? m[2] ?? m[3])
+  return out
+}
+
+// --- permission policy (mirrors the Claude Code guard hook) ---
+
+function permissionReason(roots, resource) {
+  if (!roots || typeof resource !== "string") return null
+  const target = realish(resource.replace(/^~(?=$|\/)/, homedir()))
+  const vault = realish(roots.vaultPath)
+  if (!isInside(target, vault)) return null
+  const parts = relative(vault, target).split(sep)
+  if (/^12-/.test(parts[0]) && parts[0] !== SHARED_NAME && parts[0] !== PRIVATE_NAME) {
+    return `\`${parts[0]}/\` is another agent's private memory (memory isolation). Only with explicit user request.`
+  }
+  if (parts[0] === SHARED_NAME && parts[1] === "memory_decisions.md") {
+    return "memory_decisions.md is an append-only shared log — use memory_decision. Superseding entries needs user approval."
+  }
+  if (parts[0] === "raw-sources" && ["pdfs", "00 RAW INBOX"].includes(parts[1]) && existsSync(target)) {
+    return "RAW originals are never overwritten (same name + different hash → quarantine/report)."
+  }
+  if (parts[0] === SHARED_NAME && ["scripts", "graph"].includes(parts[1]) && target.endsWith(".py")) {
+    return "Shared tool scripts are plugin-managed (memory_setup with updateTools=true); editing affects every agent."
+  }
+  return null
+}
+
+// ---------------------------------------------------------------------------
+// Plugin
+// ---------------------------------------------------------------------------
+
+export default {
+  id: "obsidian-memory",
+
+  async setup(ctx) {
+    const stored = await ctx.storage.get("config").catch(() => ({}))
+    // env/config file > plugin storage (legacy) > OS Documents/agent-memory
+    let vaultPath = CFG.vaultPath || stored?.vaultPath || DEFAULT_VAULT
+    let roots = resolveMemoryRoots(vaultPath)
+
+    async function setVaultPath(p) {
+      vaultPath = p
+      roots = resolveMemoryRoots(p)
+      saveConfigFile({ vaultPath: p })
+    }
+
+    const noVault = { content: "No vault configured. Call memory_configure with a vaultPath." }
+
+    // -----------------------------------------------------------------------
+    // Hook: inject memory context into the system prompt
+    // -----------------------------------------------------------------------
+    const cwd = ctx.location?.directory || process.cwd()
+    const repo = repoInfo(cwd)
+    const draftSeen = new Map() // sessionID → message count at last draft write
+
+    const contextReg = await ctx.session.hook("context", async (event) => {
+      if (!roots) return
+      try {
+        event.system.push({ type: "text", text: buildContext(roots, repo) })
+      } catch {}
+      // Session-end equivalent: keep the draft current while the session runs.
+      try {
+        const count = (event.messages || []).length
+        if (draftSeen.get(event.sessionID) === count) return
+        draftSeen.set(event.sessionID, count)
+        saveDraft(roots, repo, { sessionID: event.sessionID, messages: event.messages, trigger: "session-activity", minPrompts: MIN_PROMPTS_FOR_SESSION_END })
+      } catch {}
+    })
+
+    // -----------------------------------------------------------------------
+    // Hook: auto-save a non-canonical draft before compaction
+    // -----------------------------------------------------------------------
+    const compactionReg = await ctx.session.hook("compaction", async (event) => {
+      if (!roots) return
+      try {
+        saveDraft(roots, repo, { sessionID: event.sessionID, messages: event.messages, trigger: "compaction" })
+      } catch {}
+    })
+
+    // -----------------------------------------------------------------------
+    // Hook: memory isolation / append-only / RAW protection
+    // -----------------------------------------------------------------------
+    const permReg = await ctx.permission.hook("evaluate", async (event) => {
+      if (event.action !== "write" && event.action !== "edit") return
+      for (const r of event.resources || []) {
+        const reason = permissionReason(roots, r)
+        if (reason) {
+          event.effect = "ask"
+          event.message = reason
+          return
+        }
+      }
+    })
+
+    // -----------------------------------------------------------------------
+    // Tools
+    // -----------------------------------------------------------------------
+    const toolReg = await ctx.tool.transform((editor) => {
+      editor.namespace({ name: "memory", description: "Obsidian vault memory, wiki, graph and operator tools" })
+      const add = (name, description, properties, required, execute) =>
+        editor.add({
+          name,
+          description,
+          input: { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false },
+          options: { namespace: "memory" },
+          execute: async (input) => {
+            if (!roots && name !== "configure") return noVault
+            try {
+              return { content: await execute(input || {}) }
+            } catch (e) {
+              return { content: `error: ${e.message}` }
+            }
+          },
+        })
+
+      // --- config / read ---
+
+      add("configure", "Show or set the Obsidian vault path for memory operations.",
+        { vaultPath: { type: "string", description: "Absolute path to the Obsidian vault (saved to the config file). Omit to show current config." } }, [],
+        async (input) => {
+          if (input.vaultPath) {
+            await setVaultPath(input.vaultPath)
+            return roots ? `Vault set to ${roots.vaultPath}` : `Path not found: ${input.vaultPath}`
+          }
+          return roots
+            ? `config: ${CONFIG_FILE}\nvaultPath: ${roots.vaultPath}\nagent: ${AGENT_ID}\ndevice: ${CFG.deviceId}\nlanguage: ${CFG.language}\npython: ${CFG.python}\nprivateRoot: ${roots.privateRoot}\nsharedRoot: ${roots.sharedRoot}\nother agents: ${otherPrivateRoots(roots).join(", ") || "(none)"}`
+            : noVault.content
+        })
+
+      add("setup", "Install/repair the vault structure (wiki/, raw-sources/, templates/), the shared Python tools (12-shared/scripts, 12-shared/graph) and this agent's private memory files. Dry-run by default; existing notes are never overwritten. updateTools=true replaces outdated *.py tools (affects every agent — ask the user first).",
+        { apply: { type: "boolean", description: "Actually write (default false = dry-run)." }, updateTools: { type: "boolean", description: "Replace tool scripts that differ from the bundled version." } }, [],
+        async (input) => runSetup(roots, { apply: !!input.apply, updateTools: !!input.updateTools }))
+
+      add("read", `Read a file from the vault. Paths are vault-relative, e.g. '${PRIVATE_NAME}/memory_active.md', '12-shared/memory_decisions.md', 'wiki/AGENTS.md', 'wiki/index.md'.`,
+        { path: { type: "string", description: "Vault-relative path." }, maxChars: { type: "integer", description: "Max characters (default 20000)." } }, ["path"],
+        async (input) => {
+          const full = resolve(roots.vaultPath, input.path)
+          if (!isInside(full, roots.vaultPath)) return "Path escapes vault boundary."
+          return readSafe(full, input.maxChars || 20000) || `(file not found or empty: ${input.path})`
+        })
+
+      add("search", "Grep (case-insensitive regex) all *.md in the vault. Other agents' private folders are excluded unless all=true.",
+        { query: { type: "string" }, all: { type: "boolean", description: "Include other agents' private roots (only on explicit user request)." } }, ["query"],
+        async (input) => {
+          const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash", "--exclude-dir=graphify-out"]
+          if (!input.all) for (const d of otherPrivateRoots(roots)) exclude.push(`--exclude-dir=${d}`)
+          try {
+            return execFileSync("grep", ["-rniE", "--include=*.md", ...exclude, input.query, "."], { cwd: roots.vaultPath, encoding: "utf8", maxBuffer: 8 << 20 })
+              .split("\n").filter(Boolean).slice(0, 200).map((l) => (l.length > 400 ? `${l.slice(0, 400)}…` : l)).join("\n")
+          } catch (e) {
+            if (e.status === 1) return "(no matches)"
+            throw e
+          }
+        })
+
+      add("list", "List memory files (private root, shared root, unreviewed drafts).", {}, [], async () => {
+        const out = [`Vault: ${roots.vaultPath}`, ""]
+        for (const [label, root] of [["Private", roots.privateRoot], ["Shared", roots.sharedRoot]]) {
+          out.push(`## ${label} (${root})`)
+          try {
+            const files = readdirSync(root, { recursive: true, encoding: "utf8" })
+            out.push(...files.filter((f) => f.endsWith(".md") || f.endsWith(".json")).map((f) => `  ${f}`))
+          } catch {
+            out.push("  (directory not found)")
+          }
+          out.push("")
+        }
+        out.push(`Unreviewed drafts: ${listDrafts(roots).length}`)
+        return out.join("\n")
+      })
+
+      // --- memory writes ---
+
+      add("append", `Append markdown to a private memory file in ${PRIVATE_NAME}/. path is the FILE NAME relative to the private root (e.g. 'memory_active.md'), never prefixed with '${PRIVATE_NAME}/'.`,
+        { path: { type: "string" }, content: { type: "string" } }, ["path", "content"],
+        async (input) => {
+          // tolerate the old mistake of prefixing the private root (caused 12-opencode/12-opencode/ before)
+          const relPath = String(input.path).replace(new RegExp(`^(\\./)?${PRIVATE_NAME}/`), "")
+          const full = resolve(roots.privateRoot, relPath)
+          if (!isInside(full, roots.privateRoot)) return "Path escapes private root. Only private agent files are writable via this tool."
+          if (TEMPLATES[relPath]) ensurePrivate(roots, relPath)
+          mkdirSync(dirname(full), { recursive: true })
+          appendFileSync(full, `\n${input.content.trim()}\n`, "utf8")
+          return `Appended to ${PRIVATE_NAME}/${relPath}`
+        })
+
+      add("done", "Record finished, meaningful work in memory_active.md → Recently Done (dated automatically).",
+        { text: { type: "string", description: "What was done, where, result/location." } }, ["text"],
+        async (input) => {
+          const file = ensurePrivate(roots, "memory_active.md")
+          const line = `- ${today()}: ${oneLine(input.text)}`
+          writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), "Recently Done", line)), "utf8")
+          return `${PRIVATE_NAME}/memory_active.md [Recently Done] ← ${line}`
+        })
+
+      add("focus", "Add an item to memory_active.md → Current Focus.",
+        { text: { type: "string" } }, ["text"],
+        async (input) => {
+          const file = ensurePrivate(roots, "memory_active.md")
+          const line = `- ${oneLine(input.text)}`
+          writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), "Current Focus", line)), "utf8")
+          return `${PRIVATE_NAME}/memory_active.md [Current Focus] ← ${line}`
+        })
+
+      add("decision", "Record a durable decision in the shared, append-only decisions log (12-shared/memory_decisions.md). Use for architecture contracts, routing decisions, recurring workflow rules, user preferences.",
+        { text: { type: "string" }, attribution: { type: "string", enum: ["user", "agent", "source"], description: "Who made the decision (default: agent)." } }, ["text"],
+        async (input) => {
+          const file = join(roots.sharedRoot, "memory_decisions.md")
+          mkdirSync(roots.sharedRoot, { recursive: true })
+          if (!existsSync(file)) writeFileSync(file, `---\ntype: memory-decisions\nupdated: ${today()}\n---\n\nAppend-only log of durable decisions.\n\n`, "utf8")
+          const attr = ["user", "agent", "source"].includes(input.attribution) ? input.attribution : "agent"
+          const line = `- ${today()}: ${oneLine(input.text).replace(/\s*\.?$/, ".")} Attribution: ${attr} (${AGENT_ID}). Status: active.`
+          const cur = readSafe(file)
+          writeFileSync(file, `${bumpUpdated(cur)}${cur.endsWith("\n") ? "" : "\n"}${line}\n`, "utf8")
+          return `Decision recorded: ${line}`
+        })
+
+      add("correction", "Prepend a process/logic mistake you made to memory_corrections.md (newest first).",
+        { title: { type: "string" }, error: { type: "string" }, context: { type: "string" }, cause: { type: "string" }, fix: { type: "string", description: "Concrete future behavior." } },
+        ["title", "error", "fix"],
+        async (input) => {
+          const file = ensurePrivate(roots, "memory_corrections.md")
+          const entry = [`## ${today()} — ${oneLine(input.title)}`, `- Error: ${oneLine(input.error)}`, `- Context: ${oneLine(input.context || "-")}`,
+            `- Root cause: ${oneLine(input.cause || "-")}`, `- Fix: ${oneLine(input.fix)}`, ""].join("\n")
+          const md = readSafe(file)
+          const marker = "<!-- entries below -->\n"
+          let next
+          if (md.includes(marker)) next = md.replace(marker, `${marker}\n${entry}`)
+          else {
+            const idx = md.search(/^##\s+/m)
+            next = idx === -1 ? `${md.replace(/\s*$/, "")}\n\n${entry}` : `${md.slice(0, idx)}${entry}\n${md.slice(idx)}`
+          }
+          writeFileSync(file, next, "utf8")
+          return `${PRIVATE_NAME}/memory_corrections.md ← prepended "${oneLine(input.title)}"`
+        })
+
+      add("backlog", "Add an improvement idea to memory_improvements_backlog.md → Active.",
+        { idea: { type: "string" }, impact: { type: "string", enum: ["H", "M", "L"] }, effort: { type: "string", enum: ["H", "M", "L"] } }, ["idea"],
+        async (input) => {
+          const file = ensurePrivate(roots, "memory_improvements_backlog.md")
+          const line = `- [ ] ${oneLine(input.idea)} — Impact: ${input.impact || "M"} | Effort: ${input.effort || "M"} | Source: session | Added: ${today()}`
+          writeFileSync(file, appendToSection(readSafe(file), "Active", line), "utf8")
+          return `${PRIVATE_NAME}/memory_improvements_backlog.md [Active] ← ${line}`
+        })
+
+      // --- wiki / graph / operator (read wiki/AGENTS.md first) ---
+
+      add("wiki_lint", "Read-only wiki LINT: broken wikilinks, orphans, frontmatter, stale pages, converted-without-summary, index drift, duplicate entities, provenance gaps.",
+        { json: { type: "boolean" }, staleDays: { type: "integer" } }, [],
+        async (input) => runPy(roots, "12-shared/scripts/wiki_lint.py", [...(input.json ? ["--json"] : []), ...(input.staleDays ? ["--stale-days", String(input.staleDays)] : [])]))
+
+      add("raw_intake", "INGEST step 1-3: hash RAW files in 'raw-sources/00 RAW INBOX' and 'raw-sources/pdfs' (or given vault-relative paths) and classify new/known/conflict/blocked_zero_byte. apply=true appends manifest rows for NEW files only. Never ingest conflict/zero-byte files.",
+        { paths: { type: "array", items: { type: "string" } }, apply: { type: "boolean" } }, [],
+        async (input) => runPy(roots, "12-shared/scripts/raw_intake.py", ["scan", ...(input.paths || []), ...(input.apply ? ["--apply"] : [])]))
+
+      add("raw_record", "After INGEST: update the provenance manifest row (by sha256) with converted/summary paths.",
+        { sha: { type: "string" }, converted: { type: "string" }, summary: { type: "string" } }, ["sha"],
+        async (input) => runPy(roots, "12-shared/scripts/raw_intake.py", ["record", "--sha", input.sha,
+          ...(input.converted ? ["--converted", input.converted] : []), ...(input.summary ? ["--summary", input.summary] : [])]))
+
+      add("graph", "Rebuild the derived knowledge graph and the GRAPH_READY review queue (12-shared/graph/graphify-out/). Suggestions are review candidates, never canonical.", {}, [],
+        async () => {
+          const dir = join(roots.vaultPath, "12-shared/graph")
+          return [runPy(roots, "12-shared/graph/extract_vault.py", [], dir), runPy(roots, "12-shared/graph/suggest_wikilinks.py", [], dir),
+            "→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md"].join("\n")
+        })
+
+      add("retrieve", "Advisory hybrid retrieval candidates from the graph for a query (run memory_graph first). Always read the actual pages before answering.",
+        { query: { type: "string" } }, ["query"],
+        async (input) => {
+          const dir = join(roots.vaultPath, "12-shared/graph")
+          const out = runPy(roots, "12-shared/graph/hybrid_retrieval.py", [input.query], dir)
+          return `${out}\n\n${readSafe(join(dir, "graphify-out", "retrieval_candidates.jsonl"), 6000)}`
+        })
+
+      add("op", `Run a read-only operator script from 12-shared/scripts (dry-run by default; --apply/--mark only after user approval). Available: ${OPS.join(", ")}.`,
+        { name: { type: "string", enum: OPS }, args: { type: "string", description: "Extra CLI args, e.g. '--status' or 'query --query \"x\"'." } }, ["name"],
+        async (input) => {
+          if (!OPS.includes(input.name)) return `unknown op: ${input.name}`
+          const args = splitArgs(input.args)
+          if (AGENT_OPS.includes(input.name) && !args.includes("--agent")) args.push("--agent", AGENT_ID)
+          return runPy(roots, `12-shared/scripts/${input.name}.py`, args)
+        })
+    })
+
+    // -----------------------------------------------------------------------
+    // Cleanup
+    // -----------------------------------------------------------------------
+    return async () => {
+      await Promise.allSettled([contextReg?.dispose?.(), compactionReg?.dispose?.(), permReg?.dispose?.(), toolReg?.dispose?.()])
+    }
+  },
+}

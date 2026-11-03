@@ -1,0 +1,12 @@
+{
+  // Antigravity plugin manifest (JSONC). The install directory name is the plugin id.
+  "name": "obsidian-memory",
+  "displayName": "Obsidian Memory",
+  "description": "Uses an Obsidian vault as persistent memory and an LLM wiki for the agent: loads memory context at session start, autosaves session drafts, records shared decisions, and keeps each agent's private memory isolated.",
+  "version": "0.3.0",
+  "suggestedPrompts": [
+    "What did we work on last time?",
+    "Remember this: from now on, write PR descriptions in my language",
+    "Review my session drafts and promote them into memory"
+  ]
+}

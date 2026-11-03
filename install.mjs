@@ -1,0 +1,381 @@
+#!/usr/bin/env node
+// obsidian-memory installer for Claude Code, OpenCode, Google Antigravity, OpenAI Codex and/or Hermes Agent.
+//
+//   node install.mjs                                        # interactive; installs for every tool found on this machine
+//   node install.mjs claude|opencode|antigravity|codex|hermes|all  # pick targets (several allowed)
+//   node install.mjs --yes --vault ~/Documents/agent-memory --language Korean --device macbook
+//
+// Options
+//   --vault PATH            Obsidian vault folder (default: existing config, else <Documents>/agent-memory)
+//   --language NAME         language for vault entries / replies (default: existing config, else from $LANG)
+//   --device ID             short device id, used in agent ids and RAW provenance (default: hostname)
+//   --claude-agent-id ID    default claude-<device>
+//   --opencode-agent-id ID  default opencode-<device>
+//   --antigravity-agent-id ID  default antigravity-<device>
+//   --codex-agent-id ID     default codex-<device>
+//   --hermes-agent-id ID    default hermes-<device>
+//   --codex-writable-vault  add the vault to Codex sandbox writable_roots (~/.codex/config.toml)
+//   --python CMD            python executable for vault tools (default python3)
+//   --setup-vault           install vault structure + shared tools into the vault after installing
+//   --create-vault          create the vault folder if it does not exist
+//   --force-config          overwrite existing config values with the given/derived ones
+//   --dry-run               show what would happen, change nothing
+//   --yes, -y               no prompts; accept defaults
+//
+// Re-running is safe: existing installs are backed up, configs are only filled in (never overwritten
+// unless --force-config), and existing vault notes are never touched.
+
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+import readline from "node:readline/promises"
+import { createRequire } from "node:module"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
+
+const REPO = path.dirname(fileURLToPath(import.meta.url))
+const require = createRequire(import.meta.url)
+const lib = require("./claude/scripts/lib.js")
+const { runSetup } = require("./claude/scripts/setup.js")
+
+// ---------------------------------------------------------------------------
+// args
+// ---------------------------------------------------------------------------
+
+const argv = process.argv.slice(2)
+const flags = {}
+const targets = []
+for (let i = 0; i < argv.length; i += 1) {
+  const a = argv[i]
+  if (a === "-y") flags.yes = true
+  else if (a.startsWith("--")) {
+    const key = a.slice(2)
+    const next = argv[i + 1]
+    if (next === undefined || next.startsWith("-")) flags[key] = true
+    else {
+      flags[key] = next
+      i += 1
+    }
+  } else targets.push(a)
+}
+if (flags.help || flags.h) {
+  console.log(fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").slice(1, 28).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"))
+  process.exit(0)
+}
+const DRY = Boolean(flags["dry-run"])
+const home = os.homedir()
+const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude")
+const OPENCODE_DIR = path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "opencode")
+const CLAUDE_CONFIG = path.join(CLAUDE_DIR, "obsidian-memory.json")
+const OPENCODE_CONFIG = path.join(OPENCODE_DIR, "obsidian-memory.json")
+const GEMINI_DIR = path.join(home, ".gemini")
+const ANTIGRAVITY_PLUGINS = path.join(GEMINI_DIR, "config", "plugins")
+const ANTIGRAVITY_CONFIG = path.join(GEMINI_DIR, "obsidian-memory.json")
+const CODEX_DIR = process.env.CODEX_HOME || path.join(home, ".codex")
+const CODEX_CONFIG = path.join(CODEX_DIR, "obsidian-memory.json")
+const CODEX_MARKETPLACE = path.join(home, ".agents", "plugins", "marketplace.json") // personal marketplace; root = home
+const HERMES_DIR = process.env.HERMES_HOME || path.join(home, ".hermes")
+const HERMES_CONFIG = path.join(HERMES_DIR, "obsidian-memory.json")
+const TOOLS = ["claude", "opencode", "antigravity", "codex", "hermes"]
+// core modules the Antigravity/Codex/Hermes plugins reuse from the Claude plugin
+const CORE_FILES = ["lib.js", "memory.js", "context.js", "setup.js", "guard.js", "post-tool-use.js", "autosave.js"]
+const stamp = (() => {
+  const d = new Date()
+  const p = (n) => String(n).padStart(2, "0")
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`
+})()
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+const log = (...a) => console.log(...a)
+const readJson = (f) => {
+  try {
+    return JSON.parse(fs.readFileSync(f, "utf8"))
+  } catch {
+    return null
+  }
+}
+const expand = (p) => lib.expandHome(String(p || ""))
+
+function copyDir(src, dest, skip = () => false) {
+  fs.mkdirSync(dest, { recursive: true })
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    if (e.name === ".DS_Store" || e.name === "__pycache__" || skip(e.name)) continue
+    const s = path.join(src, e.name)
+    const d = path.join(dest, e.name)
+    if (e.isDirectory()) copyDir(s, d)
+    else fs.copyFileSync(s, d)
+  }
+}
+
+function backup(target, backupRoot) {
+  if (!fs.existsSync(target)) return ""
+  const dest = path.join(backupRoot, `${path.basename(target)}-${stamp}`)
+  if (!DRY) {
+    fs.mkdirSync(backupRoot, { recursive: true })
+    fs.cpSync(target, dest, { recursive: true, dereference: false })
+  }
+  return dest
+}
+
+function replaceDir(src, dest, backupRoot, skip) {
+  const b = backup(dest, backupRoot)
+  if (!DRY) {
+    fs.rmSync(dest, { recursive: true, force: true })
+    copyDir(src, dest, skip)
+  }
+  return b
+}
+
+function languageFromLocale() {
+  const loc = (process.env.LC_ALL || process.env.LC_MESSAGES || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || "").toLowerCase()
+  const map = { ko: "Korean", ja: "Japanese", zh: "Chinese", de: "German", fr: "French", es: "Spanish", ru: "Russian", pt: "Portuguese", it: "Italian", vi: "Vietnamese" }
+  return map[loc.slice(0, 2)] || "English"
+}
+
+function writeConfig(file, wanted) {
+  const current = readJson(file) || {}
+  const next = { ...current }
+  const changed = []
+  for (const [k, v] of Object.entries(wanted)) {
+    if (v === undefined || v === "") continue
+    if (current[k] === undefined || (flags["force-config"] && current[k] !== v)) {
+      next[k] = v
+      changed.push(`${k}=${JSON.stringify(v)}`)
+    }
+  }
+  if (changed.length && !DRY) {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, "utf8")
+  }
+  return { config: next, changed }
+}
+
+// Add the vault to [sandbox_workspace_write].writable_roots in Codex config.toml (minimal TOML edit).
+function codexWritableVault(vault) {
+  const file = path.join(CODEX_DIR, "config.toml")
+  let toml = ""
+  try {
+    toml = fs.readFileSync(file, "utf8")
+  } catch {}
+  if (toml.includes(JSON.stringify(vault))) return "vault already in writable_roots"
+  const section = toml.match(/^\[sandbox_workspace_write\][^\[]*/m)
+  let next
+  if (!section) next = `${toml.replace(/\s*$/, "\n")}\n[sandbox_workspace_write]\nwritable_roots = [${JSON.stringify(vault)}]\n`
+  else if (!/^writable_roots\s*=/m.test(section[0])) next = toml.replace(section[0], `${section[0].replace(/\s*$/, "")}\nwritable_roots = [${JSON.stringify(vault)}]\n\n`)
+  else return `writable_roots already set in ${file} — add ${JSON.stringify(vault)} to it by hand`
+  if (!DRY) {
+    if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-obsidian-memory-${stamp}`)
+    fs.writeFileSync(file, next, "utf8")
+  }
+  return `added ${vault} to writable_roots in ${file}`
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+async function main() {
+  let want = targets.includes("all") ? [...TOOLS] : targets.filter((t) => TOOLS.includes(t))
+  if (!want.length) {
+    if (fs.existsSync(CLAUDE_DIR)) want.push("claude")
+    if (fs.existsSync(OPENCODE_DIR)) want.push("opencode")
+    if (fs.existsSync(path.join(GEMINI_DIR, "config")) || fs.existsSync(path.join(GEMINI_DIR, "antigravity-cli")) || fs.existsSync(path.join(GEMINI_DIR, "antigravity")))
+      want.push("antigravity")
+    if (fs.existsSync(CODEX_DIR)) want.push("codex")
+    if (fs.existsSync(HERMES_DIR)) want.push("hermes")
+  }
+  if (!want.length) {
+    log(`No Claude Code, OpenCode, Antigravity, Codex or Hermes Agent config found. Pass a target explicitly: node install.mjs ${TOOLS.join("|")}|all`)
+    process.exit(1)
+  }
+
+  // defaults: CLI flag > existing config (any tool) > derived
+  const existing = { ...(readJson(HERMES_CONFIG) || {}), ...(readJson(CODEX_CONFIG) || {}), ...(readJson(ANTIGRAVITY_CONFIG) || {}), ...(readJson(OPENCODE_CONFIG) || {}), ...(readJson(CLAUDE_CONFIG) || {}) }
+  const defaults = {
+    vault: flags.vault || existing.vaultPath || path.join(lib.documentsDir(), "agent-memory").replace(home, "~"),
+    language: flags.language || existing.language || languageFromLocale(),
+    device: flags.device || existing.deviceId || lib.hostSlug(),
+  }
+
+  const interactive = !flags.yes && process.stdin.isTTY
+  const rl = interactive ? readline.createInterface({ input: process.stdin, output: process.stdout }) : null
+  const ask = async (q, d) => (rl ? (await rl.question(`${q} [${d}]: `)).trim() || d : d)
+
+  log(`obsidian-memory installer — targets: ${want.join(", ")}${DRY ? "  (dry-run)" : ""}\n`)
+  const vault = await ask("Vault path", defaults.vault)
+  const language = await ask("Language for vault entries", defaults.language)
+  const device = (await ask("Device id (short, e.g. macbook, work-laptop)", defaults.device)).toLowerCase().replace(/[^a-z0-9-]+/g, "-")
+  const claudeAgent = flags["claude-agent-id"] || (readJson(CLAUDE_CONFIG) || {}).agentId || `claude-${device}`
+  const opencodeAgent = flags["opencode-agent-id"] || (readJson(OPENCODE_CONFIG) || {}).agentId || `opencode-${device}`
+  const antigravityAgent = flags["antigravity-agent-id"] || (readJson(ANTIGRAVITY_CONFIG) || {}).agentId || `antigravity-${device}`
+  const codexAgent = flags["codex-agent-id"] || (readJson(CODEX_CONFIG) || {}).agentId || `codex-${device}`
+  const hermesAgent = flags["hermes-agent-id"] || (readJson(HERMES_CONFIG) || {}).agentId || `hermes-${device}`
+  const vaultAbs = path.resolve(expand(vault))
+
+  if (!fs.existsSync(vaultAbs)) {
+    const create = flags["create-vault"] || (rl && /^y/i.test(await ask(`Vault ${vaultAbs} does not exist. Create it? (y/n)`, "y")))
+    if (create) {
+      if (!DRY) fs.mkdirSync(vaultAbs, { recursive: true })
+      log(`created vault folder ${vaultAbs}`)
+    } else log(`! vault ${vaultAbs} does not exist yet — create it (or open it in Obsidian) before using the plugin`)
+  }
+  rl?.close()
+
+  const common = { vaultPath: vault, deviceId: device, language, ...(flags.python ? { python: flags.python } : {}) }
+  const installed = []
+
+  if (want.includes("claude")) {
+    const dest = path.join(CLAUDE_DIR, "skills", "obsidian-memory")
+    const b = replaceDir(path.join(REPO, "claude"), dest, path.join(CLAUDE_DIR, "backups"))
+    if (!DRY) {
+      copyDir(path.join(REPO, "shared", "vault"), path.join(dest, "assets", "vault"))
+      fs.copyFileSync(path.join(REPO, "LICENSE.upstream"), path.join(dest, "LICENSE.upstream"))
+    }
+    const { changed } = writeConfig(CLAUDE_CONFIG, { ...common, agentId: claudeAgent })
+    log(`✓ Claude Code plugin → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}`)
+    log(`  config ${CLAUDE_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
+    installed.push({ tool: "claude", agentId: (readJson(CLAUDE_CONFIG) || {}).agentId || claudeAgent })
+  }
+
+  if (want.includes("opencode")) {
+    const backups = path.join(OPENCODE_DIR, "backups-obsidian-memory")
+    const pluginFile = path.join(OPENCODE_DIR, "plugins", "obsidian-memory.js")
+    const b1 = backup(pluginFile, backups)
+    if (!DRY) {
+      fs.mkdirSync(path.dirname(pluginFile), { recursive: true })
+      fs.copyFileSync(path.join(REPO, "opencode", "plugins", "obsidian-memory.js"), pluginFile)
+    }
+    replaceDir(path.join(REPO, "opencode", "commands", "obsidian-memory"), path.join(OPENCODE_DIR, "commands", "obsidian-memory"), backups)
+    replaceDir(path.join(REPO, "shared", "vault"), path.join(OPENCODE_DIR, "obsidian-memory", "assets", "vault"), backups)
+    const { changed } = writeConfig(OPENCODE_CONFIG, { ...common, agentId: opencodeAgent })
+    log(`✓ OpenCode plugin → ${pluginFile} (+ commands/obsidian-memory, obsidian-memory/assets)${b1 ? `\n    previous install backed up under ${backups}` : ""}`)
+    log(`  config ${OPENCODE_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
+    installed.push({ tool: "opencode", agentId: (readJson(OPENCODE_CONFIG) || {}).agentId || opencodeAgent })
+
+    // OpenCode also scans ~/.claude/skills; the Claude plugin's skills would write under the Claude agent id.
+    const claudeSkills = path.join(CLAUDE_DIR, "skills", "obsidian-memory")
+    const ocConfig = ["opencode.jsonc", "opencode.json"].map((f) => path.join(OPENCODE_DIR, f)).find((f) => fs.existsSync(f))
+    const hasPolicy = ocConfig && fs.readFileSync(ocConfig, "utf8").includes("skill:obsidian-memory")
+    if ((fs.existsSync(claudeSkills) || want.includes("claude")) && !hasPolicy) {
+      log(`\n! Both plugins are on this machine. Hide the Claude plugin's skills from OpenCode by adding to ${ocConfig || path.join(OPENCODE_DIR, "opencode.jsonc")}:`)
+      log(fs.readFileSync(path.join(REPO, "opencode", "opencode.policies.jsonc"), "utf8").replace(/^/gm, "    "))
+    }
+  }
+
+  if (want.includes("antigravity")) {
+    const dest = path.join(ANTIGRAVITY_PLUGINS, "obsidian-memory")
+    const isNew = !fs.existsSync(dest)
+    const b = replaceDir(path.join(REPO, "antigravity"), dest, path.join(GEMINI_DIR, "backups-obsidian-memory"))
+    if (!DRY) {
+      fs.mkdirSync(path.join(dest, "core"), { recursive: true })
+      for (const f of CORE_FILES) fs.copyFileSync(path.join(REPO, "claude", "scripts", f), path.join(dest, "core", f))
+      copyDir(path.join(REPO, "shared", "vault"), path.join(dest, "assets", "vault"))
+      copyDir(path.join(REPO, "claude", "skills", "obsidian-memory", "references"), path.join(dest, "skills", "obsidian-memory", "references"))
+      fs.copyFileSync(path.join(REPO, "LICENSE.upstream"), path.join(dest, "LICENSE.upstream"))
+    }
+    const { changed } = writeConfig(ANTIGRAVITY_CONFIG, { ...common, agentId: antigravityAgent })
+    log(`✓ Antigravity plugin → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}${isNew ? "\n    new plugin directory: restart Antigravity to load it" : ""}`)
+    log(`  config ${ANTIGRAVITY_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
+    installed.push({ tool: "antigravity", agentId: (readJson(ANTIGRAVITY_CONFIG) || {}).agentId || antigravityAgent })
+  }
+
+  if (want.includes("codex")) {
+    // 1) stage the full plugin (codex/ + shared core, vault assets, skill references)
+    const staged = path.join(CODEX_DIR, "plugins", "obsidian-memory")
+    const b = replaceDir(path.join(REPO, "codex"), staged, path.join(CODEX_DIR, "backups-obsidian-memory"))
+    if (!DRY) {
+      fs.mkdirSync(path.join(staged, "core"), { recursive: true })
+      for (const f of CORE_FILES) fs.copyFileSync(path.join(REPO, "claude", "scripts", f), path.join(staged, "core", f))
+      copyDir(path.join(REPO, "shared", "vault"), path.join(staged, "assets", "vault"))
+      copyDir(path.join(REPO, "claude", "skills", "obsidian-memory", "references"), path.join(staged, "skills", "obsidian-memory", "references"))
+      fs.copyFileSync(path.join(REPO, "LICENSE.upstream"), path.join(staged, "LICENSE.upstream"))
+    }
+    // 2) register it in the personal marketplace (~/.agents/plugins/marketplace.json, paths relative to home)
+    const market = readJson(CODEX_MARKETPLACE) || { name: "personal", interface: { displayName: "Personal plugins" }, plugins: [] }
+    market.plugins = (market.plugins || []).filter((p) => p.name !== "obsidian-memory")
+    let rel = path.relative(home, staged).split(path.sep).join("/")
+    if (!rel.startsWith("./") && !rel.startsWith("../")) rel = `./${rel}`
+    market.plugins.push({ name: "obsidian-memory", source: { source: "local", path: rel }, policy: { installation: "AVAILABLE", authentication: "ON_INSTALL" }, category: "Productivity" })
+    if (!DRY) {
+      fs.mkdirSync(path.dirname(CODEX_MARKETPLACE), { recursive: true })
+      fs.writeFileSync(CODEX_MARKETPLACE, `${JSON.stringify(market, null, 2)}\n`, "utf8")
+    }
+    // 3) install (re-install refreshes the cached copy)
+    let installMsg = "skipped (dry-run)"
+    if (!DRY) {
+      const sel = `obsidian-memory@${market.name}`
+      const run = (args) => spawnSync("codex", args, { encoding: "utf8" })
+      run(["plugin", "remove", sel])
+      const r = run(["plugin", "add", sel])
+      installMsg = r.error ? `codex CLI not found — install later with: codex plugin add ${sel}` : `${(r.stdout || r.stderr || "").trim().split("\n").pop()}`
+    }
+    const { changed } = writeConfig(CODEX_CONFIG, { ...common, agentId: codexAgent })
+    log(`✓ Codex plugin staged → ${staged}${b ? `\n    previous staging backed up to ${b}` : ""}`)
+    log(`  marketplace ${CODEX_MARKETPLACE} (${market.name}); codex plugin add: ${installMsg}`)
+    log(`  config ${CODEX_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
+    if (flags["codex-writable-vault"]) log(`  sandbox: ${codexWritableVault(vaultAbs)}`)
+    installed.push({ tool: "codex", agentId: (readJson(CODEX_CONFIG) || {}).agentId || codexAgent })
+  }
+
+  if (want.includes("hermes")) {
+    // Python plugin (hooks, skills, /vault command) + the shared Node core it calls
+    const dest = path.join(HERMES_DIR, "plugins", "obsidian-memory")
+    const b = replaceDir(path.join(REPO, "hermes"), dest, path.join(HERMES_DIR, "backups-obsidian-memory"))
+    if (!DRY) {
+      fs.mkdirSync(path.join(dest, "core"), { recursive: true })
+      for (const f of CORE_FILES) fs.copyFileSync(path.join(REPO, "claude", "scripts", f), path.join(dest, "core", f))
+      copyDir(path.join(REPO, "shared", "vault"), path.join(dest, "assets", "vault"))
+      copyDir(path.join(REPO, "claude", "skills", "obsidian-memory", "references"), path.join(dest, "skills", "obsidian-memory", "references"))
+      fs.copyFileSync(path.join(REPO, "LICENSE.upstream"), path.join(dest, "LICENSE.upstream"))
+    }
+    // user plugins are off until listed in plugins.enabled
+    let enableMsg = "skipped (dry-run)"
+    if (!DRY) {
+      const r = spawnSync("hermes", ["plugins", "enable", "obsidian-memory"], { encoding: "utf8", env: { ...process.env, HERMES_HOME: HERMES_DIR } })
+      enableMsg = r.error ? "hermes CLI not found — enable later with: hermes plugins enable obsidian-memory" : `${(r.stdout || r.stderr || "").trim().split("\n").pop()}`
+    }
+    const { changed } = writeConfig(HERMES_CONFIG, { ...common, agentId: hermesAgent })
+    log(`✓ Hermes Agent plugin → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}`)
+    log(`  hermes plugins enable: ${enableMsg}`)
+    log(`  config ${HERMES_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
+    installed.push({ tool: "hermes", agentId: (readJson(HERMES_CONFIG) || {}).agentId || hermesAgent })
+  }
+
+  // vault structure + shared tools (one setup per vault is enough; each agent registers itself)
+  if (fs.existsSync(vaultAbs)) {
+    for (const it of installed) {
+      const S = {
+        ...lib.loadSettings(),
+        vaultPath: vaultAbs,
+        vaultExists: true,
+        agentId: it.agentId,
+        deviceId: device,
+        language,
+        privateName: `12-${it.agentId}`,
+        runtime: { claude: "Claude Code plugin (obsidian-memory)", opencode: "OpenCode plugin (obsidian-memory)", antigravity: "Antigravity plugin (obsidian-memory)", codex: "Codex plugin (obsidian-memory)", hermes: "Hermes Agent plugin (obsidian-memory)" }[it.tool],
+      }
+      const apply = Boolean(flags["setup-vault"]) && !DRY
+      log(`\n[vault setup for ${it.agentId}]`)
+      log(runSetup(S, { apply }).replace(/^/gm, "  "))
+    }
+    if (!flags["setup-vault"]) log("\n(dry-run only — re-run with --setup-vault to write, or run setup from inside the tool)")
+  }
+
+  log("\nNext:")
+  if (want.includes("claude")) log("  • Claude Code: restart or run /reload-plugins, then `node ~/.claude/skills/obsidian-memory/scripts/memory.js status`")
+  if (want.includes("opencode")) log("  • OpenCode: restart, then call memory_configure / memory_setup")
+  if (want.includes("antigravity")) log("  • Antigravity: restart (agy / IDE), then `node ~/.gemini/config/plugins/obsidian-memory/scripts/memory.js status`")
+  if (want.includes("codex")) {
+    log("  • Codex: start codex and open /hooks → review and trust the obsidian-memory hooks (they are skipped until trusted)")
+    if (!flags["codex-writable-vault"]) log("    vault writes from Codex's sandbox may ask for approval; re-run with --codex-writable-vault to add the vault to writable_roots")
+  }
+  if (want.includes("hermes")) log(`  • Hermes Agent: start a new session (gateway: restart it), then /vault status — or \`node ${path.join(HERMES_DIR, "plugins", "obsidian-memory", "scripts", "memory.js")} status\``)
+}
+
+main().catch((e) => {
+  console.error(`install failed: ${e.message}`)
+  process.exit(1)
+})

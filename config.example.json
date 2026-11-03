@@ -1,0 +1,8 @@
+{
+  "vaultPath": "~/Documents/agent-memory",
+  "agentId": "claude-macbook",
+  "deviceId": "macbook",
+  "language": "Korean",
+  "python": "python3",
+  "maxContextChars": 14000
+}

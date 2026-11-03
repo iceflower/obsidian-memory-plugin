@@ -1,0 +1,14 @@
+// Add inside the top-level object of opencode.jsonc (merge with an existing "experimental" key).
+// OpenCode also scans ~/.claude/skills; these Claude plugin skills would run its memory.js,
+// which writes under the Claude agent id. OpenCode uses its own memory_* tools instead.
+"experimental": {
+  "policies": [
+    { "action": "integration.use", "resource": "skill:obsidian-memory", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:remember", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:session-summary", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:vault-ops", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:wiki", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:wiki-ingest", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:wiki-lint", "effect": "deny" }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "shared_root": "12-shared",
+  "agents": {},
+  "shared_files": [
+    "memory_decisions.md",
+    "memory_projects.md",
+    "memory_tools.md",
+    "memory_repos.md"
+  ],
+  "wiki_root": "wiki",
+  "wiki_schema": "wiki/AGENTS.md",
+  "templates": "templates",
+  "raw_roots": {
+    "converted": "raw-sources/converted",
+    "provenance": "raw-sources/provenance",
+    "manifest": "raw-sources/provenance/raw-local-manifest.jsonl",
+    "local_cache": [
+      "raw-sources/pdfs",
+      "raw-sources/00 RAW INBOX"
+    ],
+    "quarantine": "raw-sources/quarantine"
+  },
+  "tools": {
+    "operator": "12-shared/scripts",
+    "graph": "12-shared/graph",
+    "graph_output": "12-shared/graph/graphify-out"
+  },
+  "_comment": "Each agent registers itself under agents/<agentId> when it runs vault setup."
+}

@@ -1,0 +1,17 @@
+# obsidian-memory: RAW binaries stay local (see wiki/AGENTS.md)
+raw-sources/pdfs/**/*.pdf
+raw-sources/00 RAW INBOX/**/*.pdf
+raw-sources/00 RAW INBOX/**/*.docx
+raw-sources/00 RAW INBOX/**/*.zip
+raw-sources/quarantine/**
+
+# derived / local operator output
+12-shared/graph/graphify-out/**
+output/memory-operator/**
+**/__pycache__/
+.DS_Store
+.obsidian/workspace*.json
+
+# keep source-derived artifacts tracked
+!raw-sources/converted/**
+!raw-sources/provenance/**

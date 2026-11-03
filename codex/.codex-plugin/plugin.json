@@ -1,0 +1,24 @@
+{
+  "name": "obsidian-memory",
+  "version": "0.3.0",
+  "description": "Obsidian vault as persistent memory and an LLM wiki for Codex: session-start memory context, session drafts, shared decisions, private-memory isolation.",
+  "author": { "name": "iceflower" },
+  "homepage": "https://github.com/kkonstvol-lab/obsidian-memory",
+  "license": "MIT",
+  "keywords": ["memory", "obsidian", "persistent-memory", "wiki"],
+  "skills": "./skills/",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "Obsidian Memory",
+    "shortDescription": "Persistent memory in an Obsidian vault",
+    "longDescription": "Loads memory context from an Obsidian vault at session start, autosaves session drafts, records shared decisions and corrections, keeps each agent's private memory isolated, and operates an LLM wiki (ingest, query, lint).",
+    "developerName": "iceflower",
+    "category": "Productivity",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": [
+      "What did we work on last time?",
+      "Remember this: from now on, write PR descriptions in my language",
+      "Review my session drafts and promote them into memory"
+    ]
+  }
+}

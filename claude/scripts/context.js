@@ -1,0 +1,131 @@
+"use strict";
+
+// Builds the bounded memory context injected at SessionStart.
+// Load order follows upstream references/memory-schema.md:
+//   private active → shared decisions → recent corrections → route-specific shared files.
+
+const fs = require("fs");
+const path = require("path");
+const { loadSettings, readSafe, repoInfo } = require("./lib");
+const { listDrafts, otherPrivateRoots } = require("./memory");
+
+function latestSections(markdown, maxSections) {
+  const out = [];
+  let sections = 0;
+  for (const line of markdown.split("\n")) {
+    if (/^##\s+/.test(line)) sections += 1;
+    if (sections > maxSections) break;
+    if (sections > 0) out.push(line);
+  }
+  return out.join("\n").trim();
+}
+
+function stripFrontmatter(md) {
+  return md.replace(/^---\n[\s\S]*?\n---\n*/, "");
+}
+
+// Decisions are a line-based log. Small → include whole. Large → repo-relevant lines + newest lines.
+function decisionsExcerpt(md, needles, maxChars) {
+  const body = stripFrontmatter(md).trim();
+  if (body.length <= maxChars) return body;
+  const lines = body.split("\n").filter((l) => /^-\s/.test(l));
+  const lower = needles.map((n) => n.toLowerCase()).filter((n) => n.length >= 3);
+  const relevant = lines.filter((l) => lower.some((n) => l.toLowerCase().includes(n)));
+  const picked = [...new Set([...relevant, ...lines.slice(-20)])];
+  // Drop the oldest picked lines first so the newest decisions always survive the budget.
+  while (picked.length > 1 && picked.join("\n").length > maxChars) picked.shift();
+  return `(${lines.length} decisions total — showing repo-relevant + newest; search for more)\n${picked.join("\n")}`;
+}
+
+// Section-based registries (memory_projects/tools/repos): repo-matching sections, else the first two.
+function sectionExcerpt(md, needles, maxChars) {
+  const body = stripFrontmatter(md);
+  if (!body.trim()) return "";
+  const lower = needles.map((n) => n.toLowerCase()).filter((n) => n.length >= 3);
+  const sections = body.split(/(?=^#{2,3}\s+)/m);
+  const matches = sections.filter((s) => lower.some((n) => s.toLowerCase().includes(n)));
+  const text = (matches.length ? matches : sections.slice(0, 2)).join("\n").trim();
+  return text.length > maxChars ? `${text.slice(0, maxChars)}\n...[truncated]` : text;
+}
+
+// One-line pointer to the LLM Wiki layer (page counts), never the index itself.
+function wikiSummary(vaultPath) {
+  const wikiDir = path.join(vaultPath, "wiki");
+  if (!fs.existsSync(wikiDir)) return "";
+  const counts = [];
+  for (const d of ["summaries", "entities", "concepts", "synthesis", "domains"]) {
+    try {
+      counts.push(`${d} ${fs.readdirSync(path.join(wikiDir, d)).filter((f) => f.endsWith(".md")).length}`);
+    } catch {}
+  }
+  let inbox = 0;
+  try {
+    inbox = fs.readdirSync(path.join(vaultPath, "raw-sources", "00 RAW INBOX")).filter((f) => !f.startsWith(".")).length;
+  } catch {}
+  return `- LLM Wiki: ${counts.join(" · ")}${inbox ? ` · RAW INBOX ${inbox} file(s)` : ""} — for knowledge questions/ingest use the \`wiki\` skill (rules: wiki/AGENTS.md)`;
+}
+
+function block(title, body) {
+  const t = (body || "").trim();
+  return t ? `### ${title}\n\n${t}` : "";
+}
+
+function buildContext(cwd) {
+  const S = loadSettings();
+  const cli = `node "${S.cli}"`;
+
+  if (!S.vaultExists) {
+    return [
+      "# Obsidian Memory — NOT LOADED",
+      `Vault not found at \`${S.vaultPath}\`. Set \`vaultPath\` in \`${S.configFile}\``,
+      `(e.g. {"vaultPath": "~/Documents/agent-memory", "agentId": "claude-<device>", "language": "English"}) or the OBSIDIAN_VAULT_PATH env var.`,
+    ].join("\n");
+  }
+
+  const repo = repoInfo(cwd);
+  const rel = (p) => path.relative(S.vaultPath, p);
+  const drafts = listDrafts();
+  const others = otherPrivateRoots();
+
+  const header = [
+    "# Obsidian Memory (persistent memory vault)",
+    "",
+    `This is your PRIMARY persistent memory across sessions. Vault: \`${S.vaultPath}\` · agent_id: \`${S.agentId}\` · device_id: \`${S.deviceId}\``,
+    `- Language: write every vault entry (memory, decisions, corrections, wiki pages, log lines) in **${S.language}** (config \`language\`). Keep identifiers, paths and commands as-is.`,
+    `- Your private root: \`${S.privateName}/\` · shared root: \`${S.sharedName}/\`` +
+      (others.length ? ` · other agents (private, do NOT read/write unless the user asks): ${others.map((o) => `\`${o}/\``).join(", ")}` : ""),
+    "- Prefer this vault over the built-in auto-memory directory. Load the `obsidian-memory` skill for the full write-routing rules.",
+    `- Write via CLI (keeps formats/attribution): \`${cli} done|focus|decision|correction|backlog|search|status ...\``,
+    "  done = finished work → memory_active Recently Done · decision = durable cross-agent rule (append-only, `--by user` when the user stated it)",
+    "  correction = your process mistake (`--title --error --context --cause --fix`) · search = grep the vault",
+    "- Write when it makes future work safer/faster/more accurate — no performative writes. Never store secrets/passwords.",
+    `- Session: cwd=${repo.cwd}${repo.gitRoot ? ` · repo=${path.basename(repo.gitRoot)}${repo.branch ? `@${repo.branch}` : ""}` : ""}`,
+  ];
+  const wiki = wikiSummary(S.vaultPath);
+  if (wiki) header.push(wiki);
+  if (drafts.length) {
+    header.push(
+      `- ${drafts.length} unreviewed session draft(s) in \`${rel(S.draftRoot)}/\` — suggest ${S.summaryHint} when convenient.`
+    );
+  }
+
+  const parts = [
+    block(`${S.privateName}/memory_active.md`, stripFrontmatter(readSafe(path.join(S.privateRoot, "memory_active.md"), 3500))),
+    block(`${S.sharedName}/memory_decisions.md`, decisionsExcerpt(readSafe(path.join(S.sharedRoot, "memory_decisions.md")), repo.needles, 5000)),
+    block(
+      `${S.privateName}/memory_corrections.md (latest 3)`,
+      latestSections(readSafe(path.join(S.privateRoot, "memory_corrections.md"), 8000), 3)
+    ),
+  ];
+  for (const f of ["memory_projects.md", "memory_repos.md", "memory_tools.md"]) {
+    parts.push(block(`${S.sharedName}/${f}`, sectionExcerpt(readSafe(path.join(S.sharedRoot, f), 12000), repo.needles, 1500)));
+  }
+
+  let text = [header.join("\n"), ...parts.filter(Boolean)].join("\n\n---\n\n");
+  if (text.length > S.maxContextChars) {
+    text = `${text.slice(0, S.maxContextChars)}\n\n...[truncated by obsidian-memory; read files directly for more]`;
+  }
+  return text;
+}
+
+module.exports = { buildContext };

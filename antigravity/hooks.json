@@ -1,0 +1,25 @@
+{
+  "obsidian-memory": {
+    "SessionStart": [
+      { "type": "command", "command": "node scripts/session-start.js", "timeout": 15 }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|delete_file|move_file|edit_notebook|run_command",
+        "hooks": [{ "type": "command", "command": "node scripts/guard.js", "timeout": 10 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [{ "type": "command", "command": "node scripts/post-tool-use.js", "timeout": 10 }]
+      }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "node scripts/pre-invocation.js", "timeout": 10 }
+    ],
+    "Stop": [
+      { "type": "command", "command": "node scripts/autosave.js", "timeout": 20 }
+    ]
+  }
+}
