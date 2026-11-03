@@ -95,7 +95,7 @@ node install.mjs opencode --dry-run
 | `deviceId` | `OBSIDIAN_DEVICE_ID` | hostname 슬러그 | RAW manifest `source_availability: local_<deviceId>`, routing 등록 |
 | `language` | `OBSIDIAN_LANGUAGE` | `English` (설치기는 `$LANG`으로 추정) | vault 기록·응답 언어, vault `wiki/AGENTS.md` 생성 시 반영 |
 | `python` | `OBSIDIAN_PYTHON` | `python3` (Windows `python`) | vault Python 도구 실행 |
-| `maxContextChars` | `OBSIDIAN_CONTEXT_MAX_CHARS` | `14000` | 세션 시작 시 주입하는 메모리 컨텍스트 상한 |
+| `maxContextChars` | `OBSIDIAN_CONTEXT_MAX_CHARS` | `20000` | 세션 시작 시 주입하는 메모리 컨텍스트 상한 |
 | `privateRoot` | `OBSIDIAN_PRIVATE_ROOT` | `12-<agentId>` | private 폴더 이름 직접 지정 (보통 불필요) |
 
 우선순위: 환경변수 > 설정 파일 > 기본값. (OpenCode는 예전 버전이 plugin storage에 저장한 vault 경로도 설정 파일 다음 순위로 읽는다.)

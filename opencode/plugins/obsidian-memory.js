@@ -83,7 +83,7 @@ function loadSettings() {
     language: String(pick("OBSIDIAN_LANGUAGE", "language", "English")),
     python: String(pick("OBSIDIAN_PYTHON", "python", process.platform === "win32" ? "python" : "python3")),
     privateName: String(pick("OBSIDIAN_PRIVATE_ROOT", "privateRoot", `12-${agentId}`)),
-    maxContextChars: Number(pick("OBSIDIAN_CONTEXT_MAX_CHARS", "maxContextChars", 14000)),
+    maxContextChars: Number(pick("OBSIDIAN_CONTEXT_MAX_CHARS", "maxContextChars", 20000)),
   }
 }
 

@@ -132,7 +132,7 @@ function loadSettings() {
     sharedRoot: path.join(vaultPath, sharedName),
     privateRoot: path.join(vaultPath, privateName),
     draftRoot: path.join(vaultPath, privateName, "session-drafts"),
-    maxContextChars: Number(pick(["OBSIDIAN_CONTEXT_MAX_CHARS"], "maxContextChars", 14000)),
+    maxContextChars: Number(pick(["OBSIDIAN_CONTEXT_MAX_CHARS"], "maxContextChars", 20000)),
     vaultExists: fs.existsSync(vaultPath),
   };
 }

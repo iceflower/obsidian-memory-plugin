@@ -2,7 +2,7 @@
   "name": "obsidian-memory",
   "version": "0.3.0",
   "description": "Obsidian vault as persistent memory and an LLM wiki for Codex: session-start memory context, session drafts, shared decisions, private-memory isolation.",
-  "author": { "name": "iceflower" },
+  "author": { "name": "iceflower", "email": "iceflower01@gmail.com" },
   "homepage": "https://github.com/kkonstvol-lab/obsidian-memory",
   "license": "MIT",
   "keywords": ["memory", "obsidian", "persistent-memory", "wiki"],

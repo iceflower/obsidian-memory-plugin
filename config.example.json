@@ -4,5 +4,5 @@
   "deviceId": "macbook",
   "language": "Korean",
   "python": "python3",
-  "maxContextChars": 14000
+  "maxContextChars": 20000
 }
