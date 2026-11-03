@@ -2,7 +2,7 @@
 
 // Builds the bounded memory context injected at SessionStart.
 // Load order follows upstream references/memory-schema.md:
-//   private active → shared decisions → recent corrections → route-specific shared files.
+//   private active → shared decisions → recent corrections → active lessons → route-specific shared files.
 
 const fs = require("fs");
 const path = require("path");
@@ -65,6 +65,55 @@ function wikiSummary(vaultPath) {
   return `- LLM Wiki: ${counts.join(" · ")}${inbox ? ` · RAW INBOX ${inbox} file(s)` : ""} — for knowledge questions/ingest use the \`wiki\` skill (rules: wiki/AGENTS.md)`;
 }
 
+// Active, human-reviewed operational lessons (<private>/lessons/*.md, schema: lesson_lint.py).
+// Only the `rule` line is injected, highest impact first, so reviewed lessons apply every session.
+// Drafts and unreviewed lessons are never injected (they still show on lesson_review_board).
+function lessonRules(lessonsDir, maxChars) {
+  let files = [];
+  try {
+    files = fs.readdirSync(lessonsDir).filter((f) => f.endsWith(".md") && f.toLowerCase() !== "readme.md");
+  } catch {
+    return "";
+  }
+  const field = (fm, key) => {
+    const m = fm.match(new RegExp(`^${key}:[ \\t]*(.*)$`, "m"));
+    if (!m) return "";
+    const v = m[1].trim();
+    if (/^".*"$/.test(v)) return v.slice(1, -1).replace(/\\"/g, '"');
+    if (/^'.*'$/.test(v)) return v.slice(1, -1).replace(/''/g, "'");
+    return v;
+  };
+  const rows = [];
+  for (const f of files) {
+    const m = readSafe(path.join(lessonsDir, f), 20000).match(/^---\n([\s\S]*?)\n---/);
+    if (!m) continue;
+    const fm = m[1];
+    if (field(fm, "status") !== "active" || field(fm, "human_reviewed") !== "true") continue;
+    const rule = field(fm, "rule");
+    if (!rule) continue;
+    rows.push({
+      id: field(fm, "id") || f.replace(/\.md$/, ""),
+      rule,
+      impact: Number(field(fm, "impact_1_5")) || 0,
+      confirmed: Number(field(fm, "confirmed_count")) || 0,
+    });
+  }
+  rows.sort((a, b) => b.impact - a.impact || b.confirmed - a.confirmed || a.id.localeCompare(b.id));
+  const picked = [];
+  for (const r of rows) {
+    const line = `- \`${r.id}\`: ${r.rule}`;
+    if (picked.length && [...picked, line].join("\n").length > maxChars) break;
+    picked.push(line);
+  }
+  if (!picked.length) return "";
+  const more = rows.length - picked.length;
+  return [
+    "Reviewed rules from your own repeated mistakes — apply them before acting in the matching situation.",
+    ...picked,
+    ...(more ? [`(${more} more active lesson(s) not shown — read the lessons/ files directly)`] : []),
+  ].join("\n");
+}
+
 function block(title, body) {
   const t = (body || "").trim();
   return t ? `### ${title}\n\n${t}` : "";
@@ -116,6 +165,7 @@ function buildContext(cwd) {
       `${S.privateName}/memory_corrections.md (latest 3)`,
       latestSections(readSafe(path.join(S.privateRoot, "memory_corrections.md"), 8000), 3)
     ),
+    block(`${S.privateName}/lessons (active)`, lessonRules(path.join(S.privateRoot, "lessons"), 2500)),
   ];
   for (const f of ["memory_projects.md", "memory_repos.md", "memory_tools.md"]) {
     parts.push(block(`${S.sharedName}/${f}`, sectionExcerpt(readSafe(path.join(S.sharedRoot, f), 12000), repo.needles, 1500)));

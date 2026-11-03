@@ -26,6 +26,7 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 ├── 12-<agentId>/                  # this Antigravity agent's private memory
 │   ├── memory_active.md           # current focus, blockers, recently done (live snapshot)
 │   ├── memory_corrections.md      # my process mistakes (prepend-only)
+│   ├── lessons/                   # reviewed operational lessons; active+human_reviewed rules are injected at session start
 │   ├── memory_improvements_backlog.md
 │   └── session-drafts/            # non-canonical drafts autosaved by hooks
 ├── 12-<other agent>/              # do not read/write (only on explicit user request)
@@ -43,7 +44,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operato
 
 | Event | Action |
 |---|---|
-| SessionStart | Inject (as a system message) `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → repo-relevant sections of projects/repos/tools |
+| SessionStart | Inject (as a system message) `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools |
 | Stop (end of every turn) | Refresh a **draft** in `12-<agentId>/session-drafts/` from the transcript — user prompts, edited files, commands (not canonical; skipped for trivial sessions) |
 | PostToolUse(`run_command` = `git push`) → next PreInvocation | Inject a one-turn memory-update reminder |
 | PreToolUse(file write tools, `run_command`) | Force a confirmation prompt before touching another agent's private folder, `memory_decisions.md`, RAW originals or shared tool scripts |

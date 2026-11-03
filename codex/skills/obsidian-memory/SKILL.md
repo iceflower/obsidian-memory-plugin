@@ -26,6 +26,7 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 ├── 12-<agentId>/                  # this Codex agent's private memory
 │   ├── memory_active.md           # current focus, blockers, recently done (live snapshot)
 │   ├── memory_corrections.md      # my process mistakes (prepend-only)
+│   ├── lessons/                   # reviewed operational lessons; active+human_reviewed rules are injected at session start
 │   ├── memory_improvements_backlog.md
 │   └── session-drafts/            # non-canonical drafts autosaved by hooks
 ├── 12-<other agent>/              # do not read/write (only on explicit user request)
@@ -43,7 +44,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operato
 
 | Event | Action |
 |---|---|
-| SessionStart (startup/resume/clear/compact/fork) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → repo-relevant sections of projects/repos/tools |
+| SessionStart (startup/resume/clear/compact/fork) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools |
 | UserPromptSubmit / PostToolUse / Stop / PreCompact / SessionEnd | Record prompts, commands and patched files, and refresh a **draft** in `12-<agentId>/session-drafts/` (not canonical; skipped for trivial sessions) |
 | PostToolUse(`git push`) | Inject a memory-update reminder |
 | PreToolUse(`Bash`, `apply_patch`) | **Block** edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites and shared tool scripts (use the CLI instead) |

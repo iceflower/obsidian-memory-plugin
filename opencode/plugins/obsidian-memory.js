@@ -282,6 +282,53 @@ function wikiSummary(vaultPath) {
   return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory-wiki, /obsidian-memory-wiki-ingest, /obsidian-memory-wiki-lint, /obsidian-memory-vault-ops`
 }
 
+// Same rules as context.js lessonRules: active + human_reviewed lessons only, `rule` line, highest impact first.
+function lessonRules(lessonsDir, maxChars) {
+  let files = []
+  try {
+    files = readdirSync(lessonsDir).filter((f) => f.endsWith(".md") && f.toLowerCase() !== "readme.md")
+  } catch {
+    return ""
+  }
+  const field = (fm, key) => {
+    const m = fm.match(new RegExp(`^${key}:[ \\t]*(.*)$`, "m"))
+    if (!m) return ""
+    const v = m[1].trim()
+    if (/^".*"$/.test(v)) return v.slice(1, -1).replace(/\\"/g, '"')
+    if (/^'.*'$/.test(v)) return v.slice(1, -1).replace(/''/g, "'")
+    return v
+  }
+  const rows = []
+  for (const f of files) {
+    const m = readSafe(join(lessonsDir, f), 20000).match(/^---\n([\s\S]*?)\n---/)
+    if (!m) continue
+    const fm = m[1]
+    if (field(fm, "status") !== "active" || field(fm, "human_reviewed") !== "true") continue
+    const rule = field(fm, "rule")
+    if (!rule) continue
+    rows.push({
+      id: field(fm, "id") || f.replace(/\.md$/, ""),
+      rule,
+      impact: Number(field(fm, "impact_1_5")) || 0,
+      confirmed: Number(field(fm, "confirmed_count")) || 0,
+    })
+  }
+  rows.sort((a, b) => b.impact - a.impact || b.confirmed - a.confirmed || a.id.localeCompare(b.id))
+  const picked = []
+  for (const r of rows) {
+    const line = `- \`${r.id}\`: ${r.rule}`
+    if (picked.length && [...picked, line].join("\n").length > maxChars) break
+    picked.push(line)
+  }
+  if (!picked.length) return ""
+  const more = rows.length - picked.length
+  return [
+    "Reviewed rules from your own repeated mistakes — apply them before acting in the matching situation.",
+    ...picked,
+    ...(more ? [`(${more} more active lesson(s) not shown — read the lessons/ files directly)`] : []),
+  ].join("\n")
+}
+
 function buildContext(roots, repo) {
   const others = otherPrivateRoots(roots)
   const drafts = listDrafts(roots)
@@ -305,6 +352,7 @@ function buildContext(roots, repo) {
   add(`${PRIVATE_NAME}/memory_active.md`, stripFrontmatter(readSafe(join(roots.privateRoot, "memory_active.md"), 3500)))
   add(`${SHARED_NAME}/memory_decisions.md`, decisionsExcerpt(readSafe(join(roots.sharedRoot, "memory_decisions.md")), repo.needles, 5000))
   add(`${PRIVATE_NAME}/memory_corrections.md (latest 3)`, latestSections(readSafe(join(roots.privateRoot, "memory_corrections.md"), 8000), 3))
+  add(`${PRIVATE_NAME}/lessons (active)`, lessonRules(join(roots.privateRoot, "lessons"), 2500))
   for (const f of ["memory_projects.md", "memory_repos.md", "memory_tools.md"]) {
     add(`${SHARED_NAME}/${f}`, sectionExcerpt(readSafe(join(roots.sharedRoot, f), 12000), repo.needles, 1500))
   }

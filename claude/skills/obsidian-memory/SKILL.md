@@ -26,6 +26,7 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 ├── 12-<agentId>/                  # this Claude Code agent's private memory
 │   ├── memory_active.md           # current focus, blockers, recently done (live snapshot)
 │   ├── memory_corrections.md      # my process mistakes (prepend-only)
+│   ├── lessons/                   # reviewed operational lessons; active+human_reviewed rules are injected at session start
 │   ├── memory_improvements_backlog.md
 │   └── session-drafts/            # non-canonical drafts autosaved by hooks
 ├── 12-<other agent>/              # do not read/write (only on explicit user request)
@@ -43,7 +44,7 @@ For wiki work use the `wiki` skill (`/obsidian-memory:wiki-ingest`, `/obsidian-m
 
 | Event | Action |
 |---|---|
-| SessionStart (startup/resume/clear/compact) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → repo-relevant sections of projects/repos/tools |
+| SessionStart (startup/resume/clear/compact) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools |
 | PreCompact / SessionEnd | Extract user prompts, edited files, commands from the transcript into a **draft** in `12-<agentId>/session-drafts/` (not canonical) |
 | PostToolUse(`git push`) | Inject a memory-update reminder |
 | PreToolUse(Write/Edit) | Ask the user before editing another agent's private folder or `memory_decisions.md` directly |

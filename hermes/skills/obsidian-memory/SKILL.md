@@ -26,6 +26,7 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 ├── 12-<agentId>/                  # this Hermes agent's private memory
 │   ├── memory_active.md           # current focus, blockers, recently done (live snapshot)
 │   ├── memory_corrections.md      # my process mistakes (prepend-only)
+│   ├── lessons/                   # reviewed operational lessons; active+human_reviewed rules are injected at session start
 │   ├── memory_improvements_backlog.md
 │   └── session-drafts/            # non-canonical drafts autosaved by hooks
 ├── 12-<other agent>/              # do not read/write (only on explicit user request)
@@ -43,7 +44,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operato
 
 | Event | Action |
 |---|---|
-| `pre_llm_call` (first turn of a session, and the first turn after a compaction) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → repo-relevant sections of projects/repos/tools into the user message |
+| `pre_llm_call` (first turn of a session, and the first turn after a compaction) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools into the user message |
 | `pre_llm_call` / `post_tool_call` / `post_llm_call` / `on_session_end` / `post_compaction` / `on_session_finalize` | Record prompts, terminal commands and written/patched files, and refresh a **draft** in `12-<agentId>/session-drafts/` (not canonical; skipped for trivial sessions) |
 | `transform_tool_result` (`terminal` with `git push`) | Append a memory-update reminder to the tool result |
 | `pre_tool_call` (`terminal`, `write_file`, `patch`) | **Ask the user for approval** before edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites and shared tool scripts (use the CLI instead) |
