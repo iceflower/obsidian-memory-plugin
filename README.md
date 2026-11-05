@@ -19,7 +19,7 @@ obsidian-memory-plugin/
 │   └── skills/                  # obsidian-memory · remember · session-summary · wiki · wiki-ingest · wiki-lint · vault-ops
 ├── opencode/                    # OpenCode 플러그인 → ~/.config/opencode/
 │   ├── plugins/obsidian-memory.js
-│   ├── commands/obsidian-memory/*.md
+│   ├── commands/obsidian-memory:*.md  # 평면 파일 — OpenCode v2는 커맨드 이름=파일명, /obsidian-memory:wiki 형식
 │   └── opencode.policies.jsonc  # 두 플러그인이 한 기기에 있을 때 OpenCode에 넣을 설정 조각
 ├── antigravity/                 # Antigravity 플러그인 → ~/.gemini/config/plugins/obsidian-memory/
 │   ├── plugin.json, hooks.json  # SessionStart · PreToolUse · PostToolUse · PreInvocation · Stop

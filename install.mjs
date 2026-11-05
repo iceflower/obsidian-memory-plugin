@@ -120,6 +120,37 @@ function backup(target, backupRoot) {
   return dest
 }
 
+// OpenCode v2 loads commands from flat files under commands/. The command name is the file
+// name without .md, so "obsidian-memory:wiki.md" registers /obsidian-memory:wiki (the colon
+// form Claude Code uses). Nested directories load with "/" in the name, which the TUI slash
+// parser cannot handle — never install into commands/obsidian-memory/.
+function installOpenCodeCommands(backups) {
+  if (DRY) return
+  const srcDir = path.join(REPO, "opencode", "commands")
+  const destDir = path.join(OPENCODE_DIR, "commands")
+  fs.mkdirSync(destDir, { recursive: true })
+  for (const e of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (!e.isFile() || !e.name.endsWith(".md")) continue
+    fs.copyFileSync(path.join(srcDir, e.name), path.join(destDir, e.name))
+  }
+  // remove legacy installs from earlier plugin versions
+  const legacyDir = path.join(destDir, "obsidian-memory")
+  if (fs.existsSync(legacyDir)) {
+    backup(legacyDir, backups)
+    fs.rmSync(legacyDir, { recursive: true, force: true })
+  }
+  for (const prefix of ["obsidian-memory-", "obsidian-memory:"]) {
+    for (const f of fs.readdirSync(destDir)) {
+      // stale command from a previous naming scheme of this plugin
+      if (f.startsWith(prefix) && f.endsWith(".md") && !fs.existsSync(path.join(srcDir, f))) {
+        const target = path.join(destDir, f)
+        backup(target, backups)
+        fs.rmSync(target, { force: true })
+      }
+    }
+  }
+}
+
 function replaceDir(src, dest, backupRoot, skip) {
   const b = backup(dest, backupRoot)
   if (!DRY) {
@@ -248,10 +279,10 @@ async function main() {
       fs.mkdirSync(path.dirname(pluginFile), { recursive: true })
       fs.copyFileSync(path.join(REPO, "opencode", "plugins", "obsidian-memory.js"), pluginFile)
     }
-    replaceDir(path.join(REPO, "opencode", "commands", "obsidian-memory"), path.join(OPENCODE_DIR, "commands", "obsidian-memory"), backups)
+    installOpenCodeCommands(backups)
     replaceDir(path.join(REPO, "shared", "vault"), path.join(OPENCODE_DIR, "obsidian-memory", "assets", "vault"), backups)
     const { changed } = writeConfig(OPENCODE_CONFIG, { ...common, agentId: opencodeAgent })
-    log(`✓ OpenCode plugin → ${pluginFile} (+ commands/obsidian-memory, obsidian-memory/assets)${b1 ? `\n    previous install backed up under ${backups}` : ""}`)
+    log(`✓ OpenCode plugin → ${pluginFile} (+ commands/obsidian-memory:*.md, obsidian-memory/assets)${b1 ? `\n    previous install backed up under ${backups}` : ""}`)
     log(`  config ${OPENCODE_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
     installed.push({ tool: "opencode", agentId: (readJson(OPENCODE_CONFIG) || {}).agentId || opencodeAgent })
 

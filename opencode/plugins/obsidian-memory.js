@@ -279,7 +279,7 @@ function wikiSummary(vaultPath) {
       counts.push(`${d} ${readdirSync(join(wikiDir, d)).filter((f) => f.endsWith(".md")).length}`)
     } catch {}
   }
-  return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory-wiki, /obsidian-memory-wiki-ingest, /obsidian-memory-wiki-lint, /obsidian-memory-vault-ops`
+  return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory:wiki, /obsidian-memory:wiki-ingest, /obsidian-memory:wiki-lint, /obsidian-memory:vault-ops`
 }
 
 // Same rules as context.js lessonRules: active + human_reviewed lessons only, `rule` line, highest impact first.
@@ -345,7 +345,7 @@ function buildContext(roots, repo) {
   ]
   const wiki = wikiSummary(roots.vaultPath)
   if (wiki) header.push(wiki)
-  if (drafts.length) header.push(`- ${drafts.length} unreviewed session draft(s) in \`${PRIVATE_NAME}/session-drafts/\` — suggest \`/obsidian-memory-session-summary\` when convenient.`)
+  if (drafts.length) header.push(`- ${drafts.length} unreviewed session draft(s) in \`${PRIVATE_NAME}/session-drafts/\` — suggest \`/obsidian-memory:session-summary\` when convenient.`)
 
   const parts = []
   const add = (title, body) => body && body.trim() && parts.push(`### ${title}\n${body.trim()}`)
