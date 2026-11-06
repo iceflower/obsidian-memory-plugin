@@ -776,9 +776,14 @@ export default {
         async (input) => {
           const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash", "--exclude-dir=graphify-out"]
           if (!input.all) for (const d of otherPrivateRoots(roots)) exclude.push(`--exclude-dir=${d}`)
+          // Cap output at the SOURCE (cut + head in the pipeline), not after buffering:
+          // broad queries can match tens of MB and overflow execFileSync maxBuffer (ENOBUFS).
+          // Pattern goes through an env var; exclude dirs are single-quoted.
+          const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`
+          const script = `grep -rniE --include=*.md ${exclude.map(shq).join(" ")} "$OBSIDIAN_SEARCH_QUERY" . | cut -c1-400 | head -n 200`
           try {
-            return execFileSync("grep", ["-rniE", "--include=*.md", ...exclude, input.query, "."], { cwd: roots.vaultPath, encoding: "utf8", maxBuffer: 8 << 20 })
-              .split("\n").filter(Boolean).slice(0, 200).map((l) => (l.length > 400 ? `${l.slice(0, 400)}…` : l)).join("\n")
+            const out = execFileSync("sh", ["-c", script], { cwd: roots.vaultPath, encoding: "utf8", maxBuffer: 8 << 20, env: { ...process.env, OBSIDIAN_SEARCH_QUERY: input.query } })
+            return out.trimEnd() || "(no matches)"
           } catch (e) {
             if (e.status === 1) return "(no matches)"
             throw e
