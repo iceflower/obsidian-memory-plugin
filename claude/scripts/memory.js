@@ -188,18 +188,22 @@ function search(query, all) {
   if (!query) fail("search needs a query");
   const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash"];
   if (!all) for (const d of otherPrivateRoots()) exclude.push(`--exclude-dir=${d}`);
+  // Limit the output at the SOURCE (cut + head in the pipeline), not after buffering it:
+  // broad queries (e.g. "Java") can match tens of MB, which overflows execFileSync maxBuffer
+  // (ENOBUFS). Pass the pattern via a shell variable and single-quote exclude dirs to avoid
+  // quoting/injection issues.
+  const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+  const script = `grep -rniE --include=*.md ${exclude.map((d) => shq(d)).join(" ")} "$OBSIDIAN_SEARCH_QUERY" . | cut -c1-400 | head -n 200`;
   try {
-    return execFileSync("grep", ["-rniE", "--include=*.md", ...exclude, query, "."], {
+    const out = execFileSync("sh", ["-c", script], {
       cwd: S.vaultPath,
       encoding: "utf8",
       maxBuffer: 8 * 1024 * 1024,
-    })
-      .split("\n")
-      .filter(Boolean)
-      .slice(0, 200)
-      .map((l) => (l.length > 400 ? `${l.slice(0, 400)}…` : l))
-      .join("\n");
+      env: { ...process.env, OBSIDIAN_SEARCH_QUERY: query },
+    });
+    return out.trimEnd() || "(no matches)";
   } catch (e) {
+    // grep exits 1 on no matches; sh returns grep's status. Also treat empty output as no matches.
     if (e.status === 1) return "(no matches)";
     throw e;
   }
