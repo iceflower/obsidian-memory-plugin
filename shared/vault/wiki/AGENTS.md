@@ -70,6 +70,7 @@ Summaries also fill provenance fields such as `source_file: "[[raw-sources/conve
 Use public routes only, and record the route in the RAW frontmatter (`access_routes`):
 - Discovery: Google News RSS `https://news.google.com/rss/search?q=<terms>&hl=en-US&gl=US&ceid=US:en` (resolve `news.google.com/rss/articles/<id>` redirects to the publisher URL) · HN Algolia `https://hn.algolia.com/api/v1/search?query=<terms>&tags=story`.
 - Blocked publisher page (403): Internet Archive `https://archive.org/wayback/available?url=<url>` → fetch `http://web.archive.org/web/<timestamp>id_/<url>` with `curl --compressed`; or a syndicated copy of the same wire story.
+- `available` empty or only 403 captures: list every capture with the CDX API `https://web.archive.org/cdx/search/cdx?url=<url-without-scheme>&matchType=prefix&output=json&fl=timestamp,original,statuscode` — keep `statuscode` 200 rows, including variant URLs (`?p=1`, tracking params like `fbclid`, pagination like `?cp=N`), and fetch each with `id_`. Merge multi-capture pages (e.g. comment threads) by stable item id, and check the timezone of shown timestamps across routes before merging.
 - X/Twitter posts: public mirror API `https://api.fxtwitter.com/<user>/status/<id>` (full text and counts).
 - Primary sources first (company blog, author's own post) to confirm press claims.
 - Do **not** bypass bot challenges, logins, or paywalls (no paywall-removal services). If only a headline is reachable, say "headline only" in the summary and keep the claim unverified.
