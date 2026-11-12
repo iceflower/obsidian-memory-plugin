@@ -79,7 +79,7 @@ Promotion must be proposal-first:
 - Auto-promotion means automatic proposal creation only.
 - Rejected, stale, and applied proposal states belong in runtime-local lifecycle records.
 
-Public docs should describe this behavior as a recommended contract unless the repository also ships the implementation.
+The repository ships `promotion.py` as the common implementation of this contract. Feature modules create proposals only; canonical apply remains a separate approval-gated command. See `promotion-workflows.md` for the exact CLI and runtime boundaries.
 
 ---
 
@@ -132,6 +132,12 @@ That label is part of the safety contract. The agent should still read direct so
 | `branch_close_pack.py` | Gather compact branch closeout context: commits, working tree, memory context, backlog, risks, and verification | read-only handoff |
 | `release_surface_check.py` | Check public-facing repo markers: README core narrative, hooks, graph/bridge, Control Tower visibility, license, attribution | read-only surface guard |
 | `decision_review_board.py` | Surface candidates for durable routing into decisions, wiki synthesis, runbooks, lessons, or public surface notes | read-only by default; mark is approval-gated |
+| `promotion.py` | Immutable exact-change proposals, approval manifests, stale-target checks, atomic apply, and lifecycle records | proposal-first; approve/apply require operator approval |
+| `wiki_reconcile.py` | Newer-evidence candidates and evidence-bound Wiki/index/log reconciliation proposals | semantic replacement is agent-authored; support/conflict do not write |
+| `memory_consolidate.py` | Session/drawer to drawer/wing plus review-only decision and draft lesson candidates | proposal-first; source documents remain |
+| `memory_recall.py` | Scoped lexical/metadata recall over approved memory and Wiki | read-only; no vector layer or automatic injection |
+| `memory_activity.py` | Content-addressed private activity, approved shared publication, and claim-once handoff | runtime-local by default; shared append only through promotion |
+| `multimodal_ingest.py` | Allow-listed local document/media conversion into RAW and converted provenance Markdown | dry-run default; apply requires approval and never overwrites RAW |
 | `lesson_lint.py` / `lesson_review_board.py` | Validate and review private operational lessons before promotion | read-only; no activation |
 | Routing Feedback Ledger | Documented pattern for reviewing skill-routing quality with evidence level, causal confidence, and runtime/approval separation | recommended contract, not a bundled recorder |
 

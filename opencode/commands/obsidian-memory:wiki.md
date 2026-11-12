@@ -35,6 +35,12 @@ When ingesting multiple sources at once, finish one completely first to lock the
 ## LINT — check
 `memory_wiki_lint` (read-only; json, staleDays) for structure, `memory_op` name=wiki_review for semantic-review candidates. Summarize and report the results; agree on the scope with the user before fixing anything directly. Record meaningful LINT runs and fixes in `wiki/log.md` as a `LINT` entry.
 
+## RECONCILE — review newer evidence
+1. `memory_op` name=wiki_reconcile args="candidates --vault <vault>" and read the source and target pages.
+2. For `support` or `conflict`, create no edit. For `newer_evidence` or `supersede`, author an exact replacement and use `wiki_reconcile propose` with path+line+verbatim evidence.
+3. Review with `memory_op` name=promotion args="show ...". Only after user approval use `promotion approve` and `promotion apply` with `MEMORY_OPERATOR_APPROVED=1`.
+4. Target, index, and log move together. Supersession preserves History or supersession metadata.
+
 ## GRAPH — review link suggestions
 1. `memory_graph` → `memory_read` `12-shared/graph/graphify-out/GRAPH_READY.md`.
 2. Review each item with the user: accepted → edit the wiki directly to add the link. Rejected → append to `12-shared/graph/review-state.jsonl`:

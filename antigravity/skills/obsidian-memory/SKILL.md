@@ -61,6 +61,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operato
 | My logic/process mistake | `CLI correction --title T --error E --context C --cause R --fix F` | memory_corrections (prepended) |
 | Improvement idea | `CLI backlog "<idea>" --impact H --effort L` | memory_improvements_backlog |
 | Search | `CLI search "<regex>"` (`--all`: include other agents' folders) | all vault `*.md` |
+| Approved scoped recall | `CLI recall "<query>" --cwd . --json` | current agent + shared active memory + Wiki; read-only candidates |
 | Status / init / draft list | `CLI status` · `CLI init` · `CLI drafts` | |
 
 - To **replace or tidy** Current Focus/Blockers in `memory_active.md`, editing directly with your file edit tools is fine (my private file). Move finished focus items to Recently Done; when Recently Done exceeds 15 lines, prune the oldest — it is a live snapshot, not a journal.
@@ -104,4 +105,4 @@ Files in `session-drafts/` with `status: draft` are non-canonical. Review them w
 
 - `references/memory-schema.md` — memory roots, file formats, load order
 - `references/wiki-schema.md` — wiki page types, frontmatter, INGEST/QUERY/LINT details
-- `references/setup.md`, `graphify.md`, `bridge-health.md`, `operator-runtime.md`, `workflow-discipline.md`, `memory-qualification.md`, `release-safety.md`, `routing-feedback-ledger.md`
+- `references/setup.md`, `graphify.md`, `bridge-health.md`, `operator-runtime.md`, `promotion-workflows.md`, `workflow-discipline.md`, `memory-qualification.md`, `release-safety.md`, `routing-feedback-ledger.md`

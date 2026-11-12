@@ -281,8 +281,11 @@ async function main() {
     }
     installOpenCodeCommands(backups)
     replaceDir(path.join(REPO, "shared", "vault"), path.join(OPENCODE_DIR, "obsidian-memory", "assets", "vault"), backups)
+    if (!DRY) {
+      copyDir(path.join(REPO, "claude", "skills", "obsidian-memory", "references"), path.join(OPENCODE_DIR, "obsidian-memory", "references"))
+    }
     const { changed } = writeConfig(OPENCODE_CONFIG, { ...common, agentId: opencodeAgent })
-    log(`✓ OpenCode plugin → ${pluginFile} (+ commands/obsidian-memory:*.md, obsidian-memory/assets)${b1 ? `\n    previous install backed up under ${backups}` : ""}`)
+    log(`✓ OpenCode plugin → ${pluginFile} (+ commands/obsidian-memory:*.md, obsidian-memory/assets, obsidian-memory/references)${b1 ? `\n    previous install backed up under ${backups}` : ""}`)
     log(`  config ${OPENCODE_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
     installed.push({ tool: "opencode", agentId: (readJson(OPENCODE_CONFIG) || {}).agentId || opencodeAgent })
 

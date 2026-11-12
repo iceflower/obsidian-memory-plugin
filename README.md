@@ -108,6 +108,23 @@ OpenCode의 `memory_configure vaultPath=...`는 설정 파일에 저장한다. �
 - vault setup을 실행하면 해당 agent가 `12-shared/memory_routing.json`의 `agents`에 자동 등록된다.
 - 한 기기에 두 플러그인이 다 있으면 OpenCode가 `~/.claude/skills`도 스캔하므로 `opencode/opencode.policies.jsonc` 내용을 `opencode.jsonc`에 추가한다 (설치기가 누락 시 안내).
 
+## Proposal-first 고도화 기능
+
+정본 Markdown과 Git은 그대로 유지하면서 별도 서버나 외부 서비스 없이 동작하는 다음 Python 도구를 제공한다. 자동 정본 재작성·벡터 DB·예약 작업은 포함하지 않는다.
+
+| 도구 | 역할 | 기본 안전 동작 |
+|---|---|---|
+| `promotion.py` | immutable proposal, 승인 manifest, exact diff, stale 검사, 원자적 apply와 lifecycle | show만 읽기; approve/apply는 사용자 승인 필요 |
+| `wiki_reconcile.py` | newer evidence 후보와 Wiki·index·log 갱신 제안 | support/conflict는 무쓰기, 모든 수정은 path+line+원문 인용 필요 |
+| `memory_consolidate.py` | session draft→drawer→wing, decision/lesson 검토 후보 | 정본 대신 runtime proposal 생성, 원본 유지 |
+| `memory_recall.py` / `memory_recall` | 승인된 메모리·Wiki의 lexical/metadata 회상 | 다른 agent private·draft·RAW·review·superseded 제외 |
+| `memory_activity.py` | 내용 주소형 활동 기록, 공유 게시 제안, claim-once handoff | runtime-local 기록과 공유 정본 분리, 중복·secret·동시 append 방지 |
+| `multimodal_ingest.py` | PDF·DOCX·ODT·이미지·오디오를 RAW+converted로 변환 | allow/block 경로, dry-run 무쓰기, 승인 apply, RAW 불변 |
+
+공통 흐름은 **후보 읽기 → exact proposal → `promotion show` → 사용자 승인 → `promotion approve` → `promotion apply`**이다. proposal·approval·activity raw·claim 상태는 vault 밖 runtime에 둔다. `memory_consolidate`의 decision은 `Status: review`, lesson은 `status: draft`이므로 활성 메모리로 자동 승격되지 않는다.
+
+자세한 명령과 외부 변환 도구 조건은 `claude/skills/obsidian-memory/references/promotion-workflows.md`에 있다. OpenCode는 독립 구현의 `memory_op`에 같은 operator 모듈을 등록하고 `memory_recall` 도구로 자신의 agent id를 강제한다.
+
 ## 업데이트
 
 ```bash
@@ -125,6 +142,7 @@ python3 -m py_compile hermes/__init__.py
 python3 -m py_compile shared/vault/scripts/*.py shared/vault/graph/*.py
 # upstream 테스트: tests를 도구 옆으로 복사해서 실행
 tmp=$(mktemp -d) && cp -R shared/vault/scripts "$tmp/operator" && cp -R shared/tests/operator "$tmp/operator/tests" && \
+  export OBSIDIAN_MEMORY_PLUGIN_REPO="$PWD" && \
   for t in "$tmp"/operator/tests/test_*.py; do python3 "$t" >/dev/null && echo "ok $(basename "$t")"; done
 ```
 

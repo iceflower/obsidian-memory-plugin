@@ -37,6 +37,13 @@ When ingesting several sources, finish one completely first to settle the format
 
 `CLI lint` (read-only; `--json`, `--stale-days N`) for structure, `CLI op wiki_review` for semantic-review candidates. Summarize and report; agree on scope with the user before editing by hand. Record meaningful LINT runs/fixes in `wiki/log.md` as `LINT` entries.
 
+## RECONCILE — review newer evidence
+
+1. Run `CLI op wiki_reconcile candidates --vault "<vault>"` and read the source plus target pages.
+2. Use `support` or `conflict` when no canonical edit is justified. For an update, write an exact replacement and call `wiki_reconcile propose` with path+line+verbatim evidence.
+3. Review the generated proposal with `CLI op promotion show`; only after user approval run `promotion approve` and `promotion apply` with `MEMORY_OPERATOR_APPROVED=1`.
+4. Reconcile target, index, and log move together. Supersession must preserve History or supersession metadata. Details: `../obsidian-memory/references/promotion-workflows.md`.
+
 ## GRAPH — review link suggestions
 
 1. `CLI graph` → read `12-shared/graph/graphify-out/GRAPH_READY.md`.

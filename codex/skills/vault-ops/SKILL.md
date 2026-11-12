@@ -5,7 +5,7 @@ description: Operator tools for the Obsidian memory vault — bridge health (gap
 
 # Vault Operator Tools
 
-Run everything as `CLI op <name> [args]` (the CLI sets `OBSIDIAN_AGENT_ID` to the configured agentId). Default is a **read-only dry run** — writes that need `--apply`, `--mark`, or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
+Run everything as `CLI op <name> [args]` (the CLI sets `OBSIDIAN_AGENT_ID` to the configured agentId). Default is a **read-only/dry-run or runtime-local proposal** — canonical writes that need `--apply`, `--mark`, or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
 
 | Purpose | Command | Reference |
 |---|---|---|
@@ -16,6 +16,10 @@ Run everything as `CLI op <name> [args]` (the CLI sets `OBSIDIAN_AGENT_ID` to th
 | Branch/work close handoff | `CLI op branch_close_pack --md` | workflow-discipline.md |
 | Pre-`git push` check | `CLI op release_status --repo <path>` | release-safety.md |
 | Command and safety-level registry | `CLI op operation_registry` | operator-runtime.md |
+| Proposal review/approve/apply | `CLI op promotion show/approve/apply/reject` | promotion-workflows.md |
+| Wiki reconcile and memory consolidation | `CLI op wiki_reconcile candidates` · `CLI op memory_consolidate ... --source <draft-or-drawer>` | promotion-workflows.md |
+| Scoped approved-memory recall | `CLI recall "<query>" --cwd . --json` | promotion-workflows.md |
+| Shared activity and multimodal ingest | `CLI op memory_activity ...` · `CLI op multimodal_ingest ... --allow <root>` | promotion-workflows.md |
 | Install/update vault structure and tools (also registers this agent in `12-shared/memory_routing.json`) | `CLI setup` → `CLI setup --apply [--update-tools]` | setup.md |
 
 Rules:

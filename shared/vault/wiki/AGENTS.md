@@ -91,6 +91,10 @@ Make fixes deliberately by hand, and record meaningful LINT runs in `wiki/log.md
 
 `python3 12-shared/scripts/wiki_review.py` (read-only) lists **semantic-review candidates** for the LLM to judge: pages older than a summary that links to them (newer evidence may contradict them), oversized pages, concept/synthesis pages without a limits/counter-view section, new entity/concept/synthesis pages with fewer than 2 content links. Candidates, not findings — read the pages, then edit (bump `updated:`) or, if the newer sources change nothing, add `reviewed: YYYY-MM-DD` instead of bumping `updated:`.
 
+## RECONCILE
+
+Use `wiki_reconcile.py candidates` to focus on newer evidence. The agent reads the evidence and authors any semantic replacement; the script does not invent prose. `support` and `conflict` return a review result without a proposal. `newer_evidence` and `supersede` create an immutable runtime proposal containing the target, `wiki/index.md`, and `wiki/log.md` together. Every change needs path+line+verbatim evidence. Review with `promotion.py show`; canonical apply requires a separate approval manifest and `MEMORY_OPERATOR_APPROVED=1`. Stale targets abort the entire proposal. Supersession preserves History or supersession metadata.
+
 ## Graph (Graphify style, derived output)
 
 ```bash
@@ -98,9 +102,9 @@ cd 12-shared/graph && python3 extract_vault.py && python3 suggest_wikilinks.py
 ```
 Output goes to `12-shared/graph/graphify-out/` (safe to delete and regenerate). `GRAPH_READY.md` is a **review queue**, not canonical. Add links only after review; append rejected suggestions to `review-state.jsonl` as `skipped`. The scripts never modify `wiki/` or `raw-sources/`.
 
-## Operator tools (read-only advisory)
+## Operator tools (read-only / proposal-first)
 
-`12-shared/scripts/` — `bridge_health.py --status` (gaps between layers), `lesson_lint.py`·`lesson_review_board.py` (corrections→lessons), `decision_review_board.py` (decision candidates), `retrieval_eval.py query --query ...` (retrieval quality), `branch_close_pack.py`·`release_status.py` (close/release checks), `operation_registry.py` (command registry).
+`12-shared/scripts/` — `bridge_health.py --status` (gaps between layers), `lesson_lint.py`·`lesson_review_board.py` (corrections→lessons), `decision_review_board.py` (decision candidates), `retrieval_eval.py query --query ...` (retrieval quality), `promotion.py`·`wiki_reconcile.py`·`memory_consolidate.py` (proposal-first canonical changes), `memory_recall.py` (approved scoped recall), `memory_activity.py` (private activity and approved shared publication), `multimodal_ingest.py` (allow-listed RAW conversion), `branch_close_pack.py`·`release_status.py` (close/release checks), `operation_registry.py` (command registry).
 Run agent-specific scripts with `OBSIDIAN_AGENT_ID=<your agentId>`. Writes that need `--apply` or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
 
 ## Rules

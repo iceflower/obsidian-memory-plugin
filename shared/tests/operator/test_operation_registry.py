@@ -41,8 +41,21 @@ def test_read_only_operations_do_not_require_approval() -> None:
             assert not operation.approval_required, operation.name
 
 
+def test_promotion_memory_activity_and_ingest_operations_are_registered() -> None:
+    registry = load_module()
+    operations = {item.name: item for item in registry.OPERATIONS}
+    for name in ["promotion", "wiki_reconcile", "memory_consolidate", "memory_activity", "multimodal_ingest"]:
+        assert name in operations, name
+        assert operations[name].mode == "mutating"
+        assert operations[name].approval_required
+    assert "memory_recall" in operations
+    assert operations["memory_recall"].mode == "read_only"
+    assert not operations["memory_recall"].approval_required
+
+
 if __name__ == "__main__":
     test_registry_validates_without_issues()
     test_mutating_operations_require_approval()
     test_read_only_operations_do_not_require_approval()
+    test_promotion_memory_activity_and_ingest_operations_are_registered()
     print("operation_registry tests passed")

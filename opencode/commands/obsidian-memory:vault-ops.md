@@ -4,7 +4,7 @@ description: Obsidian memory vault operator tools — bridge / lessons / decisio
 
 Target: $ARGUMENTS (bridge | lessons | decisions | qualify | tower; if empty, show the table below and let the user choose)
 
-All run via `memory_op` (the plugin passes this agent's id automatically). Default is **read-only dry-run** — writes requiring `--apply`, `--mark`, or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
+All run via `memory_op` (the plugin passes this agent's id automatically). Default is **read-only/dry-run or runtime-local proposal** — canonical writes requiring `--apply`, `--mark`, or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
 
 | Purpose | Call |
 |---|---|

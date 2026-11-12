@@ -20,6 +20,7 @@
 //   node memory.js record --sha H [--converted P] [--summary P]   # update manifest after INGEST
 //   node memory.js graph                              # rebuild derived graph + GRAPH_READY review queue
 //   node memory.js retrieve "<query>"                 # graph/hybrid retrieval candidates (advisory)
+//   node memory.js recall "<query>" [--cwd DIR] [--type T] [--limit N] [--json]  # approved memory recall
 //   node memory.js op <name> [args...]                # run operator script (bridge_health, lesson_lint, ...)
 
 const fs = require("fs");
@@ -226,7 +227,8 @@ function listDrafts() {
 const OPS = [
   "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
   "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
-  "wiki_lint", "raw_intake", "wiki_review",
+  "wiki_lint", "raw_intake", "wiki_review", "promotion", "wiki_reconcile",
+  "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
 ];
 
 function py(script, args, cwd) {
@@ -333,6 +335,20 @@ function main() {
       if (!text) fail("retrieve needs a query");
       out = py("12-shared/graph/hybrid_retrieval.py", [text], path.join(S.vaultPath, "12-shared/graph"));
       break;
+    case "recall": {
+      if (!text) fail("recall needs a query");
+      const recallArgs = [
+        "--query", text,
+        "--vault", typeof flags.vault === "string" ? flags.vault : S.vaultPath,
+        "--agent-id", S.agentId,
+        "--cwd", typeof flags.cwd === "string" ? flags.cwd : process.cwd(),
+      ];
+      if (typeof flags.type === "string") recallArgs.push("--type", flags.type);
+      if (flags.limit !== undefined) recallArgs.push("--limit", String(flags.limit));
+      if (flags.json) recallArgs.push("--json");
+      out = py("12-shared/scripts/memory_recall.py", recallArgs);
+      break;
+    }
     case "op": {
       const [name, ...opArgs] = passthroughArgs();
       if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);

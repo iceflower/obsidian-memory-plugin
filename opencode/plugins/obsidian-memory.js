@@ -337,7 +337,7 @@ function buildContext(roots, repo) {
     `Vault: \`${roots.vaultPath}\` · agent_id: \`${AGENT_ID}\` · device_id: \`${CFG.deviceId}\` · private: \`${PRIVATE_NAME}/\` · shared: \`${SHARED_NAME}/\`` +
       (others.length ? ` · other agents (private — do NOT read/write unless the user asks): ${others.map((o) => `\`${o}/\``).join(", ")}` : ""),
     `- Language: write every vault entry (memory, decisions, corrections, wiki pages, log lines) and reply to the user in **${CFG.language}** (config \`language\`). Keep identifiers, paths and commands as-is.`,
-    "- Memory tools: memory_done (finished work), memory_focus, memory_decision (durable shared rule, append-only; attribution 'user' when the user stated it), memory_correction (your process mistake), memory_backlog, memory_search, memory_read, memory_append (private file; path = file name only, e.g. 'memory_active.md').",
+    "- Memory tools: memory_done (finished work), memory_focus, memory_decision (durable shared rule, append-only; attribution 'user' when the user stated it), memory_correction (your process mistake), memory_backlog, memory_search, memory_recall (approved scoped candidates), memory_read, memory_append (private file; path = file name only, e.g. 'memory_active.md').",
     "- Wiki/graph/operator tools: memory_wiki_lint, memory_raw_intake, memory_raw_record, memory_graph, memory_retrieve, memory_op. Vault install/repair/tool update: memory_setup.",
     "- Write only when it makes future work safer/faster/more accurate. Never store secrets. No H1 duplicating the file name in vault notes.",
     "- Always use the memory_* tools; never run another agent's memory CLI/scripts (e.g. the Claude Code plugin's memory.js), which would write under that agent's id.",
@@ -605,7 +605,7 @@ function runSetup(roots, { apply = false, updateTools = false } = {}) {
 const OPS = [
   "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
   "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
-  "wiki_review",
+  "wiki_review", "promotion", "wiki_reconcile", "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
 ]
 const AGENT_OPS = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"]
 
@@ -902,6 +902,14 @@ export default {
             "→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md"].join("\n")
         })
 
+      add("recall", "Read-only lexical and metadata recall over this agent's approved memory, shared active decisions, and Wiki. Other private roots, drafts, RAW, review, superseded, and archived entries are excluded. Returns JSON candidates; read the actual pages before durable claims.",
+        { query: { type: "string" }, cwd: { type: "string" }, type: { type: "string", enum: ["active", "corrections", "decisions", "lessons", "wiki"] }, limit: { type: "integer" } }, ["query"],
+        async (input) => runPy(roots, "12-shared/scripts/memory_recall.py", [
+          "--query", input.query, "--vault", roots.vaultPath, "--agent-id", AGENT_ID,
+          "--cwd", input.cwd || repo.cwd, "--json",
+          ...(input.type ? ["--type", input.type] : []), ...(input.limit ? ["--limit", String(input.limit)] : []),
+        ]))
+
       add("retrieve", "Advisory hybrid retrieval candidates from the graph for a query (run memory_graph first). Always read the actual pages before answering.",
         { query: { type: "string" } }, ["query"],
         async (input) => {
@@ -910,7 +918,7 @@ export default {
           return `${out}\n\n${readSafe(join(dir, "graphify-out", "retrieval_candidates.jsonl"), 6000)}`
         })
 
-      add("op", `Run a read-only operator script from 12-shared/scripts (dry-run by default; --apply/--mark only after user approval). Available: ${OPS.join(", ")}.`,
+      add("op", `Run an operator script from 12-shared/scripts (read-only/dry-run or runtime proposal by default; canonical apply only after explicit user approval). Available: ${OPS.join(", ")}.`,
         { name: { type: "string", enum: OPS }, args: { type: "string", description: "Extra CLI args, e.g. '--status' or 'query --query \"x\"'." } }, ["name"],
         async (input) => {
           if (!OPS.includes(input.name)) return `unknown op: ${input.name}`

@@ -8,6 +8,7 @@ description: Review autosaved session drafts (12-<agentId>/session-drafts/, stat
 Scope: what the user asked for — `current` (this conversation), `drafts`, or `all` (default = current conversation + unreviewed drafts)
 
 1. Get the unreviewed drafts with `node "<plugin>/scripts/memory.js" status` and `drafts`.
+   For a proposal-first structured promotion, use `CLI op memory_consolidate --vault "<vault>" --runtime "<runtime>" --agent-id "<agentId>" --source <draft> --json`, review with `promotion show`, and apply only after user approval. Run it again on the resulting drawer to propose wing updates. The manual steps below remain available for ad hoc cleanup.
 2. Read each draft (and the current conversation if `current`) and extract only:
    - **Meaningful finished work** → `done "<what/where/output location>"`
    - **Ongoing work, next actions** → edit Current Focus/Blockers in memory_active
