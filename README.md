@@ -1,54 +1,55 @@
 # obsidian-memory-plugin
 
-Obsidian 보관소(vault)를 AI 코딩 에이전트의 영구 메모리이자 LLM Wiki로 쓰게 해 주는 플러그인 모음이다.
-Claude Code, OpenCode, Google Antigravity, OpenAI Codex, Hermes Agent용 플러그인이 들어 있다. 다섯 플러그인은 같은 보관소와 같은 도구, 같은 규칙(`wiki/AGENTS.md`)을 함께 쓴다. 각 플러그인은 서로 의존하지 않으므로 필요한 것만 설치하면 된다.
+Obsidian 보관소(vault)를 AI 코딩 에이전트의 영구 메모리이자 LLM Wiki로 쓰게 해 주는 플러그인 모음이다. Claude Code, OpenCode, Google Antigravity, OpenAI Codex, Hermes Agent를 지원하며 필요한 런타임만 골라 설치할 수 있다. 다섯 플러그인은 같은 보관소, 공용 운영 도구, 같은 규칙(`wiki/AGENTS.md`)을 공유한다.
 
-에이전트는 세션이 끝나면 대화 내용을 잊는다. 이 플러그인은 에이전트가 하던 일, 사용자와 합의한 결정, 자신이 저지른 실수를 보관소의 Markdown 파일에 남기고 다음 세션을 시작할 때 그 내용을 다시 읽어 들인다. 같은 보관소에 문서·PDF·웹 글을 넣으면 에이전트가 출처를 기록하면서 요약·개념·인물 페이지로 정리한 위키를 함께 키운다.
+## 해결하려는 문제
+
+에이전트는 세션이 끝나면 대화 내용을 잊는다. 이 플러그인은 하던 일, 사용자와 합의한 결정, 반복하지 말아야 할 실수를 보관소의 Markdown 파일에 남기고 다음 세션에서 관련 내용을 다시 읽어 들인다. 문서·PDF·웹 글에서 얻은 지식은 출처와 함께 LLM Wiki에 축적해 작업 메모리와 구분한다.
 
 ## 주요 기능
 
-- 세션 시작 시 작업 현황, 공유 결정, 최근 교정 기록, 검토를 마친 교훈을 문맥으로 자동 주입
-- 압축(compaction)이나 세션 종료 전에 세션 초안을 자동 저장. 초안은 정본이 아니며 사용자가 검토한 뒤 정본으로 옮긴다
-- 다른 에이전트의 개인 폴더, 추가 전용 결정 로그, RAW 원본을 건드리려 하면 사용자 확인을 요청하는 보호 훅
-- 메모리 기록용 CLI(`done`, `decision`, `correction` 등): 형식·날짜·작성자 표기를 자동으로 맞춘다
-- LLM Wiki 작업 흐름: INGEST(출처 수집·변환·요약), QUERY(위키 근거 답변), LINT(구조 점검), RECONCILE(새 근거 반영)
-- 위키 링크 그래프와 링크 제안 검토 목록, 운영 점검 도구(Python 표준 라이브러리만 사용)
-- 정본을 바꾸는 작업은 변경 제안 → 사용자 승인 → 적용 순서로만 진행 (proposal-first)
+- 세션 시작 시 작업 현황, 공유 결정, 최근 교정 기록, 검토를 마친 교훈을 문맥으로 주입
+- 압축(compaction) 전후와 세션 종료 시 세션 초안 저장. 초안은 정본이 아니며 검토한 뒤 정본으로 옮긴다
+- 메모리 기록 CLI와 OpenCode용 `memory_*` 도구, 에이전트별 개인 폴더와 공유 폴더 분리
+- 다른 에이전트의 개인 폴더, 공유 결정 로그, RAW 원본의 무단 변경을 감지하는 보호 훅. 런타임에 따라 확인을 요청하거나 변경을 거부
+- LLM Wiki의 INGEST(수집·변환·요약), QUERY(근거 확인·답변), LINT(구조 점검), RECONCILE(새 근거 반영 제안), GRAPH(링크 그래프)
+- Markdown·텍스트뿐 아니라 PDF, DOCX·ODT, 이미지, 오디오를 RAW와 변환본으로 준비하는 수집 도구
+- 정본 변경 운영 도구의 제안 우선(proposal-first) 흐름: 변경 제안 → 사용자 승인 → 적용
 
 ## 빠른 시작
 
-필요: Node.js 18 이상, Python 3.9 이상, Obsidian 보관소 폴더.
+Node.js 18 이상, Python 3.9 이상, Obsidian 보관소로 쓸 폴더가 필요하다. PDF와 이미지 변환에는 각각 `pdftotext`, `tesseract`가 필요하고 오디오 변환에는 `--audio-converter`를 지정해야 한다.
 
 ```bash
-git clone <this repo> ~/personal-projects/obsidian-memory-plugin
+git clone https://github.com/iceflower/obsidian-memory-plugin.git ~/personal-projects/obsidian-memory-plugin
 cd ~/personal-projects/obsidian-memory-plugin
-node install.mjs                  # 대화형. 이 기기에 있는 도구를 찾아 모두 설치
-```
-
-비대화형 설치와 보관소 초기화:
-
-```bash
 node install.mjs all --yes --vault "~/Documents/agent-memory" --language Korean --device macbook --setup-vault
 ```
 
-설치 후 각 도구를 다시 시작한다. Codex는 `/hooks`에서 obsidian-memory 훅을 신뢰해야 훅이 실행된다. 업데이트는 `git pull && node install.mjs --yes`.
+저장소를 clone하거나 위키를 열 때는 읽기 권한이 있는 GitHub 계정으로 인증해야 한다. 모든 런타임에 설치하지 않으려면 `all` 대신 `claude`, `opencode`, `antigravity`, `codex`, `hermes` 중 필요한 대상을 지정한다. `node install.mjs`만 실행하면 대화형으로 설치한다.
+
+`--setup-vault`를 빼면 보관소 설정은 실제로 적용되지 않고 dry-run 결과만 표시된다. 재설치하면 기존 설치본을 백업하고 설정 파일은 빈 키만 채우며 보관소의 기존 노트는 덮어쓰지 않는다.
+
+설치 후 Claude Code는 다시 시작하거나 `/reload-plugins`를 실행하고 OpenCode와 Antigravity는 다시 시작한다. Codex는 `/hooks`에서 obsidian-memory 훅을 신뢰해야 한다. Hermes Agent는 새 세션부터 적용하며 gateway를 쓰면 재시작한다.
+
+업데이트는 `git pull && node install.mjs --yes`로 실행한다. 공용 Python 도구가 바뀌었다면 보관소에 설치된 도구도 별도로 갱신해야 한다.
 
 ## 문서
 
-자세한 내용은 [위키](https://github.com/iceflower/obsidian-memory-plugin/wiki)에 정리했다.
+상세 문서는 [프로젝트 위키](https://github.com/iceflower/obsidian-memory-plugin/wiki)에 다음과 같이 나눠 정리한다.
 
 | 문서 | 내용 |
 |---|---|
-| [에이전트 메모리 개념](https://github.com/iceflower/obsidian-memory-plugin/wiki/에이전트-메모리-개념) | 에이전트 메모리가 무엇이고 이 플러그인이 어떻게 나눠 저장하는지 |
-| [LLM Wiki 개념](https://github.com/iceflower/obsidian-memory-plugin/wiki/LLM-Wiki-개념) | Karpathy의 LLM Wiki 패턴과 이 플러그인의 구현 |
-| [보관소 구조](https://github.com/iceflower/obsidian-memory-plugin/wiki/보관소-구조) | 폴더 구성, 페이지 유형, 머리말(frontmatter), Git 정책 |
-| [기능 상세](https://github.com/iceflower/obsidian-memory-plugin/wiki/기능-상세) | 훅, CLI, 위키 작업, 그래프, 운영 도구, 보호 장치 |
-| [제안 우선 작업 흐름](https://github.com/iceflower/obsidian-memory-plugin/wiki/제안-우선-작업-흐름) | 변경 제안·승인·적용과 회상, 활동 기록, 다중 형식 수집 |
-| [런타임별 통합](https://github.com/iceflower/obsidian-memory-plugin/wiki/런타임별-통합) | Claude Code · OpenCode · Antigravity · Codex · Hermes 차이 |
-| [설치와 설정](https://github.com/iceflower/obsidian-memory-plugin/wiki/설치와-설정) | 설치기 옵션, 설정 파일과 키, 여러 기기·도구가 보관소 공유 |
-| [개발 가이드](https://github.com/iceflower/obsidian-memory-plugin/wiki/개발-가이드) | 저장소 구조, 코어 공유 방식, 검사와 테스트 |
+| 에이전트 메모리 개념 | 에이전트 메모리의 종류와 저장 방식 |
+| LLM Wiki 개념 | Karpathy의 LLM Wiki 패턴과 이 플러그인의 구현 |
+| 보관소 구조 | 폴더 구성, 페이지 유형, 머리말(frontmatter), Git 정책 |
+| 기능 상세 | 훅, CLI, 위키 작업, 그래프, 운영 도구, 보호 장치 |
+| 제안 우선 작업 흐름 | 변경 제안·승인·적용, 회상, 활동 기록, 다중 형식 수집 |
+| 런타임별 통합 | 다섯 런타임의 훅 규격과 동작 차이 |
+| 설치와 설정 | 전체 설치 옵션, 설정 파일과 키, 보관소 공유, 업데이트 |
+| 개발 가이드 | 저장소 구조, 코어 공유 방식, 검사와 테스트 |
 
-도구별 세부 사항은 `claude/README.md`, `antigravity/README.md`, `codex/README.md`, `hermes/README.md`에 있다.
+런타임별 세부 사항은 [Claude Code](claude/README.md), [Antigravity](antigravity/README.md), [Codex](codex/README.md), [Hermes Agent](hermes/README.md) 안내에 있다.
 
 ## 출처와 라이선스
 
