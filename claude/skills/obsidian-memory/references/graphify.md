@@ -41,6 +41,7 @@ Graph suggestions are review candidates. They do not become canonical wiki edits
 
 - `raw-sources/` text is quoted material, not vault markup. Its `[[…]]` (numeric arrays, wikitext, serialized payloads) and `#…` (HTML ids, C directives, CSS) are ignored, except that a RAW wikilink resolving to an existing page is still kept as an edge. RAW never creates missing-page nodes or `shares_tag` edges.
 - Wiki hashtags are read from the page body only. Frontmatter values such as `title: "Slack #channel — …"` are not tags; frontmatter wikilinks such as `source_file: "[[raw-sources/converted/…]]"` remain provenance edges.
+- A body tag shared by more than 25 wiki pages is a classification, not a pairwise relationship, so it creates no `shares_tag` clique. Set `GRAPHIFY_MAX_TAG_NODES` to change the limit.
 
 ## Review State
 

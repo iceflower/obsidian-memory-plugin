@@ -248,6 +248,8 @@ tag_to_nodes: dict[str, set] = {}
 CODE_FENCE_RE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 HEX_COLOR_RE = re.compile(r"^[0-9a-f]{3}(?:[0-9a-f]{3})?$")
+# 너무 많은 페이지가 공유하는 태그는 관계가 아니라 분류다 — 모든 쌍을 잇지 않는다
+MAX_TAG_NODES = int(os.environ.get("GRAPHIFY_MAX_TAG_NODES", "25"))
 
 
 def strip_code(text: str) -> str:
@@ -306,6 +308,8 @@ for node_id, raw_text in id_to_text.items():
 vault_ids = {n["id"] for n in nodes.values() if n.get("folder") != "__missing__"}
 for tag, ids in tag_to_nodes.items():
     ids = sorted(ids & vault_ids)
+    if len(ids) > MAX_TAG_NODES:
+        continue
     for i in range(len(ids)):
         for j in range(i + 1, len(ids)):
             relation = f"shares_tag:{tag}"

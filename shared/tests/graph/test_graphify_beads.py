@@ -22,13 +22,15 @@ HYBRID = ROOT / "hybrid_retrieval.py"
 RAW_SOURCE = FIXTURE / "raw-sources" / "articles" / "raw-source.md"
 
 
-def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=None, vault: Path = FIXTURE) -> None:
+def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=None, vault: Path = FIXTURE, max_tag_nodes=None) -> None:
     env = os.environ.copy()
     env["GRAPHIFY_VAULT"] = str(vault)
     env["GRAPHIFY_OUT"] = str(out_dir)
     env["GRAPHIFY_REVIEW_STATE"] = str(review_state)
     if history_limit is not None:
         env["GRAPHIFY_HISTORY_LIMIT"] = str(history_limit)
+    if max_tag_nodes is not None:
+        env["GRAPHIFY_MAX_TAG_NODES"] = str(max_tag_nodes)
     subprocess.run([sys.executable, str(script)], cwd=str(ROOT), env=env, check=True)
 
 
@@ -116,6 +118,38 @@ def check_suggestions_refresh_without_missing(tmp: Path) -> None:
     text = stale.read_text(encoding="utf-8")
     assert "stale target" not in text, "stale wikilink-suggestions.md was left in place"
     assert "## [[" not in text, "clean vault reported missing targets"
+
+
+def check_oversized_tag_clique(tmp: Path) -> None:
+    """A tag shared by too many pages is a classification, not a pairwise relationship."""
+    vault = tmp / "clique-vault"
+    shutil.copytree(FIXTURE, vault)
+    for index in range(26):
+        (vault / "wiki" / "summaries" / f"briefing-{index:02d}.md").write_text(
+            f"# Briefing {index}\n\n#broadcast/test\n", encoding="utf-8"
+        )
+    out = tmp / "clique-out"
+    out.mkdir()
+    review_state = tmp / "clique-review-state.jsonl"
+    review_state.write_text("", encoding="utf-8")
+    run_script(EXTRACT, out, review_state, vault=vault)
+    data = json.loads((out / "graph.json").read_text(encoding="utf-8"))
+    relations = {e["relation"] for e in data["links"]}
+    assert "shares_tag:broadcast/test" not in relations, "oversized tag became a clique"
+    assert "shares_tag:shared/test" in relations, "small shared tag was dropped"
+
+    # Boundary: exactly 25 pages is allowed, while an explicit limit of 24 rejects them.
+    (vault / "wiki" / "summaries" / "briefing-25.md").unlink()
+    out25 = tmp / "clique-out-25"
+    out25.mkdir()
+    run_script(EXTRACT, out25, review_state, vault=vault)
+    data25 = json.loads((out25 / "graph.json").read_text(encoding="utf-8"))
+    assert "shares_tag:broadcast/test" in {e["relation"] for e in data25["links"]}, "25-page boundary was rejected"
+    out_override = tmp / "clique-out-override"
+    out_override.mkdir()
+    run_script(EXTRACT, out_override, review_state, vault=vault, max_tag_nodes=24)
+    data_override = json.loads((out_override / "graph.json").read_text(encoding="utf-8"))
+    assert "shares_tag:broadcast/test" not in {e["relation"] for e in data_override["links"]}, "GRAPHIFY_MAX_TAG_NODES override was ignored"
 
 
 def main() -> None:
@@ -211,6 +245,7 @@ def main() -> None:
 
         check_raw_and_frontmatter_noise(tmp)
         check_suggestions_refresh_without_missing(tmp)
+        check_oversized_tag_clique(tmp)
         assert RAW_SOURCE.read_text(encoding="utf-8") == original_raw, "raw source was modified"
 
         print("fixture checks passed")
