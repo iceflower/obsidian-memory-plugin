@@ -370,7 +370,7 @@ function recallCandidates(roots, repo) {
   const byPath = new Map()
   for (const query of queries) {
     try {
-      const out = execFileSync(CFG.python, [script, "--query", query, "--vault", roots.vaultPath, "--agent-id", AGENT_ID, "--cwd", repo.cwd || roots.vaultPath, "--limit", String(limit), "--json"], {
+      const out = execFileSync(CFG.python, [script, "--query", query, "--vault", roots.vaultPath, "--agent-id", AGENT_ID, "--cwd", repo.cwd || roots.vaultPath, "--limit", String(limit * 3), "--json"], {
         encoding: "utf8",
         timeout: 5000,
         env: toolEnv(),
@@ -382,7 +382,22 @@ function recallCandidates(roots, repo) {
       }
     } catch {}
   }
-  const rows = [...byPath.values()].sort((a, b) => Number(b.score) - Number(a.score)).slice(0, limit)
+  // Files the context already injects (or pure navigation pages) are not useful recall candidates.
+  const skipExact = new Set([
+    `${PRIVATE_NAME}/memory_active.md`,
+    `${PRIVATE_NAME}/memory_corrections.md`,
+    `${SHARED_NAME}/memory_decisions.md`,
+    `${SHARED_NAME}/memory_projects.md`,
+    `${SHARED_NAME}/memory_repos.md`,
+    `${SHARED_NAME}/memory_tools.md`,
+    "wiki/index.md",
+    "wiki/log.md",
+    "wiki/AGENTS.md",
+  ])
+  const rows = [...byPath.values()]
+    .filter((r) => !skipExact.has(String(r.path || "")) && !String(r.path || "").startsWith(`${PRIVATE_NAME}/lessons/`))
+    .sort((a, b) => Number(b.score) - Number(a.score))
+    .slice(0, limit)
   const query = queries.join(", ")
   const lines = []
   for (const r of rows) {

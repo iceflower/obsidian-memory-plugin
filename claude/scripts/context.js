@@ -119,6 +119,22 @@ function lessonRules(lessonsDir, maxChars) {
   ].join("\n");
 }
 
+// Files the context already injects (or pure navigation pages) are not useful recall candidates.
+function recallSkip(privateName, sharedName) {
+  const exact = new Set([
+    `${privateName}/memory_active.md`,
+    `${privateName}/memory_corrections.md`,
+    `${sharedName}/memory_decisions.md`,
+    `${sharedName}/memory_projects.md`,
+    `${sharedName}/memory_repos.md`,
+    `${sharedName}/memory_tools.md`,
+    "wiki/index.md",
+    "wiki/log.md",
+    "wiki/AGENTS.md",
+  ]);
+  return (p) => exact.has(p) || p.startsWith(`${privateName}/lessons/`);
+}
+
 // Opt-in (config `autoApply.recall.enabled: true`): inject memory_recall.py candidates for the
 // current repo. Advisory only — they are lexical candidates, not evidence.
 function recallCandidates(S, repo) {
@@ -135,7 +151,7 @@ function recallCandidates(S, repo) {
   for (const query of queries) {
     try {
       const data = parseJson(
-        execFileSync(S.python, [script, "--query", query, "--vault", S.vaultPath, "--agent-id", S.agentId, "--cwd", repo.cwd || S.vaultPath, "--limit", String(limit), "--json"], {
+        execFileSync(S.python, [script, "--query", query, "--vault", S.vaultPath, "--agent-id", S.agentId, "--cwd", repo.cwd || S.vaultPath, "--limit", String(limit * 3), "--json"], {
           encoding: "utf8",
           timeout: 5000,
           env: toolEnv(S),
@@ -149,7 +165,11 @@ function recallCandidates(S, repo) {
       }
     } catch {}
   }
-  const rows = [...byPath.values()].sort((a, b) => Number(b.score) - Number(a.score)).slice(0, limit);
+  const skip = recallSkip(S.privateName, S.sharedName);
+  const rows = [...byPath.values()]
+    .filter((r) => !skip(String(r.path || "")))
+    .sort((a, b) => Number(b.score) - Number(a.score))
+    .slice(0, limit);
   const query = queries.join(", ");
   const lines = [];
   for (const r of rows) {
