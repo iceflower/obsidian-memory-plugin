@@ -37,6 +37,11 @@ Generated actions use stable IDs like `gq-a1b2c3d4e5` and can include:
 
 Graph suggestions are review candidates. They do not become canonical wiki edits until a human/operator accepts them and edits the wiki intentionally.
 
+### Extraction scope
+
+- `raw-sources/` text is quoted material, not vault markup. Its `[[…]]` (numeric arrays, wikitext, serialized payloads) and `#…` (HTML ids, C directives, CSS) are ignored, except that a RAW wikilink resolving to an existing page is still kept as an edge. RAW never creates missing-page nodes or `shares_tag` edges.
+- Wiki hashtags are read from the page body only. Frontmatter values such as `title: "Slack #channel — …"` are not tags; frontmatter wikilinks such as `source_file: "[[raw-sources/converted/…]]"` remain provenance edges.
+
 ## Review State
 
 `review-state.jsonl` is append-only. One JSON object per line. The newest record for an ID wins.

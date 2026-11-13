@@ -22,9 +22,9 @@ HYBRID = ROOT / "hybrid_retrieval.py"
 RAW_SOURCE = FIXTURE / "raw-sources" / "articles" / "raw-source.md"
 
 
-def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=None) -> None:
+def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=None, vault: Path = FIXTURE) -> None:
     env = os.environ.copy()
-    env["GRAPHIFY_VAULT"] = str(FIXTURE)
+    env["GRAPHIFY_VAULT"] = str(vault)
     env["GRAPHIFY_OUT"] = str(out_dir)
     env["GRAPHIFY_REVIEW_STATE"] = str(review_state)
     if history_limit is not None:
@@ -44,6 +44,78 @@ def graph_ids(out_dir: Path) -> tuple[set[str], set[str], dict]:
     node_ids = {n["stable_id"] for n in data["nodes"]}
     edge_ids = {e["edge_id"] for e in data["links"]}
     return node_ids, edge_ids, data
+
+
+def check_raw_and_frontmatter_noise(tmp: Path) -> None:
+    """RAW text and frontmatter values are not link/tag sources, but real links and body tags still are."""
+    vault = tmp / "noisy-vault"
+    shutil.copytree(FIXTURE, vault)
+    (vault / "raw-sources" / "converted").mkdir(parents=True)
+    (vault / "raw-sources" / "converted" / "noisy-raw.md").write_text(
+        "# Noisy Raw\n\n"
+        "Matrix [[0,7]] and wikitext [[radial basis functions]].\n"
+        "#include <stdio.h>\n"
+        "<a href=\"#top\"> #mobile-menu #shared/test\n"
+        "Quotes [[Target Concept]].\n",
+        encoding="utf-8",
+    )
+    for name in ("channel-one", "channel-two"):
+        (vault / "wiki" / "summaries" / f"{name}.md").write_text(
+            f"---\ntitle: \"Slack #channel-x — {name}\"\ntype: summary\n"
+            f"source_file: \"[[raw-sources/converted/noisy-raw]]\"\n---\n\nSee [[Source Concept]].\n",
+            encoding="utf-8",
+        )
+    # A wiki path that merely contains "raw-sources" is still a wiki page.
+    (vault / "wiki" / "concepts" / "raw-sources-notes.md").write_text(
+        "# Raw Sources Notes\n\nPoints at [[Lookalike Missing]].\n\n#shared/test\n",
+        encoding="utf-8",
+    )
+    review_state = tmp / "noisy-review-state.jsonl"
+    review_state.write_text("", encoding="utf-8")
+    out = tmp / "noisy-out"
+    out.mkdir()
+    run_script(EXTRACT, out, review_state, vault=vault)
+    run_script(SUGGEST, out, review_state, vault=vault)
+    data = json.loads((out / "graph.json").read_text(encoding="utf-8"))
+    nodes = {n["id"]: n for n in data["nodes"]}
+    missing = {n["label"] for n in nodes.values() if n.get("folder") == "__missing__"}
+    assert "Missing Concept" in missing, "missing link from a wiki page must still be reported"
+    assert "Lookalike Missing" in missing, "wiki path containing 'raw-sources' was treated as RAW"
+    assert not missing & {"0,7", "radial basis functions"}, f"RAW text created missing pages: {missing}"
+    raw_id = next(i for i, n in nodes.items() if n.get("source_file") == "raw-sources/converted/noisy-raw.md")
+    raw_links = {(e["target"], e["relation"]) for e in data["links"] if e["source"] == raw_id}
+    assert ("target-concept", "links_to") in raw_links, "RAW link to an existing page was dropped"
+    page_edges = {(e["source"], e["target"], e["relation"]) for e in data["links"]}
+    for relation in ("links_to", "derived_from"):
+        assert ("channel-one", raw_id, relation) in page_edges, f"frontmatter source_file {relation} edge was dropped"
+    lookalike_tags = [e for e in data["links"] if e["relation"] == "shares_tag:shared/test" and "raw-sources-notes" in (e["source"], e["target"])]
+    assert lookalike_tags, "body tag on a lookalike wiki path was dropped"
+    relations = {e["relation"] for e in data["links"]}
+    assert "shares_tag:shared/test" in relations, "body tag shared by wiki pages was dropped"
+    for noise in ("include", "mobile-menu", "top", "channel-x"):
+        assert f"shares_tag:{noise}" not in relations, f"noise tag became an edge: {noise}"
+    raw_tag_edges = [e for e in data["links"] if e["relation"].startswith("shares_tag:") and raw_id in (e["source"], e["target"])]
+    assert not raw_tag_edges, "RAW text contributed hashtags"
+    ready = (out / "GRAPH_READY.md").read_text(encoding="utf-8")
+    assert "[[0,7]]" not in ready and "radial basis functions" not in ready
+
+
+def check_suggestions_refresh_without_missing(tmp: Path) -> None:
+    """With zero missing targets, an old wikilink-suggestions.md must not survive the rebuild."""
+    vault = tmp / "clean-vault"
+    shutil.copytree(FIXTURE, vault)
+    source = vault / "wiki" / "concepts" / "source-concept.md"
+    source.write_text(source.read_text(encoding="utf-8").replace(" and [[Missing Concept]]", ""), encoding="utf-8")
+    out = tmp / "clean-out"
+    out.mkdir()
+    stale = out / "wikilink-suggestions.md"
+    stale.write_text("## [[stale target]]\n", encoding="utf-8")
+    review_state = tmp / "clean-review-state.jsonl"
+    review_state.write_text("", encoding="utf-8")
+    run_script(EXTRACT, out, review_state, vault=vault)
+    text = stale.read_text(encoding="utf-8")
+    assert "stale target" not in text, "stale wikilink-suggestions.md was left in place"
+    assert "## [[" not in text, "clean vault reported missing targets"
 
 
 def main() -> None:
@@ -136,6 +208,10 @@ def main() -> None:
         assert skipped_id not in history4, "older skipped decision exceeded the history cap"
         assert "historical=3" in ready4, "total historical count was lost"
         assert len(review_state.read_text(encoding="utf-8").splitlines()) == 3
+
+        check_raw_and_frontmatter_noise(tmp)
+        check_suggestions_refresh_without_missing(tmp)
+        assert RAW_SOURCE.read_text(encoding="utf-8") == original_raw, "raw source was modified"
 
         print("fixture checks passed")
     finally:

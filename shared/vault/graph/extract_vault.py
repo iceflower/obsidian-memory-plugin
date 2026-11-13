@@ -259,6 +259,8 @@ for node_id, raw_text in id_to_text.items():
     src_file = nodes[node_id]["source_file"]
     node = nodes[node_id]
     text = strip_code(raw_text)
+    # RAW 원문은 인용된 자료다. 배열·위키텍스트·HTML 조각의 `[[…]]`·`#…`는 이 vault의 링크·태그가 아니다.
+    is_raw = src_file.startswith("raw-sources/")
 
     for m in WIKILINK_RE.finditer(text):
         target_name = m.group(1).strip()
@@ -269,6 +271,9 @@ for node_id, raw_text in id_to_text.items():
         )
         # 코드 안의 `[[`, `]]` 같은 문자열은 빈 대상이 된다 — 링크로 보지 않는다
         if not tgt_id or tgt_id == node_id:
+            continue
+        # RAW의 링크는 실제 페이지로 풀릴 때만 연결한다 — 누락 페이지 제안을 만들지 않는다
+        if is_raw and (tgt_id not in nodes or nodes[tgt_id].get("folder") == "__missing__"):
             continue
         if tgt_id not in nodes:
             nodes[tgt_id] = {
@@ -287,7 +292,11 @@ for node_id, raw_text in id_to_text.items():
         if target_file.startswith("raw-sources/") or target_file.startswith("wiki/drawers/") or "raw-sources/" in target_name or "drawer-" in target_name:
             edges.append(make_edge(node_id, tgt_id, "derived_from", "EXTRACTED", src_file, review_state))
 
-    for tm in TAG_RE.finditer(text):
+    if is_raw:
+        continue
+    # frontmatter 값(예: title의 "Slack #채널명")은 본문 태그가 아니다
+    frontmatter = FRONTMATTER_RE.match(text)
+    for tm in TAG_RE.finditer(text[frontmatter.end() if frontmatter else 0:]):
         tag = tm.group(1).lower()
         # CSS 색상(`background-color: #ecf1e8`)은 태그가 아니다
         if tag in ("md", "markdown", "obsidian") or HEX_COLOR_RE.match(tag):
@@ -362,19 +371,22 @@ data = node_link_data(G)
 print(f"wrote {OUT}/graph.json")
 
 missing = {n["id"]: n["label"] for n in nodes.values() if n.get("folder") == "__missing__"}
-if missing:
-    lines = [
-        "# Wikilink Suggestions - missing targets",
-        "",
-        "These wikilinks point to pages that do not exist yet. Review and create the page or fix spelling.",
-        "",
-    ]
-    for nid, lbl in sorted(missing.items()):
-        sources = sorted({e["source_file"] for e in edges if e["target"] == nid})
-        lines.append(f"## [[{lbl}]]")
-        lines.append(f"- action_id: `{stable_id('gq', 'create_missing_page', nid, lbl)}`")
-        for s in sources[:5]:
-            lines.append(f"- source: `{s}`")
-        lines.append("")
-    (OUT / "wikilink-suggestions.md").write_text("\n".join(lines), encoding="utf-8")
-    print(f"wrote {OUT}/wikilink-suggestions.md  ({len(missing)} missing targets)")
+# 누락 대상이 없어도 항상 다시 써서 이전 실행의 보고서가 남지 않게 한다
+lines = [
+    "# Wikilink Suggestions - missing targets",
+    "",
+    "These wikilinks point to pages that do not exist yet. Review and create the page or fix spelling.",
+    "",
+]
+if not missing:
+    lines.append("No missing targets.")
+    lines.append("")
+for nid, lbl in sorted(missing.items()):
+    sources = sorted({e["source_file"] for e in edges if e["target"] == nid})
+    lines.append(f"## [[{lbl}]]")
+    lines.append(f"- action_id: `{stable_id('gq', 'create_missing_page', nid, lbl)}`")
+    for s in sources[:5]:
+        lines.append(f"- source: `{s}`")
+    lines.append("")
+(OUT / "wikilink-suggestions.md").write_text("\n".join(lines), encoding="utf-8")
+print(f"wrote {OUT}/wikilink-suggestions.md  ({len(missing)} missing targets)")
