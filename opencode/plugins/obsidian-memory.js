@@ -20,7 +20,7 @@
 //   keys: vaultPath, agentId, deviceId, language, python, maxContextChars (env OBSIDIAN_* overrides each key)
 // v1 backup: obsidian-memory.js.v1.bak
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, realpathSync } from "fs"
+import { readFileSync, writeFileSync, existsSync, mkdirSync, appendFileSync, readdirSync, realpathSync, statSync } from "fs"
 import { join, resolve, relative, isAbsolute, sep, dirname } from "path"
 import { homedir, hostname } from "os"
 import { createHash } from "crypto"
@@ -84,7 +84,30 @@ function loadSettings() {
     python: String(pick("OBSIDIAN_PYTHON", "python", process.platform === "win32" ? "python" : "python3")),
     privateName: String(pick("OBSIDIAN_PRIVATE_ROOT", "privateRoot", `12-${agentId}`)),
     maxContextChars: Number(pick("OBSIDIAN_CONTEXT_MAX_CHARS", "maxContextChars", 20000)),
+    autoApply: autoApplyPolicy(env.OBSIDIAN_AUTO_APPLY, file.autoApply),
   }
+}
+
+// Opt-in auto-apply policy (config key `autoApply`; env OBSIDIAN_AUTO_APPLY JSON overrides).
+// Same contract as the Claude core (lib.js): off unless `enabled: true`; auto_apply.py enforces limits.
+function autoApplyPolicy(envValue, fileValue) {
+  if (envValue) {
+    try {
+      const parsed = JSON.parse(envValue)
+      if (parsed && typeof parsed === "object") return parsed
+    } catch {}
+  }
+  return fileValue && typeof fileValue === "object" ? fileValue : {}
+}
+
+// Same location as promotion.py default_runtime_root(): outside the vault, keyed by the vault path.
+function runtimeRoot(vaultPath) {
+  if (process.env.OBSIDIAN_MEMORY_RUNTIME_ROOT) return resolve(expandHome(process.env.OBSIDIAN_MEMORY_RUNTIME_ROOT))
+  let real = resolve(vaultPath)
+  try {
+    real = realpathSync(real)
+  } catch {}
+  return join(homedir(), ".obsidian-memory", "runtime", createHash("sha256").update(real).digest("hex").slice(0, 16))
 }
 
 const CFG = loadSettings()
@@ -282,7 +305,8 @@ function wikiSummary(vaultPath) {
   return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory:wiki, /obsidian-memory:wiki-ingest, /obsidian-memory:wiki-lint, /obsidian-memory:vault-ops`
 }
 
-// Same rules as context.js lessonRules: active + human_reviewed lessons only, `rule` line, highest impact first.
+// Same rules as context.js lessonRules: active + (human_reviewed or auto_activated) lessons, `rule` line,
+// highest impact first; auto-activated ones are marked "(auto)".
 function lessonRules(lessonsDir, maxChars) {
   let files = []
   try {
@@ -303,11 +327,14 @@ function lessonRules(lessonsDir, maxChars) {
     const m = readSafe(join(lessonsDir, f), 20000).match(/^---\n([\s\S]*?)\n---/)
     if (!m) continue
     const fm = m[1]
-    if (field(fm, "status") !== "active" || field(fm, "human_reviewed") !== "true") continue
+    const reviewed = field(fm, "human_reviewed") === "true"
+    const auto = field(fm, "auto_activated") === "true"
+    if (field(fm, "status") !== "active" || (!reviewed && !auto)) continue
     const rule = field(fm, "rule")
     if (!rule) continue
     rows.push({
       id: field(fm, "id") || f.replace(/\.md$/, ""),
+      auto: !reviewed,
       rule,
       impact: Number(field(fm, "impact_1_5")) || 0,
       confirmed: Number(field(fm, "confirmed_count")) || 0,
@@ -316,17 +343,90 @@ function lessonRules(lessonsDir, maxChars) {
   rows.sort((a, b) => b.impact - a.impact || b.confirmed - a.confirmed || a.id.localeCompare(b.id))
   const picked = []
   for (const r of rows) {
-    const line = `- \`${r.id}\`: ${r.rule}`
+    const line = `- \`${r.id}\`${r.auto ? " (auto)" : ""}: ${r.rule}`
     if (picked.length && [...picked, line].join("\n").length > maxChars) break
     picked.push(line)
   }
   if (!picked.length) return ""
   const more = rows.length - picked.length
   return [
-    "Reviewed rules from your own repeated mistakes — apply them before acting in the matching situation.",
+    "Rules from your own repeated mistakes — apply them before acting in the matching situation. (auto) = activated by the auto-apply policy, not yet human-reviewed.",
     ...picked,
     ...(more ? [`(${more} more active lesson(s) not shown — read the lessons/ files directly)`] : []),
   ].join("\n")
+}
+
+// Opt-in (config `autoApply.recall.enabled: true`): memory_recall.py candidates for the current repo.
+function recallCandidates(roots, repo) {
+  const policy = (CFG.autoApply && CFG.autoApply.recall) || {}
+  if (policy.enabled !== true) return ""
+  const script = join(roots.vaultPath, "12-shared", "scripts", "memory_recall.py")
+  // memory_recall matches ALL query terms, so run one query per repo identifier and merge.
+  const queries = [...new Set([...(repo.needles || []).map((n) => String(n).split("/").pop()), repo.branch]
+    .filter((n) => n && n.length >= 3 && !/^(main|master|develop|dev|trunk|HEAD)$/i.test(n)))].slice(0, 3)
+  if (!queries.length || !existsSync(script)) return ""
+  const limit = Math.max(1, Math.min(Number(policy.limit) || 5, 20))
+  const maxChars = Math.max(200, Number(policy.maxChars) || 1500)
+  const byPath = new Map()
+  for (const query of queries) {
+    try {
+      const out = execFileSync(CFG.python, [script, "--query", query, "--vault", roots.vaultPath, "--agent-id", AGENT_ID, "--cwd", repo.cwd || roots.vaultPath, "--limit", String(limit), "--json"], {
+        encoding: "utf8",
+        timeout: 5000,
+        env: toolEnv(),
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+      for (const r of JSON.parse(out).results || []) {
+        const prev = byPath.get(r.path)
+        if (!prev || Number(r.score) > Number(prev.score)) byPath.set(r.path, r)
+      }
+    } catch {}
+  }
+  const rows = [...byPath.values()].sort((a, b) => Number(b.score) - Number(a.score)).slice(0, limit)
+  const query = queries.join(", ")
+  const lines = []
+  for (const r of rows) {
+    const line = `- \`${r.path}\` (${r.type || "?"}): ${String(r.snippet || "").replace(/\s+/g, " ").slice(0, 200)}`
+    if ([...lines, line].join("\n").length > maxChars) break
+    lines.push(line)
+  }
+  if (!lines.length) return ""
+  return [`Recall candidates for \`${query}\` (advisory — read the page before relying on it):`, ...lines].join("\n")
+}
+
+function toolEnv() {
+  return {
+    ...process.env,
+    OBSIDIAN_AGENT_ID: AGENT_ID,
+    OBSIDIAN_PRIVATE_ROOT: PRIVATE_NAME,
+    OBSIDIAN_DEVICE_ID: CFG.deviceId,
+    OBSIDIAN_AUTO_APPLY: JSON.stringify(CFG.autoApply || {}),
+    PYTHONDONTWRITEBYTECODE: "1",
+  }
+}
+
+// Opt-in (config `autoApply.enabled: true`): after a draft save, apply policy-eligible proposals and
+// lesson activations via auto_apply.py. Throttled (10 min) and never throws.
+const AUTO_APPLY_INTERVAL_MS = 10 * 60 * 1000
+function maybeAutoApply(roots) {
+  if (!CFG.autoApply || CFG.autoApply.enabled !== true) return
+  const script = join(roots.vaultPath, "12-shared", "scripts", "auto_apply.py")
+  if (!existsSync(script)) return
+  const marker = join(runtimeRoot(roots.vaultPath), "auto-apply", `last-run-${AGENT_ID}`)
+  try {
+    if (Date.now() - statSync(marker).mtimeMs < AUTO_APPLY_INTERVAL_MS) return
+  } catch {}
+  try {
+    mkdirSync(dirname(marker), { recursive: true })
+    writeFileSync(marker, new Date().toISOString(), "utf8")
+    execFileSync(CFG.python, [script, "--vault", roots.vaultPath, "--agent-id", AGENT_ID, "run", "--json"], {
+      cwd: roots.vaultPath,
+      encoding: "utf8",
+      timeout: 15000,
+      env: toolEnv(),
+      stdio: ["ignore", "pipe", "ignore"],
+    })
+  } catch {}
 }
 
 function buildContext(roots, repo) {
@@ -353,6 +453,7 @@ function buildContext(roots, repo) {
   add(`${SHARED_NAME}/memory_decisions.md`, decisionsExcerpt(readSafe(join(roots.sharedRoot, "memory_decisions.md")), repo.needles, 5000))
   add(`${PRIVATE_NAME}/memory_corrections.md (latest 3)`, latestSections(readSafe(join(roots.privateRoot, "memory_corrections.md"), 8000), 3))
   add(`${PRIVATE_NAME}/lessons (active)`, lessonRules(join(roots.privateRoot, "lessons"), 2500))
+  add("memory_recall (auto-injected)", recallCandidates(roots, repo))
   for (const f of ["memory_projects.md", "memory_repos.md", "memory_tools.md"]) {
     add(`${SHARED_NAME}/${f}`, sectionExcerpt(readSafe(join(roots.sharedRoot, f), 12000), repo.needles, 1500))
   }
@@ -468,6 +569,7 @@ function saveDraft(roots, repo, { sessionID, messages, trigger, minPrompts = 1 }
     .filter((l) => l !== null)
     .join("\n")
   writeFileSync(draftPath, draft, "utf8")
+  maybeAutoApply(roots)
 }
 
 // --- vault setup (own copy of the vault assets; idempotent and non-destructive) ---
@@ -606,6 +708,9 @@ const OPS = [
   "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
   "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
   "wiki_review", "promotion", "wiki_reconcile", "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
+  "inbox_triage", "raw_inbox_import", "pdf_conversion_plan", "raw_provenance", "git_raw_guard",
+  "compile_drawers", "graph_review", "session_registry", "operator_readiness", "script_auditor",
+  "memory_gates", "next_best_tests", "vault_lock", "auto_apply",
 ]
 const AGENT_OPS = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"]
 
@@ -618,7 +723,7 @@ function runPy(roots, script, args = [], cwd) {
       encoding: "utf8",
       maxBuffer: 32 * 1024 * 1024,
       timeout: 120000,
-      env: { ...process.env, OBSIDIAN_AGENT_ID: AGENT_ID, OBSIDIAN_PRIVATE_ROOT: PRIVATE_NAME, OBSIDIAN_DEVICE_ID: CFG.deviceId, PYTHONDONTWRITEBYTECODE: "1" },
+      env: toolEnv(),
     }).trimEnd()
   } catch (e) {
     return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim()
@@ -639,9 +744,15 @@ function splitArgs(s) {
 function permissionReason(roots, resource) {
   if (!roots || typeof resource !== "string") return null
   const target = realish(resource.replace(/^~(?=$|\/)/, homedir()))
+  if (target === realish(CONFIG_FILE)) {
+    return "The obsidian-memory config holds the opt-in autoApply policy (automatic canonical writes). Change it only on an explicit user request."
+  }
   const vault = realish(roots.vaultPath)
   if (!isInside(target, vault)) return null
   const parts = relative(vault, target).split(sep)
+  if (parts[0] === SHARED_NAME && parts[1] === "locks") {
+    return "12-shared/locks/ holds cross-device lease records — change them only through vault_lock.py / memory_activity claim/complete."
+  }
   if (/^12-/.test(parts[0]) && parts[0] !== SHARED_NAME && parts[0] !== PRIVATE_NAME) {
     return `\`${parts[0]}/\` is another agent's private memory (memory isolation). Only with explicit user request.`
   }

@@ -4,5 +4,11 @@
   "deviceId": "macbook",
   "language": "Korean",
   "python": "python3",
-  "maxContextChars": 20000
+  "maxContextChars": 20000,
+  "autoApply": {
+    "enabled": false,
+    "proposals": { "maxChangedLines": 80 },
+    "lessons": { "enabled": false, "types": ["case"], "minConfirmed": 3, "minConfidence": 4, "maxContradicted": 0 },
+    "recall": { "enabled": false, "limit": 5, "maxChars": 1500 }
+  }
 }

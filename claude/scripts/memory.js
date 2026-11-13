@@ -22,6 +22,8 @@
 //   node memory.js retrieve "<query>"                 # graph/hybrid retrieval candidates (advisory)
 //   node memory.js recall "<query>" [--cwd DIR] [--type T] [--limit N] [--json]  # approved memory recall
 //   node memory.js op <name> [args...]                # run operator script (bridge_health, lesson_lint, ...)
+//   node memory.js gates [--no-hash] [--json]          # memory_gates check-all (read-only release gates)
+//   node memory.js auto-apply [plan|run|audit|rollback --proposal-id P]  # opt-in policy (config autoApply)
 
 const fs = require("fs");
 const path = require("path");
@@ -229,6 +231,9 @@ const OPS = [
   "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
   "wiki_lint", "raw_intake", "wiki_review", "promotion", "wiki_reconcile",
   "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
+  "inbox_triage", "raw_inbox_import", "pdf_conversion_plan", "raw_provenance", "git_raw_guard",
+  "compile_drawers", "graph_review", "session_registry", "operator_readiness", "script_auditor",
+  "memory_gates", "next_best_tests", "vault_lock", "auto_apply",
 ];
 
 function py(script, args, cwd) {
@@ -355,6 +360,15 @@ function main() {
       const agentOps = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"];
       if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
       out = py(`12-shared/scripts/${name}.py`, opArgs);
+      break;
+    }
+    case "gates":
+      out = py("12-shared/scripts/memory_gates.py", ["check-all", ...passthroughArgs()]);
+      break;
+    case "auto-apply": {
+      const args = passthroughArgs();
+      if (!args.length) args.push("plan");
+      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args]);
       break;
     }
     case "context":

@@ -135,10 +135,24 @@ That label is part of the safety contract. The agent should still read direct so
 | `promotion.py` | Immutable exact-change proposals, approval manifests, stale-target checks, atomic apply, and lifecycle records | proposal-first; approve/apply require operator approval |
 | `wiki_reconcile.py` | Newer-evidence candidates and evidence-bound Wiki/index/log reconciliation proposals | semantic replacement is agent-authored; support/conflict do not write |
 | `memory_consolidate.py` | Session/drawer to drawer/wing plus review-only decision and draft lesson candidates | proposal-first; source documents remain |
-| `memory_recall.py` | Scoped lexical/metadata recall over approved memory and Wiki | read-only; no vector layer or automatic injection |
-| `memory_activity.py` | Content-addressed private activity, approved shared publication, and claim-once handoff | runtime-local by default; shared append only through promotion |
+| `memory_recall.py` | Scoped lexical/metadata recall over approved memory and Wiki | read-only; no vector layer; context injection only with opt-in `autoApply.recall` |
+| `memory_activity.py` | Content-addressed private activity, approved shared publication, and claim-once handoff | runtime-local by default; shared append only through promotion; cross-device claim lease via `vault_lock.py` |
 | `multimodal_ingest.py` | Allow-listed local document/media conversion into RAW and converted provenance Markdown | dry-run default; apply requires approval and never overwrites RAW |
 | `lesson_lint.py` / `lesson_review_board.py` | Validate and review private operational lessons before promotion | read-only; no activation |
+| `inbox_triage.py` | Classify RAW INBOX files: needs_intake / needs_conversion / needs_summary / done / conflict / zero-byte / unsupported, with the next command | read-only |
+| `raw_inbox_import.py` | Manifest rows plus converted Markdown (md/txt/html) for `new` inbox files; RAW never moved | plan default; apply needs `--apply` + approval; conflicts abort the batch |
+| `pdf_conversion_plan.py` | PDF conversion backlog with page counts and planned `pdftotext` commands | read-only; never converts |
+| `raw_provenance.py` | Manifest vs RAW/converted/summary hashes and frontmatter | read-only release gate; exit 1 on blockers |
+| `git_raw_guard.py` | Staged (or `--tracked`) RAW binaries, oversized and generated files, other agents' roots | read-only pre-commit gate; skipped outside Git |
+| `compile_drawers.py` | Uncompiled drawers and their wing targets; `propose` delegates to `memory_consolidate` | proposal-first |
+| `graph_review.py` | Open GRAPH_READY actions minus review-state; `mark` decisions; `propose` accepted wikilinks | mark/propose need approval; wiki edits only via promotion |
+| `session_registry.py` | Session draft counts, stale drafts, incomplete frontmatter, days without Recently Done | read-only |
+| `operator_readiness.py` | Python, setup dirs, required scripts, private files, routing, runtime root, optional tools | read-only; exit 1 on blockers |
+| `script_auditor.py` | Compile, stdlib-only imports, py3.9 annotations, ungated writes, network modules, asset drift | read-only |
+| `memory_gates.py` | `check-all`: blocking + advisory gates in one run | read-only; exit 1 on blocking failures |
+| `next_best_tests.py` | Prioritized next checks from gates, auto-apply audit, locks, retrieval baseline | read-only |
+| `vault_lock.py` | Cross-device lease locks in `12-shared/locks` (sync-file mode) | acquire/release/complete need `--apply` + approval; verify after sync |
+| `auto_apply.py` | Opt-in policy auto-apply of own eligible proposals and lesson activation | off by default; audited; rollback needs approval |
 | Routing Feedback Ledger | Documented pattern for reviewing skill-routing quality with evidence level, causal confidence, and runtime/approval separation | recommended contract, not a bundled recorder |
 
 ---
@@ -190,16 +204,16 @@ Semantic or vector search should only be considered after repeated, recorded mis
 ## Example Commands
 
 ```bash
-python3 assets/operator/operation_registry.py
-python3 assets/operator/retrieval_eval.py query --query "raw provenance summary bridge"
-python3 assets/operator/retrieval_eval.py report
-python3 assets/operator/bridge_health.py --vault /path/to/vault --status
-python3 assets/operator/skill_repo_audit.py --repo-path /path/to/agents --skills-dir agent-skills --installed ~/.agents/skills
-python3 assets/operator/release_status.py --repo . --intent public-obsidian-memory
-python3 assets/operator/branch_close_pack.py --root /path/to/vault --agent codex --md
-python3 assets/operator/release_surface_check.py --profile public-skill --standalone /path/to/obsidian-memory
-python3 assets/operator/decision_review_board.py --root /path/to/vault --agent codex --md
-python3 assets/operator/lesson_review_board.py --root /path/to/vault --agent codex --json
+python3 12-shared/scripts/operation_registry.py
+python3 12-shared/scripts/retrieval_eval.py query --query "raw provenance summary bridge"
+python3 12-shared/scripts/retrieval_eval.py report
+python3 12-shared/scripts/bridge_health.py --vault /path/to/vault --status
+python3 12-shared/scripts/skill_repo_audit.py --repo-path /path/to/agents --skills-dir agent-skills --installed ~/.agents/skills
+python3 12-shared/scripts/release_status.py --repo . --intent public-obsidian-memory
+python3 12-shared/scripts/branch_close_pack.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/release_surface_check.py --profile public-skill --standalone /path/to/obsidian-memory
+python3 12-shared/scripts/decision_review_board.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/lesson_review_board.py --root /path/to/vault --agent codex --json
 ```
 
 Write modes, where present, must remain explicit and approval-gated.

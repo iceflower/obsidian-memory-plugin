@@ -74,10 +74,10 @@ Before testing a new retrieval pattern, prove the current control plane is stabl
 Recommended checks:
 
 ```bash
-python3 assets/operator/release_status.py --repo . --intent public-obsidian-memory
-python3 assets/operator/release_surface_check.py --profile public-skill --standalone .
-python3 assets/operator/retrieval_eval.py report
-python3 assets/operator/bridge_health.py --vault /path/to/vault --status
+python3 12-shared/scripts/release_status.py --repo . --intent public-obsidian-memory
+python3 12-shared/scripts/release_surface_check.py --profile public-skill --standalone .
+python3 12-shared/scripts/retrieval_eval.py report
+python3 12-shared/scripts/bridge_health.py --vault /path/to/vault --status
 ```
 
 For a private vault with its own operator script, run the local equivalent.

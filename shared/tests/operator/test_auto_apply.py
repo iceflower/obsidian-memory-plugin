@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
+SCRIPT = ROOT / "auto_apply.py"
+AGENT = "claude-test"
+
+
+def load(name: str):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    spec = importlib.util.spec_from_file_location(name, ROOT / f"{name}.py")
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def lesson(confirmed: int = 4, kind: str = "case") -> str:
+    return f"""---
+id: {kind}-fixture
+type: {kind}
+status: draft
+created: 2026-01-01
+updated: 2026-01-01
+source: test
+confidence_1_5: 4
+impact_1_5: 4
+confirmed_count: {confirmed}
+contradicted_count: 0
+human_reviewed: false
+anchors:
+  domain: memory
+  situation: fixture
+  trigger: test
+  stakes: safety
+  actors: agent
+  environment: fixture
+  circumstances: test
+  purpose: prevent-repeat-error
+  method: test
+summary: fixture summary
+rule: fixture rule
+evidence:
+  - fixture
+contradictions: []
+---
+
+# fixture
+"""
+
+
+def setup(tmp: str):
+    vault = Path(tmp) / "vault"
+    runtime = Path(tmp) / "runtime"
+    (vault / "wiki").mkdir(parents=True)
+    (vault / "wiki/page.md").write_text("line one\nevidence line\n", encoding="utf-8")
+    (vault / "wiki/evidence.md").write_text("line one\nevidence line\n", encoding="utf-8")
+    return vault, runtime
+
+
+def propose(promotion, vault, runtime, target, new_text, *, agent=AGENT, kind="wiki_reconcile"):
+    path = vault / target
+    expected = promotion._sha(path.read_bytes()) if path.exists() else None
+    return promotion.create_proposal(
+        vault_root=vault, runtime_root=runtime, kind=kind, agent_id=agent,
+        changes=[promotion.ChangeSpec(target, new_text, "test", expected_sha256=expected, expect_missing=not path.exists())],
+        evidence=[promotion.Evidence("wiki/evidence.md", 2, "evidence line")],
+        risk="test", verification=["test"],
+    )["proposal_id"]
+
+
+ENABLED = {"enabled": True, "lessons": {"enabled": True}}
+
+
+def test_disabled_policy_does_nothing() -> None:
+    auto = load("auto_apply")
+    promotion = load("promotion")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        pid = propose(promotion, vault, runtime, "wiki/page.md", "line one\nevidence line\nmore\n")
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy({}))
+        assert result["status"] == "disabled"
+        assert promotion.proposal_status(runtime, pid) == "pending"
+
+
+def test_eligible_proposal_is_applied_audited_and_rollbackable() -> None:
+    auto = load("auto_apply")
+    promotion = load("promotion")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        pid = propose(promotion, vault, runtime, "wiki/page.md", "line one\nevidence line\nmore\n")
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy(ENABLED))
+        assert [a["proposal_id"] for a in result["applied"]] == [pid]
+        assert (vault / "wiki/page.md").read_text(encoding="utf-8").endswith("more\n")
+        audit = auto.read_audit(runtime)
+        assert audit[-1]["decision"] == "applied"
+        try:
+            auto.rollback(vault=vault, runtime_root=runtime, proposal_id=pid, operator_approved=False)
+        except auto.AutoApplyError:
+            pass
+        else:
+            raise AssertionError("rollback needs approval")
+        auto.rollback(vault=vault, runtime_root=runtime, proposal_id=pid, operator_approved=True)
+        assert (vault / "wiki/page.md").read_text(encoding="utf-8") == "line one\nevidence line\n"
+        assert promotion.proposal_status(runtime, pid) == "rolled_back"
+
+
+def test_ineligible_proposals_are_skipped_with_reasons() -> None:
+    auto = load("auto_apply")
+    promotion = load("promotion")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        (vault / "12-shared").mkdir()
+        (vault / "12-shared/memory_decisions.md").write_text("- old\n", encoding="utf-8")
+        rewrite = propose(promotion, vault, runtime, "12-shared/memory_decisions.md", "- changed\n", kind="memory_consolidate")
+        big = propose(promotion, vault, runtime, "wiki/big.md", "".join(f"l{i}\n" for i in range(200)))
+        secret = propose(promotion, vault, runtime, "wiki/s.md", "token = abcdef123456\n")
+        stale = propose(promotion, vault, runtime, "wiki/page.md", "x\n")
+        (vault / "wiki/page.md").write_text("edited meanwhile\n", encoding="utf-8")
+        other = propose(promotion, vault, runtime, "wiki/o.md", "o\n", agent="someone-else")
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy(ENABLED))
+        assert not result["applied"]
+        reasons = {s["proposal_id"]: " ".join(s["reasons"]) for s in result["skipped"]}
+        assert "append-only" in reasons[rewrite]
+        assert "maxChangedLines" in reasons[big]
+        assert "secret" in reasons[secret]
+        assert "changed since proposal" in reasons[stale]
+        assert other not in reasons and promotion.proposal_status(runtime, other) == "pending"
+
+
+def test_lesson_activation_only_for_thresholds_and_marks_auto() -> None:
+    auto = load("auto_apply")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        lessons = vault / f"12-{AGENT}/lessons"
+        lessons.mkdir(parents=True)
+        (lessons / "case-fixture.md").write_text(lesson(4), encoding="utf-8")
+        (lessons / "pattern-fixture.md").write_text(lesson(9, "pattern"), encoding="utf-8")
+        weak = lesson(1).replace("case-fixture", "case-weak")
+        (lessons / "case-weak.md").write_text(weak, encoding="utf-8")
+        policy = auto.load_policy(ENABLED)
+        planned = {l["id"]: l for l in auto.plan(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=policy)["lessons"]}
+        assert planned["case-fixture"]["eligible"]
+        assert not planned["pattern-fixture"]["eligible"] and not planned["case-weak"]["eligible"]
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=policy)
+        assert len(result["lesson_proposals"]) == 1 and len(result["applied"]) == 1
+        text = (lessons / "case-fixture.md").read_text(encoding="utf-8")
+        assert "status: active" in text and "auto_activated: true" in text and "human_reviewed: false" in text
+        assert "status: draft" in (lessons / "case-weak.md").read_text(encoding="utf-8")
+        again = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=policy)
+        assert not again["lesson_proposals"]
+
+
+def test_cli_plan_reads_policy_from_env_and_runtime_must_be_outside_vault() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        env = {**os.environ, "OBSIDIAN_AUTO_APPLY": json.dumps({"enabled": True}), "OBSIDIAN_AGENT_ID": AGENT}
+        out = subprocess.run([sys.executable, str(SCRIPT), "--vault", str(vault), "--runtime-root", str(runtime), "plan", "--json"], env=env, capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        assert json.loads(out.stdout)["enabled"] is True
+        bad = subprocess.run([sys.executable, str(SCRIPT), "--vault", str(vault), "--runtime-root", str(vault / "rt"), "run"], env=env, capture_output=True, text=True)
+        assert bad.returncode == 1
+
+
+if __name__ == "__main__":
+    test_disabled_policy_does_nothing()
+    test_eligible_proposal_is_applied_audited_and_rollbackable()
+    test_ineligible_proposals_are_skipped_with_reasons()
+    test_lesson_activation_only_for_thresholds_and_marks_auto()
+    test_cli_plan_reads_policy_from_env_and_runtime_must_be_outside_vault()
+    print("auto_apply tests passed")

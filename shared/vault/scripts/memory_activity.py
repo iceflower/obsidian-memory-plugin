@@ -13,6 +13,7 @@ import time
 from pathlib import Path, PurePosixPath
 
 from promotion import ChangeSpec, Evidence, create_proposal, default_runtime_root, ensure_runtime_root
+import vault_lock
 
 
 SCHEMA_VERSION = 1
@@ -135,10 +136,15 @@ def _read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def _event_by_id(runtime_root: Path, event_id: str) -> dict:
+def _event_by_id(runtime_root: Path, event_id: str, vault_root: Path | None = None) -> dict:
     for event in _read_jsonl(runtime_root / RAW_EVENTS):
         if event.get("event_id") == event_id:
             return event
+    if vault_root is not None:
+        # Handoffs published from another device only exist in the synced shared log.
+        for event in _read_jsonl(_shared_activity_target(vault_root)):
+            if event.get("event_id") == event_id and set(event) == EVENT_FIELDS:
+                return event
     raise ValueError(f"unknown activity event: {event_id}")
 
 
@@ -286,22 +292,48 @@ def list_events(
     ]
 
 
+HANDOFF_CLAIM_TTL = 7 * 24 * 3600
+
+
+def handoff_lock_name(event_id: str) -> str:
+    return f"handoff:{event_id}"
+
+
 def claim_handoff(
     *, runtime_root: Path, event_id: str, agent_id: str, apply: bool = False,
+    vault_root: Path | None = None, device_id: str = "", ttl: int = HANDOFF_CLAIM_TTL,
 ) -> dict:
-    event = _event_by_id(runtime_root, event_id)
+    """Claim a handoff once.
+
+    Runtime-local claim-once always applies. When `vault_root` and `device_id` are given the
+    claim is also published as a cross-device lease in 12-shared/locks (vault_lock.py, sync-file
+    mode): another device that already holds or completed the claim blocks this one, and after
+    the vault syncs `vault_lock.py verify --name handoff:<id>` tells which claimant won.
+    """
+    event = _event_by_id(runtime_root, event_id, vault_root)
     if event["kind"] != "handoff":
         raise ValueError("only kind=handoff events can be claimed")
     lifecycle_path = runtime_root / "memory-activity/handoff-lifecycle.jsonl"
+    distributed = vault_root is not None and bool(device_id)
+    lock_name = handoff_lock_name(event_id)
 
     def existing_claim() -> dict | None:
         return next((row for row in _read_jsonl(lifecycle_path) if row.get("event_id") == event_id), None)
 
+    def remote_holder() -> str | None:
+        if not distributed:
+            return None
+        holder = vault_lock.lock_state(vault_root, lock_name)["holder"]
+        return holder if holder and holder != vault_lock.owner_key(agent_id, device_id) else None
+
     claimed = existing_claim()
     if claimed:
         raise RuntimeError(f"handoff already claimed: {event_id}")
+    holder = remote_holder()
+    if holder:
+        raise RuntimeError(f"handoff already claimed on another device by {holder}: {event_id}")
     if not apply:
-        return {"status": "dry-run", "event": event, "agent_id": agent_id}
+        return {"status": "dry-run", "event": event, "agent_id": agent_id, "distributed_lock": lock_name if distributed else None}
 
     lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = lifecycle_path.with_suffix(".lock")
@@ -310,6 +342,15 @@ def claim_handoff(
         claimed = existing_claim()
         if claimed:
             raise RuntimeError(f"handoff already claimed: {event_id}")
+        lease = None
+        if distributed:
+            try:
+                lease = vault_lock.acquire(
+                    vault_root, lock_name, agent_id=agent_id, device_id=device_id, ttl=ttl,
+                    note=f"handoff claim {event_id}", apply=True,
+                )["record"]
+            except vault_lock.LockHeld as exc:
+                raise RuntimeError(f"handoff already claimed on another device: {exc}") from exc
         record = {
             "schema_version": SCHEMA_VERSION,
             "event_id": event_id,
@@ -317,12 +358,25 @@ def claim_handoff(
             "agent_id": agent_id,
             "claimed_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
         }
+        if lease:
+            record["device_id"] = device_id
+            record["distributed_lock"] = lock_name
+            record["lease_expires_at"] = lease["lease_expires_at"]
         with lifecycle_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        if lease:
+            record = {**record, "confirmed": False, "next": f"after sync run: vault_lock.py verify --name {lock_name}"}
         return record
     finally:
         os.close(descriptor)
         lock_path.unlink(missing_ok=True)
+
+
+def complete_handoff(
+    *, vault_root: Path, event_id: str, agent_id: str, device_id: str, apply: bool = False,
+) -> dict:
+    """Mark a claimed handoff done in the shared lease so it never expires back to free."""
+    return vault_lock.complete(vault_root, handoff_lock_name(event_id), agent_id=agent_id, device_id=device_id, apply=apply)
 
 
 def _require_approval(apply: bool) -> None:
@@ -377,8 +431,19 @@ def main(argv: list[str] | None = None) -> int:
     claim = subparsers.add_parser("claim")
     claim.add_argument("--event-id", required=True)
     claim.add_argument("--agent-id", required=True)
+    claim.add_argument("--device-id", default=os.environ.get("OBSIDIAN_DEVICE_ID", ""),
+                       help="publish a cross-device lease in 12-shared/locks (default: $OBSIDIAN_DEVICE_ID)")
+    claim.add_argument("--local-only", action="store_true", help="skip the cross-device lease")
+    claim.add_argument("--ttl", type=int, default=HANDOFF_CLAIM_TTL)
     claim.add_argument("--apply", action="store_true")
     claim.add_argument("--json", action="store_true")
+
+    complete = subparsers.add_parser("complete")
+    complete.add_argument("--event-id", required=True)
+    complete.add_argument("--agent-id", required=True)
+    complete.add_argument("--device-id", default=os.environ.get("OBSIDIAN_DEVICE_ID", ""))
+    complete.add_argument("--apply", action="store_true")
+    complete.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     vault_root = Path(args.vault).expanduser().resolve()
@@ -408,10 +473,19 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "list":
             events = list_events(runtime_root=runtime_root, kind=args.kind, visibility=args.visibility)
             result = {"status": "ok", "count": len(events), "events": events}
+        elif args.command == "complete":
+            _require_approval(args.apply)
+            result = complete_handoff(
+                vault_root=vault_root, event_id=args.event_id, agent_id=args.agent_id,
+                device_id=args.device_id, apply=args.apply,
+            )
         else:
             _require_approval(args.apply)
+            distributed = not args.local_only and bool(args.device_id)
             result = claim_handoff(
                 runtime_root=runtime_root, event_id=args.event_id, agent_id=args.agent_id, apply=args.apply,
+                vault_root=vault_root if distributed else None, device_id=args.device_id if distributed else "",
+                ttl=args.ttl,
             )
     except (ValueError, PermissionError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

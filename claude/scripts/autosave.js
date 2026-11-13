@@ -7,7 +7,10 @@
 
 const fs = require("fs");
 const path = require("path");
-const { loadSettings, parseJson, readStdin, shortHash, today } = require("./lib");
+const { execFileSync } = require("child_process");
+const { loadSettings, parseJson, readStdin, runtimeRoot, shortHash, today, toolEnv } = require("./lib");
+
+const AUTO_APPLY_INTERVAL_MS = 10 * 60 * 1000;
 
 const MIN_PROMPTS_FOR_SESSION_END = 3;
 
@@ -119,7 +122,39 @@ function saveDraft(S, meta, t) {
   const target = path.join(S.draftRoot, `draft-${today()}-${S.agentId}-${sid}.md`);
   if (fs.existsSync(target) && !/^status:\s*draft\s*$/m.test(fs.readFileSync(target, "utf8"))) return "";
   fs.writeFileSync(target, render(S, meta, t), "utf8");
+  maybeAutoApply(S);
   return target;
+}
+
+// Opt-in (config `autoApply.enabled: true`): after a draft is saved, let auto_apply.py apply the
+// policy-eligible proposals / lesson activations. Throttled so per-turn hooks (Antigravity Stop)
+// do not run it every turn. Never throws: a failed run only leaves a note on stderr.
+function maybeAutoApply(S, { force = false } = {}) {
+  if (!S.autoApply || S.autoApply.enabled !== true) return "";
+  const script = path.join(S.vaultPath, "12-shared", "scripts", "auto_apply.py");
+  if (!fs.existsSync(script)) return "";
+  const marker = path.join(runtimeRoot(S.vaultPath), "auto-apply", `last-run-${S.agentId}`);
+  try {
+    if (!force && Date.now() - fs.statSync(marker).mtimeMs < AUTO_APPLY_INTERVAL_MS) return "";
+  } catch {}
+  try {
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, new Date().toISOString(), "utf8");
+    const out = execFileSync(S.python, [script, "--vault", S.vaultPath, "--agent-id", S.agentId, "run", "--json"], {
+      cwd: S.vaultPath,
+      encoding: "utf8",
+      timeout: 15000,
+      env: toolEnv(S),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const result = parseJson(out, {});
+    const applied = (result.applied || []).length;
+    if (applied) process.stderr.write(`obsidian-memory: auto-apply applied ${applied} proposal(s) — see \`auto_apply.py audit\`\n`);
+    return out;
+  } catch (e) {
+    process.stderr.write(`obsidian-memory auto-apply: ${String(e.message || e).split("\n")[0]}\n`);
+    return "";
+  }
 }
 
 function main() {
@@ -134,7 +169,7 @@ function main() {
   if (target) process.stderr.write(`obsidian-memory: session draft saved → ${target}\n`);
 }
 
-module.exports = { MIN_PROMPTS_FOR_SESSION_END, clip, saveDraft };
+module.exports = { MIN_PROMPTS_FOR_SESSION_END, clip, maybeAutoApply, saveDraft };
 
 if (require.main === module) {
   try {

@@ -80,7 +80,9 @@ CLI recall "RAW provenance" --type wiki --limit 5 --json
 
 Recall searches the current agent's active memory and corrections, shared active decisions, active human-reviewed lessons, and active Wiki pages. Other agents' private roots, session drafts, RAW, review/draft/pending entries, superseded entries, and archived entries are excluded by default.
 
-Results contain `path`, `type`, `status`, `updated`, `score`, `snippet`, and `why`. They are lexical/metadata candidates, not evidence or instructions. Read the actual pages before acting. No automatic context injection, synonym expansion, vector search, or external service is used.
+Results contain `path`, `type`, `status`, `updated`, `score`, `snippet`, and `why`. They are lexical/metadata candidates, not evidence or instructions. Read the actual pages before acting. No synonym expansion, vector search, or external service is used. Every query term must match (AND).
+
+Context injection is off by default. With the opt-in policy `autoApply.recall.enabled: true` (see Auto-Apply below), the SessionStart context gets a bounded `memory_recall (auto-injected)` block: one recall query per repo identifier (repo name, non-default branch), merged by path, limited by `limit`/`maxChars`. The block is labeled advisory.
 
 OpenCode exposes the same backend as `memory_recall` and always supplies its own configured agent id.
 
@@ -103,7 +105,17 @@ CLI op memory_activity --vault "$VAULT" --runtime "$RUNTIME" list --visibility s
 CLI op memory_activity --vault "$VAULT" --runtime "$RUNTIME" claim --event-id evt_... --agent-id "$AGENT" --apply --json
 ```
 
-Event ids are content-addressed. Secret patterns are rejected. Record and publish use lock-serialized, duplicate-safe appends. Handoff claims are claim-once within the runtime. Claim state is runtime-local, so it is not a cross-device distributed lock.
+Event ids are content-addressed. Secret patterns are rejected. Record and publish use lock-serialized, duplicate-safe appends. Handoff claims are claim-once within the runtime.
+
+Cross-device claims: when a device id is known (`--device-id`, default `$OBSIDIAN_DEVICE_ID`), `claim` also writes a lease record through `vault_lock.py` (`12-shared/locks/<slug>/<agent>@<device>.json`) and finds handoffs that reached this device only through the synced `12-shared/memory_activity.jsonl`. A live lease of another owner blocks the claim. `--local-only` skips the lease. When the work is done, `memory_activity complete --event-id ... --apply` marks the lease completed so it never expires back to free.
+
+```bash
+CLI op vault_lock list
+CLI op vault_lock verify --name handoff:evt_...        # after the vault has synced
+MEMORY_OPERATOR_APPROVED=1 CLI op memory_activity --vault "$VAULT" complete --event-id evt_... --agent-id "$AGENT" --apply
+```
+
+`vault_lock.py` is sync-file based. Each owner writes only its own file, so the sync tool never merges two writers of one file. The winner is the earliest `acquired_at` among live records, with ties broken by owner key. This is a weak guarantee: two devices that claim before either has synced both see `acquired` locally. Once the vault has synced, exactly one wins `verify`. `verify` returns `confirmed` only for the winner after the settle window (`--settle`, default 300 s, which should be at least the sync interval). The loser must yield. A Git push lease mode (commit the record, a rejected push means another device won) is a TODO for when the vault has a dedicated Git remote.
 
 Do not put transcripts, tool output, passwords, tokens, private keys, or other secrets in summaries or refs.
 
@@ -130,9 +142,29 @@ Every source must remain inside an `--allow` root after symlink resolution. `--b
 
 This step creates no summary or Wiki page. Continue with the normal INGEST procedure: read the converted file, write the summary and knowledge pages, update index/log, and record provenance.
 
+## Auto-Apply (opt-in)
+
+`auto_apply.py` is off unless the plugin config has `autoApply.enabled: true`. Turning it on is the user's standing approval. Inside that approval every step is still bounded, hash-checked, audited, and reversible.
+
+```json
+"autoApply": {
+  "enabled": true,
+  "proposals": {"kinds": ["memory_consolidate", "wiki_reconcile", "memory_activity", "graph_review", "lesson_activation"],
+                "maxChangedLines": 80,
+                "allowTargets": ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-{agent}/"],
+                "appendOnly": ["12-shared/memory_decisions.md", "*.jsonl", "wiki/log.md"]},
+  "lessons": {"enabled": true, "types": ["case"], "minConfirmed": 3, "minConfidence": 4, "maxContradicted": 0},
+  "recall": {"enabled": true, "limit": 5, "maxChars": 1500}
+}
+```
+
+- Proposals: only this agent's pending proposals are considered. A proposal is applied only when its kind is allow-listed, it has not expired, and every target is allow-listed and unchanged since the proposal (sha256). The diff must fit `maxChangedLines`, append-only targets must be pure appends, and the added text must contain no secret patterns. Such a proposal gets an approval (note `auto-apply policy <sha>`) and is applied through `promotion.py`. RAW paths and other agents' roots are always refused.
+- Lessons: a `status: draft` lesson becomes a `lesson_activation` proposal that sets `status: active`, `auto_activated: true`, and `auto_activated_at`. This happens only when the lesson has the right type (default `case` only; patterns and principles still need human review per `lesson_lint`), meets the confirmed/confidence/contradicted thresholds, and passes `lesson_lint` as active. The context marks such rules `(auto)` until a human sets `human_reviewed: true`.
+- Trigger: after each session-draft save (PreCompact/SessionEnd/Stop/OpenCode compaction). The run is throttled to once per 10 minutes and never blocks the hook. Manual commands: `CLI auto-apply plan|run|audit`.
+- Audit and undo: every applied, skipped, or failed decision is recorded in `<runtime>/auto-apply/audit.jsonl`. `MEMORY_OPERATOR_APPROVED=1 CLI auto-apply rollback --proposal-id prop_...` restores `old_text` if the target still equals what auto-apply wrote.
+
 ## Deliberately Deferred
 
 - Nightly or morning background jobs.
-- Automatic canonical edits, automatic lesson activation, or automatic dynamic context injection.
 - Mandatory vector/semantic search, a database-only memory layer, or an external memory service.
-- Cross-device distributed handoff locking.
+- Git push lease mode for `vault_lock.py` (needs a dedicated vault Git remote).

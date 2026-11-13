@@ -133,8 +133,30 @@ function loadSettings() {
     privateRoot: path.join(vaultPath, privateName),
     draftRoot: path.join(vaultPath, privateName, "session-drafts"),
     maxContextChars: Number(pick(["OBSIDIAN_CONTEXT_MAX_CHARS"], "maxContextChars", 20000)),
+    autoApply: autoApplyPolicy(env.OBSIDIAN_AUTO_APPLY, file.autoApply),
     vaultExists: fs.existsSync(vaultPath),
   };
+}
+
+// Opt-in auto-apply policy (config key `autoApply`, env OBSIDIAN_AUTO_APPLY as JSON overrides it).
+// Off unless `enabled: true`; the Python side (12-shared/scripts/auto_apply.py) enforces every limit.
+function autoApplyPolicy(envValue, fileValue) {
+  if (envValue) {
+    const parsed = parseJson(envValue, null);
+    if (parsed && typeof parsed === "object") return parsed;
+  }
+  return fileValue && typeof fileValue === "object" ? fileValue : {};
+}
+
+// Same location as promotion.py default_runtime_root(): outside the vault, keyed by the vault path.
+function runtimeRoot(vaultPath) {
+  if (process.env.OBSIDIAN_MEMORY_RUNTIME_ROOT) return path.resolve(expandHome(process.env.OBSIDIAN_MEMORY_RUNTIME_ROOT));
+  let real = path.resolve(vaultPath);
+  try {
+    real = fs.realpathSync(real);
+  } catch {}
+  const key = crypto.createHash("sha256").update(real).digest("hex").slice(0, 16);
+  return path.join(os.homedir(), ".obsidian-memory", "runtime", key);
 }
 
 // Env passed to the vault's Python tools so they record the right agent/device.
@@ -144,6 +166,7 @@ function toolEnv(S) {
     OBSIDIAN_AGENT_ID: S.agentId,
     OBSIDIAN_PRIVATE_ROOT: S.privateName,
     OBSIDIAN_DEVICE_ID: S.deviceId,
+    OBSIDIAN_AUTO_APPLY: JSON.stringify(S.autoApply || {}),
     PYTHONDONTWRITEBYTECODE: "1",
   };
 }
@@ -211,6 +234,7 @@ module.exports = {
   readSafe,
   readStdin,
   repoInfo,
+  runtimeRoot,
   shortHash,
   today,
 };

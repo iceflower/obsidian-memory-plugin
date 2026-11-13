@@ -6,6 +6,8 @@
 //   - shared memory_decisions.md (append-only)    → ask (use `memory.js decision` instead)
 //   - existing RAW originals (raw-sources/pdfs, 00 RAW INBOX) → ask (never overwrite RAW)
 //   - shared tool scripts (12-shared/scripts|graph/*.py) → ask (plugin-managed)
+//   - cross-device lease records (12-shared/locks/)  → ask (use vault_lock.py / memory_activity claim)
+//   - the plugin config file (obsidian-memory.json) → ask (it holds the opt-in autoApply policy)
 // Bash: asks only when the command looks like a write AND names a protected path
 // (reads like cat/grep/ls pass; the memory.js CLI is the sanctioned writer and passes).
 // Everything else passes through untouched.
@@ -29,6 +31,9 @@ function realish(p) {
 }
 
 function pathReason(target, S) {
+  if (S.configFile && target === realish(S.configFile)) {
+    return "The obsidian-memory config holds the opt-in `autoApply` policy (automatic canonical writes). Change it only on an explicit user request.";
+  }
   const vault = realish(S.vaultPath);
   if (!isInside(target, vault)) return null;
 
@@ -42,6 +47,9 @@ function pathReason(target, S) {
   }
   if (relParts[0] === "12-shared" && ["scripts", "graph"].includes(relParts[1]) && target.endsWith(".py")) {
     return "Shared tool scripts in 12-shared are plugin-managed (`memory.js setup --apply --update-tools`). Editing them affects every agent using this vault.";
+  }
+  if (relParts[0] === "12-shared" && relParts[1] === "locks") {
+    return "12-shared/locks/ holds cross-device lease records. Change them only through `vault_lock.py` or `memory_activity claim/complete`, never by hand.";
   }
   if (target === path.join(realish(S.sharedRoot), "memory_decisions.md")) {
     return `memory_decisions.md is an append-only shared log. Add new decisions with \`node "${S.cli}" decision "..."\`; changing or superseding an existing decision needs user approval.`;

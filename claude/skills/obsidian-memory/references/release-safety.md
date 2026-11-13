@@ -89,11 +89,11 @@ Blocking failures:
 
 ## Pre-Commit Guard Pattern
 
-If you add scripts, provide a pre-commit hook that runs:
+This port ships both checks. A pre-commit hook in the vault repo can run:
 
 ```bash
 python3 12-shared/scripts/git_raw_guard.py
-python3 12-shared/scripts/memory_operator.py verify-provenance
+python3 12-shared/scripts/raw_provenance.py --no-hash
 ```
 
 The guard should block:
@@ -108,7 +108,7 @@ The guard should block:
 
 ## One-Command Release Gate
 
-A useful `memory_operator.py check-all` command should run:
+Upstream describes a `memory_operator.py check-all`; this port implements it as `memory_gates.py check-all` (`CLI gates`). It runs:
 
 1. RAW Git guard.
 2. Provenance verification.
@@ -121,16 +121,16 @@ A useful `memory_operator.py check-all` command should run:
 9. Optional retrieval/skill audit reports when relevant.
 10. Optional qualification report when a new retrieval/context pattern is being proposed.
 
-It should exit non-zero on blocking failures and may print non-blocking lint debt separately.
+Blocking gates: `git_raw_guard`, `raw_provenance`, `lesson_lint`, `operation_registry`, `git diff --cached --check`. Advisory gates: `wiki_lint`, `pdf_conversion_plan`, `bridge_health`, `operator_readiness`, `session_registry`, `script_auditor`. Exit 1 on a failing blocking gate (`--advisory` always exits 0). Git-based gates report `skipped` when the vault is not a Git repo. `next_best_tests.py` turns the gate results plus auto-apply, lock, and retrieval state into a prioritized list of next checks.
 
-If you do not have a local `memory_operator.py`, run the portable public checks directly:
+The individual checks can also be run directly:
 
 ```bash
-python3 assets/operator/release_status.py --repo . --intent public-obsidian-memory
-python3 assets/operator/release_surface_check.py --profile public-skill --standalone .
-python3 assets/operator/bridge_health.py --vault /path/to/vault --status
-python3 assets/operator/retrieval_eval.py report
-python3 assets/operator/operation_registry.py
+python3 12-shared/scripts/release_status.py --repo . --intent public-obsidian-memory
+python3 12-shared/scripts/release_surface_check.py --profile public-skill --standalone .
+python3 12-shared/scripts/bridge_health.py --vault /path/to/vault --status
+python3 12-shared/scripts/retrieval_eval.py report
+python3 12-shared/scripts/operation_registry.py
 ```
 
 These scripts are advisory by default and must not rewrite canonical memory automatically.
@@ -189,9 +189,9 @@ Before each commit, inspect staged files and confirm no RAW binaries are staged.
 For long branches or public releases, add a Control Tower pass before the final claim:
 
 ```bash
-python3 assets/operator/branch_close_pack.py --root /path/to/vault --agent codex --md
-python3 assets/operator/decision_review_board.py --root /path/to/vault --agent codex --md
-python3 assets/operator/lesson_review_board.py --root /path/to/vault --agent codex --json
+python3 12-shared/scripts/branch_close_pack.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/decision_review_board.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/lesson_review_board.py --root /path/to/vault --agent codex --json
 ```
 
 These commands are read-only unless an explicit approval-gated `decision-review --mark` is used.

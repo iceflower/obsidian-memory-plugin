@@ -53,9 +53,31 @@ def test_promotion_memory_activity_and_ingest_operations_are_registered() -> Non
     assert not operations["memory_recall"].approval_required
 
 
+def test_every_operation_has_an_existing_backend() -> None:
+    registry = load_module()
+    assert registry.backend_issues() == []
+    names = {item.name for item in registry.OPERATIONS}
+    for name in ["inbox_triage", "raw_inbox_import", "compile_drawers", "graph_review", "session_registry",
+                 "operator_readiness", "pdf_conversion_plan", "raw_provenance", "git_raw_guard", "memory_gates",
+                 "script_auditor", "next-best-tests", "check-all", "vault_lock", "auto_apply"]:
+        assert name in names, name
+    for item in registry.OPERATIONS:
+        assert "assets/operator/" not in " ".join(item.verification), item.name
+
+
+def test_missing_backend_is_reported() -> None:
+    registry = load_module()
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        issues = registry.backend_issues(Path(tmp))
+        assert any("wiki_lint: backend script not found" in issue for issue in issues)
+
+
 if __name__ == "__main__":
     test_registry_validates_without_issues()
     test_mutating_operations_require_approval()
     test_read_only_operations_do_not_require_approval()
     test_promotion_memory_activity_and_ingest_operations_are_registered()
+    test_every_operation_has_an_existing_backend()
+    test_missing_backend_is_reported()
     print("operation_registry tests passed")

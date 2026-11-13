@@ -23,43 +23,72 @@ class Operation:
     touched_areas: list[str]
     artifact_class: str
     verification: list[str]
+    # Implementation that backs the operation: a sibling script ("wiki_lint.py", optionally with a
+    # subcommand), a graph script ("graph/<file>.py") or a plugin CLI command ("cli:<command>").
+    backend: str = ""
 
+
+S = "python3 12-shared/scripts/"
 
 OPERATIONS: tuple[Operation, ...] = (
-    Operation("inbox_triage", "Classify local inbox items before ingest.", "read_only", False, ["00-inbox", "raw-sources"], "advisory_report", ["provide or wire a local inbox triage script"]),
-    Operation("wiki_lint", "Check wiki schema, links, index visibility, and evidence hygiene.", "read_only", False, ["wiki"], "advisory_report", ["provide or wire a local wiki lint script"]),
-    Operation("wiki_review", "List semantic-review candidates (newer evidence, oversized pages, missing limits sections, weak links) for LLM judgement.", "read_only", False, ["wiki"], "advisory_report", ["python3 12-shared/scripts/wiki_review.py --json"]),
-    Operation("graph_review", "Prepare graph action review batches; apply only approved graph decisions.", "mutating", True, ["12-shared/graph", "wiki"], "review_state", ["review graph actions before editing wiki pages"]),
-    Operation("promotion", "Inspect, approve, reject, and apply immutable canonical change proposals.", "mutating", True, ["wiki", "12-shared", "12-{agent}"], "promotion_records", ["show the exact patch; approve and apply only with MEMORY_OPERATOR_APPROVED=1"]),
-    Operation("wiki_reconcile", "Build evidence-bound Wiki update, conflict, and supersession proposals.", "mutating", True, ["wiki"], "proposal", ["verify path+line+quote evidence and keep canonical files unchanged before apply"]),
-    Operation("memory_consolidate", "Build session/drawer promotion proposals without activating lessons or rewriting memory automatically.", "mutating", True, ["12-{agent}", "12-shared", "wiki"], "proposal", ["review exact changes and preserve source drafts and drawers"]),
-    Operation("memory_recall", "Recall scoped lexical and metadata candidates from approved memory and Wiki pages.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "advisory_report", ["exclude other private roots, drafts, RAW, and superseded memory by default"]),
-    Operation("memory_activity", "Record private activity and build approved shared activity and handoff proposals.", "mutating", True, ["12-shared/memory_activity.jsonl"], "proposal", ["deduplicate events, reject secrets, and claim handoffs once"]),
-    Operation("multimodal_ingest", "Convert allowed local documents and media into RAW plus converted inputs for normal INGEST.", "mutating", True, ["raw-sources"], "raw_provenance", ["require allow roots and MEMORY_OPERATOR_APPROVED=1 for apply; never overwrite RAW"]),
-    Operation("compile_drawers", "Review drawer-to-wing compile candidates.", "mutating", True, ["wiki/drawers", "wiki/wings"], "canonical_git", ["review drawer drafts before writing canonical wing pages"]),
-    Operation("skill_repo_audit", "Audit clean skill repos against installed skills.", "read_only", False, ["codex-skills", "agent-skills"], "advisory_report", ["python3 assets/operator/skill_repo_audit.py --repo-path /path/to/repo --installed /path/to/installed"]),
-    Operation("operator_readiness", "Check operator prerequisites and routing readiness.", "read_only", False, ["12-shared", "12-{agent}"], "advisory_report", ["inspect required roots before mutating vault files"]),
-    Operation("raw_inbox_import", "Import approved raw inbox files into canonical raw/articles/wiki paths.", "mutating", True, ["raw-sources", "wiki", "12-shared"], "canonical_git", ["plan first, then apply only after explicit approval"]),
-    Operation("pdf_conversion_plan", "Plan PDF conversion backlog without converting files.", "read_only", False, ["raw-sources"], "advisory_report", ["generate a dry-run conversion plan"]),
-    Operation("raw_provenance", "Verify RAW provenance manifest and source hashes.", "read_only", False, ["raw-sources/provenance"], "canonical_git", ["verify manifest rows against converted/wiki frontmatter"]),
-    Operation("git_raw_guard", "Prevent tracked RAW binaries from entering Git history.", "read_only", False, ["raw-sources"], "release_gate", ["run a Git staged-file RAW guard before commit"]),
-    Operation("lesson_lint", "Validate private agent lesson schema without activating lessons.", "read_only", False, ["12-{agent}/lessons"], "release_gate", ["lint lesson files before surfacing lesson candidates"]),
-    Operation("memory_gates", "Run advisory memory-core release gates.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "release_gate", ["combine wiki/provenance/bridge checks before release"]),
-    Operation("session_registry", "Report session diagnostics and draft continuity state.", "read_only", False, ["12-{agent}/session-registry"], "advisory_report", ["inspect session diagnostics without injecting context automatically"]),
-    Operation("retrieval_eval", "Measure retrieval candidates, misses, baselines, and replay stability.", "read_only", False, ["12-{agent}/retrieval-eval", "wiki", "12-shared"], "derived_reports", ["python3 assets/operator/retrieval_eval.py report"]),
-    Operation("bridge_health", "Report practical bridges between RAW, wiki, graph, lessons, and sessions.", "read_only", False, ["raw-sources", "wiki", "12-shared/graph", "12-{agent}"], "advisory_report", ["python3 assets/operator/bridge_health.py --json"]),
-    Operation("next-best-tests", "Suggest next safety checks for the memory system.", "read_only", False, ["12-shared/scripts"], "advisory_report", ["derive next checks from current reports"]),
-    Operation("script_auditor", "Audit memory scripts for maintenance risks.", "read_only", False, ["12-shared/scripts"], "advisory_report", ["review scripts without rewriting them"]),
-    Operation("release-status", "Build a read-only release/push packet with repo, branch, surface, risks, checks, and post-push obligations.", "read_only", False, ["git", "12-{agent}", "12-shared", "wiki"], "advisory_report", ["python3 assets/operator/release_status.py --intent public-obsidian-memory"]),
-    Operation("branch-close", "Build a read-only branch close handoff with repo state, memory context, backlog, risks, and verification commands.", "read_only", False, ["git", "12-{agent}", "12-shared/graph"], "advisory_report", ["python3 assets/operator/branch_close_pack.py --md"]),
-    Operation("lesson-review", "Render a review board for private agent operational lessons before promotion or activation.", "read_only", False, ["12-{agent}/lessons"], "advisory_report", ["python3 assets/operator/lesson_review_board.py --md"]),
-    Operation("release-surface-check", "Check selected release surface markers, remotes, dirty state, and public readiness without external calls.", "read_only", False, ["git", "12-shared", "public repos"], "advisory_report", ["python3 assets/operator/release_surface_check.py --profile public-skill --md"]),
-    Operation("decision-review", "Render a read-only board of decisions that may need durable routing into memory, wiki, lessons, runbooks, or public surfaces.", "read_only", False, ["git", "12-{agent}", "12-shared", "wiki"], "advisory_report", ["python3 assets/operator/decision_review_board.py --md"]),
-    Operation("decision-review-mark", "Append an approved decision-review lifecycle record for a candidate id.", "mutating", True, ["12-{agent}/decision-review"], "review_state", ["MEMORY_OPERATOR_APPROVED=1 python3 assets/operator/decision_review_board.py --mark <id> --status skipped --note '<reason>'"]),
-    Operation("session-start", "Render local memory context fallback.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "advisory_report", ["python3 12-shared/scripts/memory_operator.py session-start"]),
-    Operation("session-end", "Write a non-canonical session draft and hook marker.", "mutating", True, ["12-{agent}/session-drafts", "12-{agent}/hook-runs"], "derived_reports", ["python3 12-shared/scripts/memory_operator.py hooks-status"]),
-    Operation("check-all", "Run release gates without mutating canonical memory.", "read_only", False, ["12-{agent}", "12-shared", "wiki", "raw-sources"], "release_gate", ["run local RAW/provenance/wiki/bridge checks before commit"]),
+    Operation("inbox_triage", "Classify local inbox items before ingest.", "read_only", False, ["raw-sources"], "advisory_report", [S + "inbox_triage.py --json"], "inbox_triage.py"),
+    Operation("wiki_lint", "Check wiki schema, links, index visibility, and evidence hygiene.", "read_only", False, ["wiki"], "advisory_report", [S + "wiki_lint.py --json"], "wiki_lint.py"),
+    Operation("wiki_review", "List semantic-review candidates (newer evidence, oversized pages, missing limits sections, weak links) for LLM judgement.", "read_only", False, ["wiki"], "advisory_report", [S + "wiki_review.py --json"], "wiki_review.py"),
+    Operation("graph_review", "Prepare graph action review batches; mark decisions and propose approved wikilinks.", "mutating", True, ["12-shared/graph", "wiki"], "review_state", [S + "graph_review.py list", "mark/propose only with MEMORY_OPERATOR_APPROVED=1; wiki edits go through promotion"], "graph_review.py"),
+    Operation("promotion", "Inspect, approve, reject, and apply immutable canonical change proposals.", "mutating", True, ["wiki", "12-shared", "12-{agent}"], "promotion_records", ["show the exact patch; approve and apply only with MEMORY_OPERATOR_APPROVED=1"], "promotion.py"),
+    Operation("wiki_reconcile", "Build evidence-bound Wiki update, conflict, and supersession proposals.", "mutating", True, ["wiki"], "proposal", ["verify path+line+quote evidence and keep canonical files unchanged before apply"], "wiki_reconcile.py"),
+    Operation("memory_consolidate", "Build session/drawer promotion proposals without activating lessons or rewriting memory automatically.", "mutating", True, ["12-{agent}", "12-shared", "wiki"], "proposal", ["review exact changes and preserve source drafts and drawers"], "memory_consolidate.py"),
+    Operation("memory_recall", "Recall scoped lexical and metadata candidates from approved memory and Wiki pages.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "advisory_report", ["exclude other private roots, drafts, RAW, and superseded memory by default"], "memory_recall.py"),
+    Operation("memory_activity", "Record private activity, build approved shared activity proposals, and claim handoffs once (cross-device lease via vault_lock).", "mutating", True, ["12-shared/memory_activity.jsonl", "12-shared/locks"], "proposal", ["deduplicate events, reject secrets, and claim handoffs once"], "memory_activity.py"),
+    Operation("multimodal_ingest", "Convert allowed local documents and media into RAW plus converted inputs for normal INGEST.", "mutating", True, ["raw-sources"], "raw_provenance", ["require allow roots and MEMORY_OPERATOR_APPROVED=1 for apply; never overwrite RAW"], "multimodal_ingest.py"),
+    Operation("compile_drawers", "Review drawer-to-wing compile candidates and build memory_consolidate proposals.", "mutating", True, ["wiki/drawers", "wiki/wings"], "proposal", [S + "compile_drawers.py list", "apply only through promotion after review"], "compile_drawers.py"),
+    Operation("skill_repo_audit", "Audit clean skill repos against installed skills.", "read_only", False, ["codex-skills", "agent-skills"], "advisory_report", [S + "skill_repo_audit.py --repo-path /path/to/repo --installed /path/to/installed"], "skill_repo_audit.py"),
+    Operation("operator_readiness", "Check operator prerequisites and routing readiness.", "read_only", False, ["12-shared", "12-{agent}"], "advisory_report", [S + "operator_readiness.py --json"], "operator_readiness.py"),
+    Operation("raw_inbox_import", "Import approved raw inbox files into manifest rows and converted inputs without moving RAW.", "mutating", True, ["raw-sources"], "raw_provenance", [S + "raw_inbox_import.py plan", "apply only with --apply and MEMORY_OPERATOR_APPROVED=1"], "raw_inbox_import.py"),
+    Operation("pdf_conversion_plan", "Plan PDF conversion backlog without converting files.", "read_only", False, ["raw-sources"], "advisory_report", [S + "pdf_conversion_plan.py --no-hash"], "pdf_conversion_plan.py"),
+    Operation("raw_provenance", "Verify RAW provenance manifest and source hashes.", "read_only", False, ["raw-sources/provenance"], "release_gate", [S + "raw_provenance.py"], "raw_provenance.py"),
+    Operation("git_raw_guard", "Prevent tracked RAW binaries from entering Git history.", "read_only", False, ["raw-sources"], "release_gate", [S + "git_raw_guard.py"], "git_raw_guard.py"),
+    Operation("lesson_lint", "Validate private agent lesson schema without activating lessons.", "read_only", False, ["12-{agent}/lessons"], "release_gate", ["lint lesson files before surfacing lesson candidates"], "lesson_lint.py"),
+    Operation("memory_gates", "Run advisory memory-core release gates.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "release_gate", [S + "memory_gates.py check-all"], "memory_gates.py"),
+    Operation("session_registry", "Report session diagnostics and draft continuity state.", "read_only", False, ["12-{agent}/session-drafts"], "advisory_report", [S + "session_registry.py --json"], "session_registry.py"),
+    Operation("retrieval_eval", "Measure retrieval candidates, misses, baselines, and replay stability.", "read_only", False, ["12-{agent}/retrieval-eval", "wiki", "12-shared"], "derived_reports", [S + "retrieval_eval.py report"], "retrieval_eval.py"),
+    Operation("bridge_health", "Report practical bridges between RAW, wiki, graph, lessons, and sessions.", "read_only", False, ["raw-sources", "wiki", "12-shared/graph", "12-{agent}"], "advisory_report", [S + "bridge_health.py --json"], "bridge_health.py"),
+    Operation("next-best-tests", "Suggest next safety checks for the memory system.", "read_only", False, ["12-shared/scripts"], "advisory_report", [S + "next_best_tests.py"], "next_best_tests.py"),
+    Operation("script_auditor", "Audit memory scripts for maintenance risks.", "read_only", False, ["12-shared/scripts"], "advisory_report", [S + "script_auditor.py"], "script_auditor.py"),
+    Operation("vault_lock", "Cross-device lease locks carried by the synced vault (sync-file mode; Git push lease is a TODO).", "mutating", True, ["12-shared/locks"], "review_state", [S + "vault_lock.py list", "acquire/release/complete only with --apply and MEMORY_OPERATOR_APPROVED=1; verify after sync"], "vault_lock.py"),
+    Operation("auto_apply", "Opt-in policy auto-apply of eligible own proposals and lesson activation, audited and reversible.", "mutating", True, ["wiki", "12-shared", "12-{agent}"], "promotion_records", [S + "auto_apply.py plan", "enabled only by config autoApply.enabled; rollback needs MEMORY_OPERATOR_APPROVED=1"], "auto_apply.py"),
+    Operation("release-status", "Build a read-only release/push packet with repo, branch, surface, risks, checks, and post-push obligations.", "read_only", False, ["git", "12-{agent}", "12-shared", "wiki"], "advisory_report", [S + "release_status.py --repo . --intent public-obsidian-memory"], "release_status.py"),
+    Operation("branch-close", "Build a read-only branch close handoff with repo state, memory context, backlog, risks, and verification commands.", "read_only", False, ["git", "12-{agent}", "12-shared/graph"], "advisory_report", [S + "branch_close_pack.py --md"], "branch_close_pack.py"),
+    Operation("lesson-review", "Render a review board for private agent operational lessons before promotion or activation.", "read_only", False, ["12-{agent}/lessons"], "advisory_report", [S + "lesson_review_board.py --md"], "lesson_review_board.py"),
+    Operation("release-surface-check", "Check selected release surface markers, remotes, dirty state, and public readiness without external calls.", "read_only", False, ["git", "12-shared", "public repos"], "advisory_report", [S + "release_surface_check.py --profile public-skill --md"], "release_surface_check.py"),
+    Operation("decision-review", "Render a read-only board of decisions that may need durable routing into memory, wiki, lessons, runbooks, or public surfaces.", "read_only", False, ["git", "12-{agent}", "12-shared", "wiki"], "advisory_report", [S + "decision_review_board.py --md"], "decision_review_board.py"),
+    Operation("decision-review-mark", "Append an approved decision-review lifecycle record for a candidate id.", "mutating", True, ["12-{agent}/decision-review"], "review_state", ["MEMORY_OPERATOR_APPROVED=1 " + S + "decision_review_board.py --mark <id> --status skipped --note '<reason>'"], "decision_review_board.py --mark"),
+    Operation("session-start", "Render local memory context fallback.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "advisory_report", ["node <plugin>/scripts/memory.js context"], "cli:context"),
+    Operation("session-end", "Write a non-canonical session draft (runtime hooks: PreCompact/SessionEnd/Stop).", "mutating", True, ["12-{agent}/session-drafts"], "derived_reports", ["node <plugin>/scripts/memory.js drafts"], "cli:autosave"),
+    Operation("check-all", "Run release gates without mutating canonical memory.", "read_only", False, ["12-{agent}", "12-shared", "wiki", "raw-sources"], "release_gate", [S + "memory_gates.py check-all"], "memory_gates.py check-all"),
 )
+
+
+CLI_BACKENDS = {"context", "autosave", "drafts", "lint", "intake", "record", "graph", "recall"}
+
+
+def backend_issues(scripts_dir: Path | None = None) -> list[str]:
+    """Every operation must name an implementation that exists (sibling script or plugin CLI command)."""
+    scripts_dir = scripts_dir or Path(__file__).resolve().parent
+    issues = []
+    for operation in OPERATIONS:
+        backend = operation.backend.strip()
+        if not backend:
+            issues.append(f"{operation.name}: missing backend")
+            continue
+        if backend.startswith("cli:"):
+            if backend[4:] not in CLI_BACKENDS:
+                issues.append(f"{operation.name}: unknown CLI backend {backend}")
+            continue
+        script = backend.split()[0]
+        if not (scripts_dir / script).is_file() and not (scripts_dir.parent / script).is_file():
+            issues.append(f"{operation.name}: backend script not found: {script}")
+    return issues
 
 
 def operations_by_name() -> dict[str, Operation]:
@@ -90,6 +119,7 @@ def validate_registry() -> list[str]:
             issues.append(f"{operation.name}: read-only operation should not require approval")
         if not operation.verification:
             issues.append(f"{operation.name}: missing verification")
+    issues.extend(backend_issues())
     return issues
 
 
@@ -102,6 +132,7 @@ def render_markdown() -> str:
             operation.mode,
             "yes" if operation.approval_required else "no",
             operation.artifact_class,
+            operation.backend,
             ", ".join(operation.touched_areas),
             "; ".join(operation.verification),
         ]
@@ -120,7 +151,7 @@ def render_markdown() -> str:
             "\n".join(f"- {issue}" for issue in issues) if issues else "_No registry validation issues._",
             "",
             "## Operations",
-            markdown_table(["name", "mode", "approval", "artifact_class", "touched_areas", "verification"], rows),
+            markdown_table(["name", "mode", "approval", "artifact_class", "backend", "touched_areas", "verification"], rows),
         ]
     )
 

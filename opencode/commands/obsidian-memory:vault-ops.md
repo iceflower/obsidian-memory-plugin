@@ -15,9 +15,16 @@ All run via `memory_op` (the plugin passes this agent's id automatically). Defau
 | Branch/work deadline hand-off | `memory_op` branch_close_pack `--md` |
 | Pre-git-push check | `memory_op` release_status `--repo <path>` |
 | Command/safety-level listing | `memory_op` operation_registry |
+| RAW inbox triage / import / PDF backlog | `memory_op` inbox_triage · raw_inbox_import `plan` (`apply --apply` after approval) · pdf_conversion_plan `--no-hash` |
+| Provenance and pre-commit RAW guard | `memory_op` raw_provenance `--no-hash` · git_raw_guard |
+| All release gates (check-all) and next checks | `memory_op` memory_gates `check-all --no-hash` · next_best_tests |
+| Drawer→wing and graph link review | `memory_op` compile_drawers `list` · graph_review `list` (`mark`/`propose` after approval) |
+| Session drafts, prerequisites, script hygiene | `memory_op` session_registry · operator_readiness · script_auditor |
+| Cross-device handoff lease (sync-file) | `memory_op` vault_lock `list` · `verify --name handoff:<id>` |
+| Opt-in auto-apply (config `autoApply`) | `memory_op` auto_apply `plan` · `audit` · `rollback --proposal-id P` after approval |
 
 Rules:
-- Results are advisory. Do not auto-fix canonical memory as reports instruct.
+- Results are advisory. Do not auto-fix canonical memory as reports instruct. The only automatic canonical writes come from the user-enabled `autoApply` policy (`auto_apply.py`), which is audited and reversible.
 - Introducing a new retrieval/context layer follows the QUALIFY order (golden set → baseline → gap report → minimal read-only trial): **no measured failure, no new layer.**
 - Reports and review-state are private in nature — never push them to public repositories.
 - Vault structure / shared script install & update (setup): `memory_setup` (dry-run first, then `apply=true`; `updateTools=true` replaces shared *.py tools and affects every agent, so only after user approval). This plugin works on its own; it never needs the Claude Code plugin.

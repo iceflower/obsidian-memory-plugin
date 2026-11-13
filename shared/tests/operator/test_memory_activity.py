@@ -476,6 +476,37 @@ def test_evidence_symlink_escape_and_publish_snapshot_race_are_rejected() -> Non
         assert "evt_intervening" in target.read_text(encoding="utf-8")
 
 
+def test_cross_device_handoff_claim_uses_shared_lease_and_blocks_second_device() -> None:
+    activity = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "vault"
+        (vault / "12-shared").mkdir(parents=True)
+        runtime_a = Path(tmp) / "runtime-a"
+        runtime_b = Path(tmp) / "runtime-b"
+        event = activity.build_event(**event_input(kind="handoff", summary="다른 기기로 인계한다."))
+        # the handoff reached device B only through the synced shared log
+        (vault / "12-shared/memory_activity.jsonl").write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+        claimed = activity.claim_handoff(
+            runtime_root=runtime_b, event_id=event["event_id"], agent_id="claude-b", apply=True,
+            vault_root=vault, device_id="laptop",
+        )
+        assert claimed["distributed_lock"] == f"handoff:{event['event_id']}"
+        assert claimed["confirmed"] is False
+        try:
+            activity.claim_handoff(
+                runtime_root=runtime_a, event_id=event["event_id"], agent_id="claude-a", apply=True,
+                vault_root=vault, device_id="macbook",
+            )
+        except RuntimeError as exc:
+            assert "another device" in str(exc)
+        else:
+            raise AssertionError("second device must not claim a held handoff")
+        done = activity.complete_handoff(
+            vault_root=vault, event_id=event["event_id"], agent_id="claude-b", device_id="laptop", apply=True,
+        )
+        assert done["status"] == "completed"
+
+
 if __name__ == "__main__":
     test_record_event_is_content_addressed_and_runtime_local()
     test_event_contract_rejects_invalid_values_and_tampered_ids()
@@ -489,4 +520,5 @@ if __name__ == "__main__":
     test_record_is_idempotent_and_default_runtime_uses_outside_vault_override()
     test_concurrent_record_is_serialized_and_handoff_claims_once()
     test_evidence_symlink_escape_and_publish_snapshot_race_are_rejected()
+    test_cross_device_handoff_claim_uses_shared_lease_and_blocks_second_device()
     print("memory_activity tests passed")

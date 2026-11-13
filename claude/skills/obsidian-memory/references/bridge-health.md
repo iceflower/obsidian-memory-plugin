@@ -49,16 +49,16 @@ Known backlog is useful because it prevents debt from being hidden while avoidin
 Run the public bridge report against a vault:
 
 ```bash
-python3 assets/operator/bridge_health.py --vault /path/to/obsidian-vault
-python3 assets/operator/bridge_health.py --vault /path/to/obsidian-vault --status
-python3 assets/operator/bridge_health.py --vault /path/to/obsidian-vault --status --json
+python3 12-shared/scripts/bridge_health.py --vault /path/to/obsidian-vault
+python3 12-shared/scripts/bridge_health.py --vault /path/to/obsidian-vault --status
+python3 12-shared/scripts/bridge_health.py --vault /path/to/obsidian-vault --status --json
 ```
 
 Agent-private paths default to `12-codex/`. Override them when needed:
 
 ```bash
-OBSIDIAN_AGENT_ID=claude python3 assets/operator/bridge_health.py --vault /path/to/vault
-OBSIDIAN_PRIVATE_ROOT=12-my-agent python3 assets/operator/bridge_health.py --vault /path/to/vault
+OBSIDIAN_AGENT_ID=claude python3 12-shared/scripts/bridge_health.py --vault /path/to/vault
+OBSIDIAN_PRIVATE_ROOT=12-my-agent python3 12-shared/scripts/bridge_health.py --vault /path/to/vault
 ```
 
 ---

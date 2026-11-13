@@ -6,7 +6,8 @@
 
 const fs = require("fs");
 const path = require("path");
-const { loadSettings, readSafe, repoInfo } = require("./lib");
+const { execFileSync } = require("child_process");
+const { loadSettings, parseJson, readSafe, repoInfo, toolEnv } = require("./lib");
 const { listDrafts, otherPrivateRoots } = require("./memory");
 
 function latestSections(markdown, maxSections) {
@@ -65,9 +66,10 @@ function wikiSummary(vaultPath) {
   return `- LLM Wiki: ${counts.join(" · ")}${inbox ? ` · RAW INBOX ${inbox} file(s)` : ""} — for knowledge questions/ingest use the \`wiki\` skill (rules: wiki/AGENTS.md)`;
 }
 
-// Active, human-reviewed operational lessons (<private>/lessons/*.md, schema: lesson_lint.py).
+// Active operational lessons (<private>/lessons/*.md, schema: lesson_lint.py).
 // Only the `rule` line is injected, highest impact first, so reviewed lessons apply every session.
-// Drafts and unreviewed lessons are never injected (they still show on lesson_review_board).
+// Injected: status active AND (human_reviewed: true OR auto_activated: true by the opt-in
+// auto_apply.py policy). Auto-activated ones are marked "(auto)". Drafts are never injected.
 function lessonRules(lessonsDir, maxChars) {
   let files = [];
   try {
@@ -88,11 +90,14 @@ function lessonRules(lessonsDir, maxChars) {
     const m = readSafe(path.join(lessonsDir, f), 20000).match(/^---\n([\s\S]*?)\n---/);
     if (!m) continue;
     const fm = m[1];
-    if (field(fm, "status") !== "active" || field(fm, "human_reviewed") !== "true") continue;
+    const reviewed = field(fm, "human_reviewed") === "true";
+    const auto = field(fm, "auto_activated") === "true";
+    if (field(fm, "status") !== "active" || (!reviewed && !auto)) continue;
     const rule = field(fm, "rule");
     if (!rule) continue;
     rows.push({
       id: field(fm, "id") || f.replace(/\.md$/, ""),
+      auto: !reviewed,
       rule,
       impact: Number(field(fm, "impact_1_5")) || 0,
       confirmed: Number(field(fm, "confirmed_count")) || 0,
@@ -101,17 +106,59 @@ function lessonRules(lessonsDir, maxChars) {
   rows.sort((a, b) => b.impact - a.impact || b.confirmed - a.confirmed || a.id.localeCompare(b.id));
   const picked = [];
   for (const r of rows) {
-    const line = `- \`${r.id}\`: ${r.rule}`;
+    const line = `- \`${r.id}\`${r.auto ? " (auto)" : ""}: ${r.rule}`;
     if (picked.length && [...picked, line].join("\n").length > maxChars) break;
     picked.push(line);
   }
   if (!picked.length) return "";
   const more = rows.length - picked.length;
   return [
-    "Reviewed rules from your own repeated mistakes — apply them before acting in the matching situation.",
+    "Rules from your own repeated mistakes — apply them before acting in the matching situation. (auto) = activated by the auto-apply policy, not yet human-reviewed.",
     ...picked,
     ...(more ? [`(${more} more active lesson(s) not shown — read the lessons/ files directly)`] : []),
   ].join("\n");
+}
+
+// Opt-in (config `autoApply.recall.enabled: true`): inject memory_recall.py candidates for the
+// current repo. Advisory only — they are lexical candidates, not evidence.
+function recallCandidates(S, repo) {
+  const policy = (S.autoApply && S.autoApply.recall) || {};
+  if (policy.enabled !== true) return "";
+  const script = path.join(S.vaultPath, "12-shared", "scripts", "memory_recall.py");
+  // memory_recall matches ALL query terms, so run one query per repo identifier and merge.
+  const queries = [...new Set([...(repo.needles || []).map((n) => String(n).split("/").pop()), repo.branch]
+    .filter((n) => n && n.length >= 3 && !/^(main|master|develop|dev|trunk|HEAD)$/i.test(n)))].slice(0, 3);
+  if (!queries.length || !fs.existsSync(script)) return "";
+  const limit = Math.max(1, Math.min(Number(policy.limit) || 5, 20));
+  const maxChars = Math.max(200, Number(policy.maxChars) || 1500);
+  const byPath = new Map();
+  for (const query of queries) {
+    try {
+      const data = parseJson(
+        execFileSync(S.python, [script, "--query", query, "--vault", S.vaultPath, "--agent-id", S.agentId, "--cwd", repo.cwd || S.vaultPath, "--limit", String(limit), "--json"], {
+          encoding: "utf8",
+          timeout: 5000,
+          env: toolEnv(S),
+          stdio: ["ignore", "pipe", "ignore"],
+        }),
+        {}
+      );
+      for (const r of data.results || []) {
+        const prev = byPath.get(r.path);
+        if (!prev || Number(r.score) > Number(prev.score)) byPath.set(r.path, r);
+      }
+    } catch {}
+  }
+  const rows = [...byPath.values()].sort((a, b) => Number(b.score) - Number(a.score)).slice(0, limit);
+  const query = queries.join(", ");
+  const lines = [];
+  for (const r of rows) {
+    const line = `- \`${r.path}\` (${r.type || "?"}): ${String(r.snippet || "").replace(/\s+/g, " ").slice(0, 200)}`;
+    if ([...lines, line].join("\n").length > maxChars) break;
+    lines.push(line);
+  }
+  if (!lines.length) return "";
+  return [`Recall candidates for \`${query}\` (advisory — read the page before relying on it):`, ...lines].join("\n");
 }
 
 function block(title, body) {
@@ -166,6 +213,7 @@ function buildContext(cwd) {
       latestSections(readSafe(path.join(S.privateRoot, "memory_corrections.md"), 8000), 3)
     ),
     block(`${S.privateName}/lessons (active)`, lessonRules(path.join(S.privateRoot, "lessons"), 2500)),
+    block("memory_recall (auto-injected)", recallCandidates(S, repo)),
   ];
   for (const f of ["memory_projects.md", "memory_repos.md", "memory_tools.md"]) {
     parts.push(block(`${S.sharedName}/${f}`, sectionExcerpt(readSafe(path.join(S.sharedRoot, f), 12000), repo.needles, 1500)));

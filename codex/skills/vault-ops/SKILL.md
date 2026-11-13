@@ -20,10 +20,17 @@ Run everything as `CLI op <name> [args]` (the CLI sets `OBSIDIAN_AGENT_ID` to th
 | Wiki reconcile and memory consolidation | `CLI op wiki_reconcile candidates` · `CLI op memory_consolidate ... --source <draft-or-drawer>` | promotion-workflows.md |
 | Scoped approved-memory recall | `CLI recall "<query>" --cwd . --json` | promotion-workflows.md |
 | Shared activity and multimodal ingest | `CLI op memory_activity ...` · `CLI op multimodal_ingest ... --allow <root>` | promotion-workflows.md |
+| RAW inbox triage / import / PDF backlog | `CLI op inbox_triage` · `CLI op raw_inbox_import plan` (`apply --apply` after approval) · `CLI op pdf_conversion_plan --no-hash` | operator-runtime.md |
+| Provenance and pre-commit RAW guard | `CLI op raw_provenance [--no-hash]` · `CLI op git_raw_guard` | release-safety.md |
+| All release gates at once (check-all) and next checks | `CLI gates [--no-hash]` · `CLI op next_best_tests` | release-safety.md |
+| Drawer→wing and graph link review | `CLI op compile_drawers list` · `CLI op graph_review list` (`mark`/`propose` after approval) | promotion-workflows.md |
+| Session drafts, prerequisites, script hygiene | `CLI op session_registry` · `CLI op operator_readiness` · `CLI op script_auditor` | operator-runtime.md |
+| Cross-device handoff lease (sync-file) | `CLI op vault_lock list` · `CLI op vault_lock verify --name handoff:<id>` | promotion-workflows.md |
+| Opt-in auto-apply (config `autoApply`) | `CLI auto-apply plan` · `CLI auto-apply audit` · `rollback --proposal-id P` after approval | promotion-workflows.md |
 | Install/update vault structure and tools (also registers this agent in `12-shared/memory_routing.json`) | `CLI setup` → `CLI setup --apply [--update-tools]` | setup.md |
 
 Rules:
-- Output is advisory. Never auto-edit canonical files because a report says so.
+- Output is advisory. Never auto-edit canonical files because a report says so. The only automatic canonical writes come from the user-enabled `autoApply` policy (`auto_apply.py`), which is audited and reversible.
 - Adding a new retrieval/context layer follows QUALIFY (golden set → baseline → gap report → minimal read-only trial): **no measured failure, no new layer.**
 - Reports and review-state are private — never push them to public repos.
 - If a plugin update changes scripts, `CLI setup` shows `differs` → tell the user and run `--update-tools`.

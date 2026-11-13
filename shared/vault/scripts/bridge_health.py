@@ -21,6 +21,7 @@ PRIVATE_ROOT = Path(os.environ.get("OBSIDIAN_PRIVATE_ROOT", f"12-{AGENT_ID}"))
 GRAPH_REVIEW_STATE = Path("12-shared/graph/review-state.jsonl")
 LESSON_LINT = Path("12-shared/scripts/lesson_lint.py")
 MEMORY_OPERATOR = Path("12-shared/scripts/memory_operator.py")
+MEMORY_GATES = Path("12-shared/scripts/memory_gates.py")
 OPERATION_REGISTRY = Path("12-shared/scripts/operation_registry.py")
 SESSION_DRAFTS = PRIVATE_ROOT / "session-drafts"
 MEMORY_ACTIVE = PRIVATE_ROOT / "memory_active.md"
@@ -281,8 +282,15 @@ def bridge_lesson_to_gate(root: Path) -> list[BridgeFinding]:
         return [
             BridgeFinding("lesson_to_gate", "broken", "blocker", rel(root / LESSON_LINT, root), "lesson_lint.py is missing", "install vault tools (setup --apply --update-tools)")
         ]
-    # Upstream wires lesson_lint into memory_operator.py check-all. This port does not ship
-    # memory_operator.py; there the gate is the operation_registry release_gate entry.
+    # Upstream wires lesson_lint into memory_operator.py check-all. This port ships the same
+    # gate as memory_gates.py check-all; without either, the gate is the registry release_gate entry.
+    if (root / MEMORY_GATES).exists():
+        gates_text = read_text(root / MEMORY_GATES)
+        if "lesson_lint" not in gates_text or "check-all" not in gates_text:
+            return [
+                BridgeFinding("lesson_to_gate", "broken", "blocker", rel(root / MEMORY_GATES, root), "lesson lint is not wired into memory_gates check-all", "reinstall vault tools (setup --apply --update-tools)")
+            ]
+        return []
     if (root / MEMORY_OPERATOR).exists():
         operator_text = read_text(root / MEMORY_OPERATOR)
         if "lesson_lint.py" not in operator_text or "check-all" not in operator_text:

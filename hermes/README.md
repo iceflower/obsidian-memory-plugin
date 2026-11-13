@@ -23,7 +23,7 @@ Hermes 플러그인은 프로세스 안에서 도는 Python 콜백(`__init__.py`
 | Hermes 훅 | 동작 |
 |---|---|
 | `pre_llm_call` | 프롬프트 기록. 세션 첫 턴(`is_first_turn`)과 compaction 직후 첫 턴에 메모리 컨텍스트를 `{"context": ...}`로 주입 (Hermes는 system prompt가 아니라 user message에 붙인다 — prompt cache 유지) |
-| `pre_tool_call` (`terminal`, `write_file`, `patch`) | 보호 경로(다른 agent private 폴더, `memory_decisions.md` 직접 수정, RAW 원본 덮어쓰기, 공용 도구 스크립트)면 `{"action": "approve"}`로 **사용자 승인** 요청. V4A 패치(`*** Update File:`)도 검사 |
+| `pre_tool_call` (`terminal`, `write_file`, `patch`) | 보호 경로(다른 agent private 폴더, `memory_decisions.md` 직접 수정, RAW 원본 덮어쓰기, 공용 도구 스크립트, `12-shared/locks/` 임대 기록, 자동 반영 정책이 든 설정 파일)면 `{"action": "approve"}`로 **사용자 승인** 요청. V4A 패치(`*** Update File:`)도 검사 |
 | `post_tool_call` | 성공한(`status == "ok"`) 터미널 명령과 쓰기/패치 파일 기록 |
 | `transform_tool_result` (`terminal`) | `git push` 뒤에 결과 끝에 메모리 업데이트 리마인더 추가 |
 | `post_llm_call` | 마지막 assistant 응답 기록 |

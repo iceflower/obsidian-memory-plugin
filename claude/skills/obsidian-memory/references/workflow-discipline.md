@@ -30,8 +30,8 @@ The intent is simple: make the next responsible action obvious before an agent s
 Use `release-status` before commit, push, or final release claims.
 
 ```bash
-python3 assets/operator/release_status.py --repo . --intent public-obsidian-memory
-python3 assets/operator/release_status.py --repo . --intent vault-memory --expected-branch main --strict
+python3 12-shared/scripts/release_status.py --repo . --intent public-obsidian-memory
+python3 12-shared/scripts/release_status.py --repo . --intent vault-memory --expected-branch main --strict
 ```
 
 It checks:
@@ -53,8 +53,8 @@ It does not stage, commit, push, or write memory.
 Use `branch-close` before closing long branches, after large memory work, or before a handoff.
 
 ```bash
-python3 assets/operator/branch_close_pack.py --root /path/to/vault --agent codex --md
-python3 assets/operator/branch_close_pack.py --root /path/to/vault --agent codex --json
+python3 12-shared/scripts/branch_close_pack.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/branch_close_pack.py --root /path/to/vault --agent codex --json
 ```
 
 The report gathers:
@@ -75,8 +75,8 @@ Branch archives should be executive artifacts, not compressed chat logs. A good 
 Use `release-surface-check` before public skill releases.
 
 ```bash
-python3 assets/operator/release_surface_check.py --profile public-skill --standalone /path/to/obsidian-memory
-python3 assets/operator/release_surface_check.py --profile vault --root /path/to/vault
+python3 12-shared/scripts/release_surface_check.py --profile public-skill --standalone /path/to/obsidian-memory
+python3 12-shared/scripts/release_surface_check.py --profile vault --root /path/to/vault
 ```
 
 For public skill repos, the check expects visible public value:
@@ -99,8 +99,8 @@ This is a local guardrail. It does not call GitHub.
 Use `decision-review` after long branches, public releases, or large operator changes.
 
 ```bash
-python3 assets/operator/decision_review_board.py --root /path/to/vault --agent codex --md
-python3 assets/operator/decision_review_board.py --root /path/to/vault --agent codex --json
+python3 12-shared/scripts/decision_review_board.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/decision_review_board.py --root /path/to/vault --agent codex --json
 ```
 
 The board scans:
@@ -125,7 +125,7 @@ Candidates are not automatic writes. The board only says what may deserve durabl
 To mark a reviewed candidate:
 
 ```bash
-MEMORY_OPERATOR_APPROVED=1 python3 assets/operator/decision_review_board.py \
+MEMORY_OPERATOR_APPROVED=1 python3 12-shared/scripts/decision_review_board.py \
   --root /path/to/vault \
   --agent codex \
   --mark <candidate-id> \
@@ -179,8 +179,8 @@ Do not publish real routing ledger entries from a private vault. Use synthetic e
 Operational lessons are private process memory. They are not wiki knowledge and not public release content.
 
 ```bash
-python3 assets/operator/lesson_lint.py --vault /path/to/vault --agent codex --json
-python3 assets/operator/lesson_review_board.py --root /path/to/vault --agent codex --md
+python3 12-shared/scripts/lesson_lint.py --vault /path/to/vault --agent codex --json
+python3 12-shared/scripts/lesson_review_board.py --root /path/to/vault --agent codex --md
 ```
 
 The lesson schema supports three levels:
@@ -193,7 +193,7 @@ Rules:
 
 - draft cases can stay draft forever;
 - active patterns/principles require explicit human review;
-- promotion is never automatic;
+- promotion is never automatic, except that the opt-in `autoApply.lessons` policy may activate a qualifying draft `case` as `auto_activated: true` (marked `(auto)`, reversible; patterns/principles still need human review);
 - contradictions must be recorded, not hidden;
 - private lesson files are not public examples unless rewritten as synthetic fixtures.
 
