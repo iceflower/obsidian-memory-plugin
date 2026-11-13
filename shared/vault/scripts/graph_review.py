@@ -118,7 +118,8 @@ def mark_action(vault_root: Path, action_id: str, status: str, note: str, source
     if not note.strip():
         raise GraphReviewError("a --note explaining the decision is required")
     root = vault_root.expanduser().resolve()
-    known = {a["id"] for a in load_actions(root)}
+    # Older decided IDs may be absent from GRAPH_READY's capped history.
+    known = {a["id"] for a in load_actions(root)} | set(load_review_state(root / REVIEW_STATE))
     if action_id not in known:
         raise GraphReviewError(f"action not found in {READY.as_posix()}: {action_id} (run `memory.js graph` first)")
     record = {"id": action_id, "status": status, "reason": note.strip(), "source": source or "agent", "date": dt.date.today().isoformat()}

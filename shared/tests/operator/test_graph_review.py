@@ -97,11 +97,16 @@ def test_mark_requires_approval_and_known_id() -> None:
             else:
                 raise AssertionError("unknown id must fail")
             record = mod.mark_action(vault, "gq-aaaa000001", "accepted", "relevant", "agent")
+            # A decided ID absent from the capped GRAPH_READY history can still be re-decided.
+            with (vault / "12-shared/graph/review-state.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write('{"id": "gq-dddd000004", "status": "skipped", "reason": "old"}\n')
+            assert mod.mark_action(vault, "gq-dddd000004", "accepted", "revisit")["status"] == "accepted"
         finally:
             os.environ.pop("MEMORY_OPERATOR_APPROVED", None)
         assert record["status"] == "accepted"
         lines = (vault / "12-shared/graph/review-state.jsonl").read_text(encoding="utf-8").splitlines()
-        assert len(lines) == 2 and json.loads(lines[-1])["id"] == "gq-aaaa000001"
+        assert len(lines) == 4 and json.loads(lines[1])["id"] == "gq-aaaa000001"
+        assert json.loads(lines[-1])["id"] == "gq-dddd000004"
         assert mod.list_actions(vault)["accepted_unproposed_links"] == ["gq-aaaa000001"]
 
 

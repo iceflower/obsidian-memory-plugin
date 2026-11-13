@@ -41,6 +41,8 @@ Graph suggestions are review candidates. They do not become canonical wiki edits
 
 `review-state.jsonl` is append-only. One JSON object per line. The newest record for an ID wins.
 
+`GRAPH_READY.md` is a bounded view of that log: accepted actions stay visible for `graph_review.py propose`, while skipped/obsolete history shows the newest 50 actions by default. Set `GRAPHIFY_HISTORY_LIMIT` to change that display limit. The open queue and total counts are unaffected, and no review records are removed. Older decided IDs remain valid input to `graph_review.py mark` even when they are not shown in the report.
+
 ```json
 {"id":"gq-a1b2c3d4e5","status":"skipped","reason":"not a useful link","source":"manual","date":"YYYY-MM-DD"}
 ```

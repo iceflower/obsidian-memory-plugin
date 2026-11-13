@@ -22,11 +22,13 @@ HYBRID = ROOT / "hybrid_retrieval.py"
 RAW_SOURCE = FIXTURE / "raw-sources" / "articles" / "raw-source.md"
 
 
-def run_script(script: Path, out_dir: Path, review_state: Path) -> None:
+def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=None) -> None:
     env = os.environ.copy()
     env["GRAPHIFY_VAULT"] = str(FIXTURE)
     env["GRAPHIFY_OUT"] = str(out_dir)
     env["GRAPHIFY_REVIEW_STATE"] = str(review_state)
+    if history_limit is not None:
+        env["GRAPHIFY_HISTORY_LIMIT"] = str(history_limit)
     subprocess.run([sys.executable, str(script)], cwd=str(ROOT), env=env, check=True)
 
 
@@ -109,6 +111,31 @@ def main() -> None:
         assert skipped_id not in ready_section, "skipped action returned as ready"
         assert skipped_id in history_section, "skipped action missing from history"
         assert RAW_SOURCE.read_text(encoding="utf-8") == original_raw, "raw source was modified"
+
+        # The report caps skipped/obsolete history but retains accepted actions for proposals.
+        second_id = next(
+            action_id for action_id in re.findall(r"`(gq-[0-9a-f]+)`", ready_section)
+            if action_id != skipped_id
+        )
+        third_id = next(
+            action_id for action_id in re.findall(r"`(gq-[0-9a-f]+)`", ready_section)
+            if action_id not in {skipped_id, second_id}
+        )
+        with review_state.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"id": second_id, "status": "accepted", "reason": "accepted for proposal"}) + "\n")
+            handle.write(json.dumps({"id": third_id, "status": "skipped", "reason": "newest"}) + "\n")
+        out4 = tmp / "out4"
+        out4.mkdir()
+        run_script(EXTRACT, out4, review_state)
+        run_script(SUGGEST, out4, review_state, history_limit=1)
+        ready4 = (out4 / "GRAPH_READY.md").read_text(encoding="utf-8")
+        history4 = ready4.split("## 이전에 수락/거절됨", 1)[1]
+        assert history4.count("- [ ] `gq-") == 2, "accepted action or newest skipped action was dropped"
+        assert second_id in history4, "accepted action must remain available for graph_review propose"
+        assert third_id in history4, "newest skipped decision is not shown"
+        assert skipped_id not in history4, "older skipped decision exceeded the history cap"
+        assert "historical=3" in ready4, "total historical count was lost"
+        assert len(review_state.read_text(encoding="utf-8").splitlines()) == 3
 
         print("fixture checks passed")
     finally:

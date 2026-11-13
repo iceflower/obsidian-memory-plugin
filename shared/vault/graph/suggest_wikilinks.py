@@ -28,6 +28,8 @@ MIN_COMMUNITY_SIZE = 3
 MAX_SUGGESTIONS_PER_COMMUNITY = 8
 MAX_TOTAL_SUGGESTIONS = 60
 HISTORY_STATUSES = {"accepted", "skipped", "obsolete"}
+# The full decision log stays in review-state.jsonl; the report shows recent decisions only.
+HISTORY_LIMIT = int(os.environ.get("GRAPHIFY_HISTORY_LIMIT", "50"))
 
 
 def stable_id(prefix: str, *parts: object, length: int = 10) -> str:
@@ -51,6 +53,8 @@ def load_review_state(path: Path) -> dict[str, dict]:
             continue
         record_id = record.get("id") or record.get("action_id") or record.get("edge_id")
         if record_id:
+            # Re-insert so iteration order follows each ID's newest decision.
+            state.pop(str(record_id), None)
             state[str(record_id)] = record
     return state
 
@@ -143,6 +147,7 @@ def render_section(title: str, items: list[dict], empty: str) -> list[str]:
 
 
 review_state = load_review_state(REVIEW_STATE)
+review_rank = {action_id: rank for rank, action_id in enumerate(review_state)}
 data = json.loads(GRAPH.read_text(encoding="utf-8"))
 G = node_link_graph(data)
 
@@ -285,7 +290,13 @@ for claim_id, members in sorted(claims.items()):
 
 ready_actions = ready(actions)
 blocked_actions = blocked(actions)
-historical_actions = historical(actions)
+historical_actions = sorted(historical(actions), key=lambda a: review_rank.get(a["id"], -1), reverse=True)
+# Accepted actions stay visible for graph_review propose; cap only skipped/obsolete history.
+history_display = sorted(
+    [a for a in historical_actions if a["status"] == "accepted"]
+    + [a for a in historical_actions if a["status"] != "accepted"][:HISTORY_LIMIT],
+    key=lambda a: review_rank.get(a["id"], -1), reverse=True,
+)
 needs_decision = [a for a in ready_actions if a["type"] in {"review_inferred_edge", "add_wikilink", "create_moc_candidate"}]
 
 missing_lines = [
@@ -318,7 +329,10 @@ ready_lines = [
 ready_lines.extend(render_section("검토 대기", ready_actions, "검토 대기 작업 없음."))
 ready_lines.extend(render_section("차단됨", blocked_actions, "차단된 작업 없음."))
 ready_lines.extend(render_section("판단 필요", needs_decision, "판단 필요 항목 없음."))
-ready_lines.extend(render_section("이전에 수락/거절됨", historical_actions, "저장된 결정 없음."))
+ready_lines.extend(render_section("이전에 수락/거절됨", history_display, "저장된 결정 없음."))
+nonaccepted_history = len([a for a in historical_actions if a["status"] != "accepted"])
+if nonaccepted_history > HISTORY_LIMIT:
+    ready_lines.append(f"_수락한 작업은 모두 표시하고, 나머지 이력은 최근 {HISTORY_LIMIT}개만 표시. 전체 {len(historical_actions)}건은 review-state.jsonl에 있음._")
 ready_lines.append(f"_합계: ready={len(ready_actions)}, blocked={len(blocked_actions)}, needs_decision={len(needs_decision)}, historical={len(historical_actions)}_")
 READY_OUT.write_text("\n".join(ready_lines), encoding="utf-8")
 
