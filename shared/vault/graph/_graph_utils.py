@@ -42,6 +42,8 @@ class SimpleGraph:
     def __init__(self) -> None:
         self._nodes: dict[str, dict] = {}
         self._edges: list[tuple[str, str, dict]] = []
+        self._degrees: dict[str, int] = defaultdict(int)
+        self._neighbors: dict[str, set[str]] = defaultdict(set)
         self.nodes = NodeView(self)
         self.edges = EdgeView(self)
 
@@ -54,21 +56,20 @@ class SimpleGraph:
         if target not in self._nodes:
             self.add_node(target)
         self._edges.append((source, target, dict(attrs)))
+        self._degrees[source] += 1
+        if target != source:
+            self._degrees[target] += 1
+        self._neighbors[source].add(target)
+        self._neighbors[target].add(source)
 
     def has_node(self, node_id: str) -> bool:
         return node_id in self._nodes
 
     def degree(self, node_id: str) -> int:
-        return sum(1 for source, target, _attrs in self._edges if source == node_id or target == node_id)
+        return self._degrees.get(node_id, 0)
 
     def neighbors(self, node_id: str) -> set[str]:
-        out: set[str] = set()
-        for source, target, _attrs in self._edges:
-            if source == node_id:
-                out.add(target)
-            elif target == node_id:
-                out.add(source)
-        return out
+        return set(self._neighbors.get(node_id, ()))
 
     def number_of_nodes(self) -> int:
         return len(self._nodes)
@@ -141,13 +142,38 @@ def connected_communities(graph: SimpleGraph) -> dict[int, list[str]]:
 def score_communities(graph: SimpleGraph, communities: dict[int, list[str]]) -> dict[int, float]:
     scores: dict[int, float] = {}
     edge_pairs = {frozenset((source, target)) for source, target, _attrs in graph.edges(data=True)}
+    cids_by_node: dict[str, list[int]] = defaultdict(list)
+    unique_communities: list[tuple[int, int]] = []
     for cid, members in communities.items():
         if len(members) < 2:
             scores[cid] = 0.0
             continue
-        possible = len(members) * (len(members) - 1) / 2
-        internal = sum(1 for a, b in combinations(members, 2) if frozenset((a, b)) in edge_pairs)
-        scores[cid] = round(internal / possible, 3)
+        if len(set(members)) != len(members):
+            possible = len(members) * (len(members) - 1) / 2
+            internal = sum(1 for a, b in combinations(members, 2) if frozenset((a, b)) in edge_pairs)
+            scores[cid] = round(internal / possible, 3)
+            continue
+        for member in members:
+            cids_by_node[member].append(cid)
+        unique_communities.append((cid, len(members)))
+    internal_counts: dict[int, int] = defaultdict(int)
+    for pair in edge_pairs:
+        if len(pair) != 2:
+            continue
+        a, b = tuple(pair)
+        cids_a = cids_by_node.get(a)
+        cids_b = cids_by_node.get(b)
+        if not cids_a or not cids_b:
+            continue
+        if len(cids_a) == 1 and len(cids_b) == 1:
+            if cids_a[0] == cids_b[0]:
+                internal_counts[cids_a[0]] += 1
+        else:
+            for cid in set(cids_a) & set(cids_b):
+                internal_counts[cid] += 1
+    for cid, size in unique_communities:
+        possible = size * (size - 1) / 2
+        scores[cid] = round(internal_counts[cid] / possible, 3)
     return scores
 
 

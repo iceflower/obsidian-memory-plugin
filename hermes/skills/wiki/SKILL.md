@@ -20,14 +20,14 @@ description: Operate the Obsidian vault LLM Wiki (wiki/) — source ingest (INGE
 5. Create/update entities (appears in 2+ sources or strategically important), concepts, and domain MOCs. If a page exists, update it instead of creating a new one, and bump `updated:`.
 6. Add a row to the matching table in `wiki/index.md` → `CLI record --sha <sha256> --converted <path> --summary <path>`.
 7. At the top of `wiki/log.md` (above INIT): `## YYYY-MM-DD — INGEST | <source title>` + list of created/edited files.
-8. Run `CLI lint` to confirm the new pages have no broken links or missing index rows.
+8. Run `CLI lint` to confirm the new pages have no broken links or missing index rows and to refresh derived `12-shared/graph/graphify-out/`.
 
 When ingesting several sources, finish one completely first to settle the format, then do the rest.
 
 ## QUERY — answer from the wiki
 
-1. `wiki/index.md` → `CLI search "<keywords>"` (and `raw-sources/converted/` if needed) → read the key pages.
-2. For extra candidates, `CLI retrieve "<question>"` (refresh the graph with `CLI graph` first). Candidates are not evidence — always read the actual pages.
+1. Run `CLI retrieve "<question>"` (seed match + 1-hop backlink/outlink/source expansion over the graph; auto-builds `graph.json` if missing) and `CLI search "<keywords>"` as needed (use `wiki/index.md` or domain MOCs when browsing by topic).
+2. Read the key candidate pages (and `raw-sources/converted/` when primary detail is needed). Candidates are not evidence — read the actual pages before answering.
 3. End the answer with an **evidence** section listing the pages used as `[[wikilink]]`.
 4. If the answer combines 3+ sources or the question will recur, **propose** `wiki/synthesis/synthesis-{topic}.md` (create after approval + index + log).
 5. Say so when the wiki lacks the content. When filling in with general knowledge, keep it separate from wiki evidence.
@@ -35,7 +35,7 @@ When ingesting several sources, finish one completely first to settle the format
 
 ## LINT — checks
 
-`CLI lint` (read-only; `--json`, `--stale-days N`) for structure, `CLI op wiki_review` for semantic-review candidates. Summarize and report; agree on scope with the user before editing by hand. Record meaningful LINT runs/fixes in `wiki/log.md` as `LINT` entries.
+`CLI lint` (canonical-read-only; `--json`, `--stale-days N`, `--no-graph`; also refreshes derived `12-shared/graph/graphify-out/`) for structure, `CLI op wiki_review` for semantic-review candidates. Summarize and report; agree on scope with the user before editing by hand. Record meaningful LINT runs/fixes in `wiki/log.md` as `LINT` entries.
 
 ## RECONCILE — review newer evidence
 

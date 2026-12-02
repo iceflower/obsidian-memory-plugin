@@ -78,15 +78,15 @@ Use public routes only, and record the route in the RAW frontmatter (`access_rou
 
 ## QUERY
 
-1. Read `wiki/index.md` → 2. search the wiki and, if needed, `raw-sources/converted/` → 3. read the strongest evidence pages
-4. Answer + **evidence section** (pages used, as `[[wikilink]]`)
+1. Run `python3 12-shared/graph/hybrid_retrieval.py "<question>"` (graph-expanded seeds, backlinks, `derived_from` sources, and supersession ranking) and/or search the wiki (consult `wiki/index.md` or domain MOCs when browsing by category).
+2. Read the strongest evidence pages (and `raw-sources/converted/` when primary detail is needed) — retrieval candidates are pointers, not evidence.
+3. Answer + **evidence section** (pages used, as `[[wikilink]]`)
    If search/retrieve missed a page that turned out to answer the question, record the miss so search upgrades are decided from data: `retrieval_eval.py record-miss --query ... --expected-path ... --reason ...` (dry-run; `--apply` with `MEMORY_OPERATOR_APPROVED=1` after user approval).
-5. If combining 3+ sources or the question will recur, only **propose** a synthesis page (create after approval).
-6. (Optional) `python3 12-shared/graph/hybrid_retrieval.py "<question>"` gives extra candidates — candidates, not evidence.
+4. If combining 3+ sources or the question will recur, only **propose** a synthesis page (create after approval).
 
 ## LINT
 
-`python3 12-shared/scripts/wiki_lint.py` (read-only): broken links, orphan pages, missing frontmatter, stale pages, converted files without summaries, missing index rows, duplicate entities, provenance gaps.
+`python3 12-shared/scripts/wiki_lint.py` (canonical-read-only): checks broken links, nonstandard annotation delimiters (`]] — `, `]]: `), orphan pages, missing frontmatter, stale pages, converted files without summaries, missing index rows, duplicate entities, and provenance gaps without modifying canonical files, and also refreshes the derived graph in `12-shared/graph/graphify-out/` (pass `--no-graph` to skip).
 Make fixes deliberately by hand, and record meaningful LINT runs in `wiki/log.md`.
 
 `python3 12-shared/scripts/wiki_review.py` (read-only) lists **semantic-review candidates** for the LLM to judge: pages older than a summary that links to them (newer evidence may contradict them), oversized pages, concept/synthesis pages without a limits/counter-view section, new entity/concept/synthesis pages with fewer than 2 content links. Candidates, not findings — read the pages, then edit (bump `updated:`) or, if the newer sources change nothing, add `reviewed: YYYY-MM-DD` instead of bumping `updated:`.

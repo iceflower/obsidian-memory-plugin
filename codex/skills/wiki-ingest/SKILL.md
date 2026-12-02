@@ -11,5 +11,5 @@ Target: the file path / URL / text the user gave
 1. Read the `wiki` skill and `<vault>/wiki/AGENTS.md` and follow the INGEST procedure exactly.
 2. Before starting, show the user the `CLI intake` result (new/known/conflict) in one line, then proceed. Skip and report conflict/zero-byte.
 3. Per source: intake --apply → converted → summary → (entity/concept/domain) → index → record → log. Write pages in the configured language (`Language:` line of the session-start context).
-4. When done, run `CLI lint` and fix only issues related to the new pages.
+4. When done, run `CLI lint` (also refreshes the derived graph) and fix only issues related to the new pages; if anything was fixed, re-run `CLI lint`.
 5. Report: pages created/edited per source (`[[wikilink]]`) and skipped items with reasons.

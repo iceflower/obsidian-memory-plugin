@@ -42,7 +42,6 @@ SKIP_FILES = {"CLAUDE.md", "AGENTS.md", "index.md", "log.md"}
 OUT = Path(os.environ.get("GRAPHIFY_OUT", GRAPH_DIR / "graphify-out")).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
 REVIEW_STATE = Path(os.environ.get("GRAPHIFY_REVIEW_STATE", GRAPH_DIR / "review-state.jsonl")).resolve()
-REVIEW_STATE.touch(exist_ok=True)
 
 WIKILINK_RE = re.compile(r"\[\[([^\]\|#]+)(?:#[^\]\|]+)?(?:\|[^\]]+)?\]\]")
 H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
@@ -371,6 +370,7 @@ md = generate_report(
 print(f"wrote {OUT}/GRAPH_REPORT.md")
 
 data = node_link_data(G)
+data["graph"] = {"vault": str(VAULT)}
 (OUT / "graph.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
 print(f"wrote {OUT}/graph.json")
 

@@ -16,7 +16,7 @@ Bundled files:
 - `_graph_utils.py` - small dependency-free graph helper used by the scripts.
 - `extract_vault.py` - builds `graphify-out/graph.json`, `GRAPH_REPORT.md`, and missing target suggestions.
 - `suggest_wikilinks.py` - builds `graphify-out/missing-links.md` and `GRAPH_READY.md`.
-- `hybrid_retrieval.py` - builds `graphify-out/retrieval_candidates.jsonl` for a query.
+- `hybrid_retrieval.py` - ranks lexical seeds plus hub-damped 1-hop graph neighbors (backlinks, outlinks, `derived_from`, `shares_tag`, supersession) into `graphify-out/retrieval_candidates.jsonl` and prints top candidates.
 - `review-state.jsonl` - append-only review state.
 - `requirements.txt` - optional packages for external graph inspection; not required for the bundled fixture test.
 - `tests/test_graphify_beads.py` - fixture test for stable IDs, review-state behavior, and raw-source safety.

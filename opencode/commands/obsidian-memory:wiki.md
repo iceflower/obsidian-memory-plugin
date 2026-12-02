@@ -19,13 +19,13 @@ Never use another agent's memory CLI such as the Claude Code plugin's memory.js 
 5. Create/update entity (2+ sources or strategic importance), concept, and domain MOCs. If a page exists, update it instead of creating a new one and refresh `updated:`.
 6. Add a row to the matching table in `wiki/index.md` → `memory_raw_record` (sha, converted, summary).
 7. At the top of `wiki/log.md` (above INIT): `## YYYY-MM-DD — INGEST | <source title>` + list of created/modified files.
-8. Run `memory_wiki_lint` to check the newly created pages for broken links or missing index entries.
+8. Run `memory_wiki_lint` to check the newly created pages for broken links or missing index entries and to refresh derived `12-shared/graph/graphify-out/`.
 
 When ingesting multiple sources at once, finish one completely first to lock the format, then proceed with the rest.
 
 ## QUERY — answer with the wiki
-1. `memory_read` `wiki/index.md` → `memory_search "<keyword>"` (and `raw-sources/converted/` if needed) → read the key pages.
-2. If more candidates are needed, run `memory_graph` then `memory_retrieve "<question>"`. Candidates are not evidence — always read the actual source pages.
+1. Run `memory_retrieve "<question>"` (seed match + 1-hop backlink/outlink/source expansion over the graph; auto-builds `graph.json` if missing) and `memory_search "<keyword>"` as needed (use `memory_read` `wiki/index.md` or domain MOCs when browsing by topic).
+2. Read the key candidate pages (and `raw-sources/converted/` when primary detail is needed). Candidates are not evidence — read the actual source pages before answering.
 3. End the answer with an **Evidence** section: list the pages used as `[[wikilinks]]`.
 4. If 3+ sources were woven together or the question recurs, **propose** creating `wiki/synthesis/synthesis-{topic}.md` (create + index + log only after approval).
 5. If the wiki lacks the content, say so. When filling in with general knowledge, clearly distinguish it from wiki evidence.
@@ -33,7 +33,7 @@ When ingesting multiple sources at once, finish one completely first to lock the
 7. If search missed a page that turned out to answer the question, propose recording it: `memory_op` name=retrieval_eval args="record-miss --query … --expected-path <page> --reason …" (dry-run; `--apply` with `MEMORY_OPERATOR_APPROVED=1` after approval).
 
 ## LINT — check
-`memory_wiki_lint` (read-only; json, staleDays) for structure, `memory_op` name=wiki_review for semantic-review candidates. Summarize and report the results; agree on the scope with the user before fixing anything directly. Record meaningful LINT runs and fixes in `wiki/log.md` as a `LINT` entry.
+`memory_wiki_lint` (canonical-read-only; json, staleDays, noGraph; also refreshes derived `12-shared/graph/graphify-out/`) for structure, `memory_op` name=wiki_review for semantic-review candidates. Summarize and report the results; agree on the scope with the user before fixing anything directly. Record meaningful LINT runs and fixes in `wiki/log.md` as a `LINT` entry.
 
 ## RECONCILE — review newer evidence
 1. `memory_op` name=wiki_reconcile args="candidates --vault <vault>" and read the source and target pages.

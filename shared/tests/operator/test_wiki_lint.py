@@ -3,12 +3,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
+GRAPH_SRC = next(candidate for candidate in (ROOT.parent / "graph", TEST_PATH.parents[2] / "vault/graph") if (candidate / "extract_vault.py").is_file())
 SCRIPTS_DIR = ROOT
 
 
@@ -114,9 +118,80 @@ def test_wiki_review_candidates() -> None:
         assert not any(x["page"].startswith("wiki/summaries/") for x in c["weakly_linked"]), "summaries are not link-gated"
 
 
+def test_lint_refreshes_derived_graph_and_supports_no_graph_and_json() -> None:
+    lint = load("wiki_lint")
+    bridge = load("bridge_health")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base_vault(root)
+        graph_dir = root / "12-shared/graph"
+        graph_dir.mkdir(parents=True)
+        for src in GRAPH_SRC.glob("*.py"):
+            (graph_dir / src.name).write_bytes(src.read_bytes())
+
+        write(root / "wiki/concepts/Broken.md", page("concept", "Broken", "Points to [[Missing Target]]."))
+        report = lint.lint(root, 100000)
+        assert report["graph"]["refreshed"] is True, report["graph"]
+        ready_path = graph_dir / "graphify-out/GRAPH_READY.md"
+        assert ready_path.is_file()
+        assert "create_missing_page" in ready_path.read_text(encoding="utf-8")
+        assert not (graph_dir / "review-state.jsonl").exists()
+
+        write(root / "wiki/concepts/Broken.md", page("concept", "Broken", "Points to [[Alpha]]."))
+        report2 = lint.lint(root, 100000)
+        assert report2["graph"]["refreshed"] is True, report2["graph"]
+        assert "create_missing_page" not in ready_path.read_text(encoding="utf-8")
+        assert bridge.bridge_wiki_to_graph(root) == []
+
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "wiki_lint.py"), "--vault", str(root), "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        payload = json.loads(proc.stdout)
+        assert payload["graph"]["refreshed"] is True
+
+        shutil.rmtree(graph_dir / "graphify-out")
+        proc_no_graph = subprocess.run(
+            [sys.executable, str(ROOT / "wiki_lint.py"), "--vault", str(root), "--no-graph", "--json"],
+            capture_output=True, text=True, check=True,
+        )
+        payload_no_graph = json.loads(proc_no_graph.stdout)
+        assert payload_no_graph["graph"]["refreshed"] is False
+        assert not (graph_dir / "graphify-out").exists()
+
+
+def test_nonstandard_annotation_delimiters() -> None:
+    lint = load("wiki_lint")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base_vault(root)
+        write(
+            root / "wiki/concepts/DelimTest.md",
+            page(
+                "concept",
+                "DelimTest",
+                "\n".join([
+                    "- [[Alpha]] — dash note",
+                    "- [[Alpha]]: colon note",
+                    "- [[Alpha]] (parenthesis note)",
+                    "- `[[Alpha]]: inline code`",
+                    "```markdown",
+                    "[[Alpha]] — fenced",
+                    "```",
+                    "- **[[Alpha]]:** bold label",
+                    "- **[[Alpha]]**: bold label",
+                ]),
+            ),
+        )
+        items = lint.lint(root, 100000)["findings"]["nonstandard_annotation_delimiters"]
+        assert [(x["style"], x["line"]) for x in items] == [("em-dash", 10), ("colon", 11)], items
+
+
 if __name__ == "__main__":
     test_clean_vault_has_no_findings()
     test_detects_broken_link_orphan_index_drift_and_provenance_gap()
     test_frontmatter_type_mismatch_stale_and_duplicate_entities()
     test_wiki_review_candidates()
+    test_lint_refreshes_derived_graph_and_supports_no_graph_and_json()
+    test_nonstandard_annotation_delimiters()
     print("wiki_lint / wiki_review tests passed")

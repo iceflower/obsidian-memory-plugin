@@ -15,11 +15,11 @@
 //   node memory.js context [--cwd DIR]                 # print the SessionStart context block
 //   --- wiki / graph / operator (vault tools in 12-shared/) ---
 //   node memory.js setup [--apply] [--update-tools]   # install wiki/raw-sources/templates + shared tools
-//   node memory.js lint [--json] [--stale-days N]     # wiki LINT (read-only)
+//   node memory.js lint [--json] [--stale-days N] [--no-graph]  # wiki LINT + derived graph refresh
 //   node memory.js intake [PATH ...] [--apply]        # RAW intake → provenance manifest (dry-run default)
 //   node memory.js record --sha H [--converted P] [--summary P]   # update manifest after INGEST
 //   node memory.js graph                              # rebuild derived graph + GRAPH_READY review queue
-//   node memory.js retrieve "<query>"                 # graph/hybrid retrieval candidates (advisory)
+//   node memory.js retrieve "<query>" [--limit N] [--json]  # graph-expanded wiki/source candidates
 //   node memory.js recall "<query>" [--cwd DIR] [--type T] [--limit N] [--json]  # approved memory recall
 //   node memory.js op <name> [args...]                # run operator script (bridge_health, lesson_lint, ...)
 //   node memory.js gates [--no-hash] [--json]          # memory_gates check-all (read-only release gates)
@@ -336,10 +336,19 @@ function main() {
         + `\n→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md`;
       break;
     }
-    case "retrieve":
+    case "retrieve": {
       if (!text) fail("retrieve needs a query");
-      out = py("12-shared/graph/hybrid_retrieval.py", [text], path.join(S.vaultPath, "12-shared/graph"));
+      const dir = path.join(S.vaultPath, "12-shared/graph");
+      if (!fs.existsSync(path.join(dir, "graphify-out/graph.json")) && fs.existsSync(path.join(dir, "extract_vault.py"))) {
+        py("12-shared/graph/extract_vault.py", [], dir);
+        py("12-shared/graph/suggest_wikilinks.py", [], dir);
+      }
+      const retrieveArgs = [text];
+      if (flags.limit !== undefined) retrieveArgs.push("--limit", String(flags.limit));
+      if (flags.json) retrieveArgs.push("--json");
+      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir);
       break;
+    }
     case "recall": {
       if (!text) fail("recall needs a query");
       const recallArgs = [

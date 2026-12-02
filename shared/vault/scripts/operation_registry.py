@@ -32,7 +32,7 @@ S = "python3 12-shared/scripts/"
 
 OPERATIONS: tuple[Operation, ...] = (
     Operation("inbox_triage", "Classify local inbox items before ingest.", "read_only", False, ["raw-sources"], "advisory_report", [S + "inbox_triage.py --json"], "inbox_triage.py"),
-    Operation("wiki_lint", "Check wiki schema, links, index visibility, and evidence hygiene.", "read_only", False, ["wiki"], "advisory_report", [S + "wiki_lint.py --json"], "wiki_lint.py"),
+    Operation("wiki_lint", "Check wiki schema, links, index visibility, and evidence hygiene (and refresh derived graph outputs).", "read_only", False, ["wiki", "12-shared/graph/graphify-out"], "advisory_report", [S + "wiki_lint.py --json"], "wiki_lint.py"),
     Operation("wiki_review", "List semantic-review candidates (newer evidence, oversized pages, missing limits sections, weak links) for LLM judgement.", "read_only", False, ["wiki"], "advisory_report", [S + "wiki_review.py --json"], "wiki_review.py"),
     Operation("graph_review", "Prepare graph action review batches; mark decisions and propose approved wikilinks.", "mutating", True, ["12-shared/graph", "wiki"], "review_state", [S + "graph_review.py list", "mark/propose only with MEMORY_OPERATOR_APPROVED=1; wiki edits go through promotion"], "graph_review.py"),
     Operation("promotion", "Inspect, approve, reject, and apply immutable canonical change proposals.", "mutating", True, ["wiki", "12-shared", "12-{agent}"], "promotion_records", ["show the exact patch; approve and apply only with MEMORY_OPERATOR_APPROVED=1"], "promotion.py"),

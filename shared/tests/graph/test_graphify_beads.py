@@ -152,6 +152,82 @@ def check_oversized_tag_clique(tmp: Path) -> None:
     assert "shares_tag:broadcast/test" not in {e["relation"] for e in data_override["links"]}, "GRAPHIFY_MAX_TAG_NODES override was ignored"
 
 
+def check_hybrid_graph_expansion_backlinks_and_supersession(tmp: Path) -> None:
+    """Hybrid retrieval uses body seeds, 1-hop backlinks/outlinks/tags, multi-seed convergence, and supersession."""
+    vault = tmp / "hybrid-vault"
+    shutil.copytree(FIXTURE, vault)
+    (vault / "wiki" / "entities").mkdir(parents=True, exist_ok=True)
+    (vault / "wiki" / "synthesis").mkdir(parents=True, exist_ok=True)
+    (vault / "wiki" / "entities" / "kure-model.md").write_text(
+        "# KURE Model\n\nUses KUREv3 bidirectional embeddings.\n", encoding="utf-8"
+    )
+    (vault / "wiki" / "entities" / "pgvector-store.md").write_text(
+        "# Pgvector Store\n\nUses halfvec HNSW indexing. See [[Outlink Target]].\n", encoding="utf-8"
+    )
+    (vault / "wiki" / "concepts" / "outlink-target.md").write_text(
+        "# Outlink Target\n\nPassive concept page.\n", encoding="utf-8"
+    )
+    (vault / "wiki" / "summaries" / "summary-kure-bench.md").write_text(
+        "# Benchmark Note\n\nLatency dropped 40% when testing [[KURE Model]].\n", encoding="utf-8"
+    )
+    (vault / "wiki" / "synthesis" / "synthesis-rag-stack.md").write_text(
+        "# RAG Stack\n\nCombines [[KURE Model]] with [[Pgvector Store]].\n", encoding="utf-8"
+    )
+    review_state = tmp / "hybrid-review-state.jsonl"
+    review_state.write_text("", encoding="utf-8")
+    out = tmp / "hybrid-out"
+    out.mkdir()
+    run_script(EXTRACT, out, review_state, vault=vault)
+
+    def read_candidates() -> list[dict]:
+        return [
+            json.loads(line)
+            for line in (out / "retrieval_candidates.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+
+    # 1. Zero-match filtering: no unrelated nodes pass on recency/quality priors alone.
+    run_hybrid(out, "zzzznonexistentterm")
+    assert read_candidates() == [], "zero-match query returned candidates"
+
+    # 2. Synthetic node exclusion + supersession ranking.
+    run_hybrid(out, "project alpha active")
+    alpha = read_candidates()
+    assert alpha, "project alpha query returned no candidates"
+    assert all(c["node_type"] not in {"missing", "temporal_period"} for c in alpha)
+    ids = [c["id"] for c in alpha]
+    assert ids[0] == "project-alpha-current", ids
+    assert ids.index("project-alpha-old") < ids.index("project-alpha-legacy"), ids
+    legacy = next(c for c in alpha if c["id"] == "project-alpha-legacy")
+    assert legacy["superseded"] is True
+
+    # 3. Body seed + 1-hop backlink expansion.
+    run_hybrid(out, "KUREv3")
+    kure_hits = read_candidates()
+    assert kure_hits and kure_hits[0]["id"] == "kure-model", kure_hits
+    assert "kurev3" in kure_hits[0]["matched_terms"]
+    bench = next((c for c in kure_hits if c["id"] == "summary-kure-bench"), None)
+    assert bench is not None, "backlink neighbor summary-kure-bench missing"
+    assert any("backlink←" in reason for reason in bench["via"]), bench
+
+    # 4. 1-hop outlink & shared-tag expansion.
+    run_hybrid(out, "halfvec")
+    halfvec_hits = {c["id"]: c for c in read_candidates()}
+    assert "outlink-target" in halfvec_hits and any("outlink←" in r for r in halfvec_hits["outlink-target"]["via"]), halfvec_hits
+    run_hybrid(out, "Source Concept")
+    src_hits = {c["id"]: c for c in read_candidates()}
+    assert "target-concept" in src_hits and src_hits["target-concept"]["via"]
+    assert "shared-summary" in src_hits and any("shares_tag:shared/test←" in r for r in src_hits["shared-summary"]["via"])
+
+    # 5. Multi-seed convergence ranks multi-seed neighbor above single-seed neighbor.
+    run_hybrid(out, "KUREv3 halfvec")
+    multi_hits = read_candidates()
+    multi_ids = [c["id"] for c in multi_hits]
+    rag = next(c for c in multi_hits if c["id"] == "synthesis-rag-stack")
+    assert len(rag["via"]) >= 2, rag
+    assert multi_ids.index("synthesis-rag-stack") < multi_ids.index("summary-kure-bench"), multi_ids
+
+
 def main() -> None:
     original_raw = RAW_SOURCE.read_text(encoding="utf-8")
     tmp = Path(tempfile.mkdtemp(prefix="graphify-beads-"))
@@ -246,6 +322,7 @@ def main() -> None:
         check_raw_and_frontmatter_noise(tmp)
         check_suggestions_refresh_without_missing(tmp)
         check_oversized_tag_clique(tmp)
+        check_hybrid_graph_expansion_backlinks_and_supersession(tmp)
         assert RAW_SOURCE.read_text(encoding="utf-8") == original_raw, "raw source was modified"
 
         print("fixture checks passed")

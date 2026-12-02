@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
-"""Read-only wiki LINT for an Obsidian Memory vault.
+"""Wiki LINT for an Obsidian Memory vault (canonical-read-only + derived graph refresh).
 
 Checks (see wiki/AGENTS.md -> LINT):
   broken wikilinks, orphan pages, incomplete frontmatter, stale pages,
   converted markdown without summary, index drift, duplicate entities,
-  provenance gaps between manifest / converted markdown / summaries.
+  provenance gaps between manifest / converted markdown / summaries,
+  nonstandard annotation delimiters (standard is `[[link]] (note)`;
+  `[[link]] — note` / `[[link]]: note` are findings).
 
-Never writes anything. Usage:
-  python3 12-shared/scripts/wiki_lint.py [--vault PATH] [--json] [--stale-days 180] [--strict]
+Never modifies canonical vault files (`wiki/`, `raw-sources/`, `12-shared/*.md`,
+`review-state.jsonl`). When graph tools (`12-shared/graph/` or `memory/graph/`) are
+installed, also refreshes the derived graph (`graphify-out/`) unless `--no-graph` is passed.
+
+Usage:
+  python3 12-shared/scripts/wiki_lint.py [--vault PATH] [--json] [--stale-days 180] [--strict] [--no-graph]
 """
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
+import os
 import re
+import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -32,6 +40,7 @@ PAGE_FOLDERS = {
 REQUIRED_KEYS = ["title", "type", "created", "updated", "status"]
 SYSTEM_PAGES = {"index", "log", "AGENTS", "CLAUDE"}
 MANIFEST = Path("raw-sources/provenance/raw-local-manifest.jsonl")
+ANNOTATION_DELIM_RE = re.compile(WIKILINK_RE.pattern + r"( — |: )")
 
 
 def iter_md(root: Path):
@@ -56,6 +65,57 @@ def frontmatter(text: str) -> dict[str, str]:
 def strip_code(text: str) -> str:
     text = re.sub(r"```[\s\S]*?```", "", text)
     return re.sub(r"`[^`\n]*`", "", text)
+
+
+INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+QUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)*")
+FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
+
+
+def _blank_inline_code(line: str) -> str:
+    """Replace inline code spans with equal-length spaces (keeps columns)."""
+    return INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), line)
+
+
+def _fence_content(line: str) -> str:
+    """Line content after stripping leading whitespace and `>` quote prefixes."""
+    return line[QUOTE_PREFIX_RE.match(line).end():]
+
+
+def annotation_delims(text: str) -> list[tuple[int, str, str]]:
+    """Find nonstandard annotation delimiters after a wikilink, line-wise.
+
+    Skips frontmatter, fenced code blocks (``` or ~~~, incl. inside quotes) and
+    inline code spans. Returns (1-based line, style, snippet) per finding.
+    """
+    out: list[tuple[int, str, str]] = []
+    fm = FRONTMATTER_RE.match(text)
+    skip_lines = text[: fm.end(0)].count("\n") if fm else 0  # closing '---' line
+    fence = ""  # opening fence characters, "" when outside a fence
+    fence_len = 0
+    for i, line in enumerate(text.split("\n"), start=1):
+        line = line.rstrip("\r")
+        if i <= skip_lines:
+            continue
+        content = _fence_content(line)
+        if fence:
+            # Closing fence: same char, at least as long, nothing after (CommonMark).
+            if re.fullmatch(rf"{re.escape(fence)}{{{fence_len},}}\s*", content):
+                fence = ""
+            continue
+        open_m = FENCE_OPEN_RE.match(content)
+        if open_m:
+            fence = open_m.group(1)[0]
+            fence_len = len(open_m.group(1))
+            continue
+        clean = _blank_inline_code(line)
+        for m in ANNOTATION_DELIM_RE.finditer(clean):
+            style = "em-dash" if m.group(0).endswith(" — ") else "colon"
+            # Window of ~80 chars around the first match, not the line head.
+            lo = max(0, m.start() - 80)
+            snippet = line[lo : m.start() + 80].strip()
+            out.append((i, style, snippet))
+    return out
 
 
 def norm_entity(name: str) -> str:
@@ -89,7 +149,76 @@ def load_manifest(root: Path) -> dict[str, dict]:
     return rows
 
 
-def lint(root: Path, stale_days: int) -> dict:
+def refresh_derived_graph(root: Path) -> dict:
+    """Rebuild derived graphify-out/ reports when graph scripts are installed."""
+    graph_dir = next(
+        (
+            candidate
+            for candidate in (root / "12-shared" / "graph", root / "memory" / "graph")
+            if (candidate / "extract_vault.py").is_file() and (candidate / "suggest_wikilinks.py").is_file()
+        ),
+        None,
+    )
+    if graph_dir is None:
+        return {"refreshed": False, "reason": "graph tools not installed"}
+
+    out_dir = (
+        Path(os.environ["GRAPHIFY_OUT"]).expanduser().resolve()
+        if os.environ.get("GRAPHIFY_OUT")
+        else (graph_dir / "graphify-out").resolve()
+    )
+    review_state = (
+        Path(os.environ["GRAPHIFY_REVIEW_STATE"]).expanduser().resolve()
+        if os.environ.get("GRAPHIFY_REVIEW_STATE")
+        else (graph_dir / "review-state.jsonl").resolve()
+    )
+    env = {
+        **os.environ,
+        "GRAPHIFY_VAULT": str(root),
+        "GRAPHIFY_OUT": str(out_dir),
+        "GRAPHIFY_GRAPH": str(out_dir / "graph.json"),
+        "GRAPHIFY_REVIEW_STATE": str(review_state),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+
+    outputs: list[subprocess.CompletedProcess[str]] = []
+    for script_name in ("extract_vault.py", "suggest_wikilinks.py"):
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(graph_dir / script_name)],
+                cwd=str(graph_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+        except OSError as exc:
+            return {"refreshed": False, "error": f"{script_name}: {exc}"}
+        if proc.returncode != 0:
+            detail = " ".join(((proc.stderr or "") + " " + (proc.stdout or "")).split())
+            msg = f"{script_name} exited {proc.returncode}" + (f": {detail[:200]}" if detail else "")
+            return {"refreshed": False, "error": msg}
+        outputs.append(proc)
+
+    try:
+        graph_data = json.loads(read_text(out_dir / "graph.json") or "{}")
+    except json.JSONDecodeError as exc:
+        return {"refreshed": False, "error": f"invalid graph.json: {exc}"}
+
+    nodes = len(graph_data.get("nodes", []))
+    edges = len(graph_data.get("links", []))
+    m = re.search(r"^\s*ready:\s*(\d+)\s*$", outputs[1].stdout, re.MULTILINE)
+    ready = int(m.group(1)) if m else 0
+    return {
+        "refreshed": True,
+        "out_dir": rel(out_dir, root),
+        "ready_queue": rel(out_dir / "GRAPH_READY.md", root),
+        "nodes": nodes,
+        "edges": edges,
+        "ready": ready,
+    }
+
+
+def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
     wiki = root / "wiki"
     findings: dict[str, list] = defaultdict(list)
     if not wiki.is_dir():
@@ -132,6 +261,9 @@ def lint(root: Path, stale_days: int) -> dict:
         if stem in SYSTEM_PAGES and folder == "":
             continue
         pages += 1
+
+        for line_no, style, snippet in annotation_delims(text):
+            findings["nonstandard_annotation_delimiters"].append({"page": r, "line": line_no, "style": style, "snippet": snippet})
 
         missing = [k for k in REQUIRED_KEYS if not fm.get(k)]
         if missing:
@@ -194,7 +326,8 @@ def lint(root: Path, stale_days: int) -> dict:
                 findings["converted_without_summary"].append({"converted": rel(path, root)})
 
     counts = {k: len(v) for k, v in findings.items()}
-    return {"vault": str(root), "wiki_present": True, "pages": pages, "counts": counts, "findings": dict(findings)}
+    graph = refresh_derived_graph(root) if refresh_graph else {"refreshed": False, "reason": "skipped (--no-graph)"}
+    return {"vault": str(root), "wiki_present": True, "pages": pages, "counts": counts, "findings": dict(findings), "graph": graph}
 
 
 def render_md(report: dict) -> str:
@@ -203,29 +336,38 @@ def render_md(report: dict) -> str:
     lines = [f"# Wiki LINT — {dt.date.today().isoformat()}", "", f"- vault: `{report['vault']}`", f"- wiki pages checked: {report['pages']}"]
     total = sum(report["counts"].values())
     lines.append(f"- findings: {total}")
+    graph = report.get("graph") or {}
+    if graph.get("refreshed"):
+        lines.append(f"- graph: refreshed (`{graph['ready_queue']}`, {graph['nodes']} nodes · {graph['edges']} edges · {graph['ready']} ready)")
+    elif graph.get("error"):
+        lines.append(f"- graph: refresh failed ({graph['error']})")
+    elif graph.get("reason") == "skipped (--no-graph)":
+        lines.append("- graph: skipped (--no-graph)")
     if not total:
         lines += ["", "No findings."]
-    order = ["broken_wikilinks", "orphans", "incomplete_frontmatter", "stale", "converted_without_summary", "index_drift", "duplicate_entities", "provenance_gaps"]
+    order = ["broken_wikilinks", "nonstandard_annotation_delimiters", "orphans", "incomplete_frontmatter", "stale", "converted_without_summary", "index_drift", "duplicate_entities", "provenance_gaps"]
     for key in order:
         items = report["findings"].get(key) or []
         if not items:
             continue
         headers = list(items[0].keys())
         lines += ["", f"## {key} ({len(items)})", "", markdown_table(headers, [[i.get(h, "") for h in headers] for i in items[:200]])]
-    lines += ["", "Read-only report. Fix by editing wiki pages intentionally; log meaningful LINT runs in `wiki/log.md`."]
+    lines += ["", "Canonical files untouched (derived graphify-out/ refreshed when installed). Fix wiki issues intentionally; log meaningful LINT runs in `wiki/log.md`."]
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--stale-days", type=int, default=180)
     ap.add_argument("--strict", action="store_true", help="exit 1 when there are findings")
-    args = ap.parse_args()
-    report = lint(Path(args.vault).expanduser().resolve(), args.stale_days)
+    ap.add_argument("--no-graph", action="store_true", help="skip rebuilding derived graph outputs")
+    args = ap.parse_args(argv)
+    report = lint(Path(args.vault).expanduser().resolve(), args.stale_days, refresh_graph=not args.no_graph)
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_md(report))
-    return 1 if args.strict and sum(report.get("counts", {}).values()) else 0
+    has_graph_error = bool((report.get("graph") or {}).get("error"))
+    return 1 if args.strict and (sum(report.get("counts", {}).values()) or has_graph_error) else 0
 
 
 if __name__ == "__main__":

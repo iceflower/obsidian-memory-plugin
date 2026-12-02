@@ -1008,9 +1008,9 @@ export default {
 
       // --- wiki / graph / operator (read wiki/AGENTS.md first) ---
 
-      add("wiki_lint", "Read-only wiki LINT: broken wikilinks, orphans, frontmatter, stale pages, converted-without-summary, index drift, duplicate entities, provenance gaps.",
-        { json: { type: "boolean" }, staleDays: { type: "integer" } }, [],
-        async (input) => runPy(roots, "12-shared/scripts/wiki_lint.py", [...(input.json ? ["--json"] : []), ...(input.staleDays ? ["--stale-days", String(input.staleDays)] : [])]))
+      add("wiki_lint", "Wiki LINT (canonical-read-only; also refreshes derived 12-shared/graph/graphify-out/ unless noGraph=true): broken wikilinks, orphans, frontmatter, stale pages, converted-without-summary, index drift, duplicate entities, provenance gaps.",
+        { json: { type: "boolean" }, staleDays: { type: "integer" }, noGraph: { type: "boolean", description: "Skip rebuilding derived 12-shared/graph/graphify-out/." } }, [],
+        async (input) => runPy(roots, "12-shared/scripts/wiki_lint.py", [...(input.json ? ["--json"] : []), ...(input.staleDays ? ["--stale-days", String(input.staleDays)] : []), ...(input.noGraph ? ["--no-graph"] : [])]))
 
       add("raw_intake", "INGEST step 1-3: hash RAW files in 'raw-sources/00 RAW INBOX' and 'raw-sources/pdfs' (or given vault-relative paths) and classify new/known/conflict/blocked_zero_byte. apply=true appends manifest rows for NEW files only. Never ingest conflict/zero-byte files.",
         { paths: { type: "array", items: { type: "string" } }, apply: { type: "boolean" } }, [],
@@ -1036,12 +1036,19 @@ export default {
           ...(input.type ? ["--type", input.type] : []), ...(input.limit ? ["--limit", String(input.limit)] : []),
         ]))
 
-      add("retrieve", "Advisory hybrid retrieval candidates from the graph for a query (run memory_graph first). Always read the actual pages before answering.",
-        { query: { type: "string" } }, ["query"],
+      add("retrieve", "Graph-expanded hybrid retrieval over wiki/ and raw-sources/ (lexical seeds + 1-hop backlinks, outlinks, derived_from, shares_tag, and supersession ranking; auto-builds graph.json if missing). Candidates are advisory — read the actual pages before answering.",
+        { query: { type: "string" }, limit: { type: "integer", description: "Max candidates to return (default 15)." }, json: { type: "boolean" } }, ["query"],
         async (input) => {
           const dir = join(roots.vaultPath, "12-shared/graph")
-          const out = runPy(roots, "12-shared/graph/hybrid_retrieval.py", [input.query], dir)
-          return `${out}\n\n${readSafe(join(dir, "graphify-out", "retrieval_candidates.jsonl"), 6000)}`
+          if (!existsSync(join(dir, "graphify-out/graph.json")) && existsSync(join(dir, "extract_vault.py"))) {
+            runPy(roots, "12-shared/graph/extract_vault.py", [], dir)
+            runPy(roots, "12-shared/graph/suggest_wikilinks.py", [], dir)
+          }
+          return runPy(roots, "12-shared/graph/hybrid_retrieval.py", [
+            input.query,
+            ...(input.limit ? ["--limit", String(input.limit)] : []),
+            ...(input.json ? ["--json"] : []),
+          ], dir)
         })
 
       add("op", `Run an operator script from 12-shared/scripts (read-only/dry-run or runtime proposal by default; canonical apply only after explicit user approval). Available: ${OPS.join(", ")}.`,

@@ -7,13 +7,14 @@ Runs, in process and read-only:
   advisory  wiki_lint counts, pdf_conversion_plan, bridge_health, operator_readiness,
             session_registry, script_auditor
 Exit 1 when any blocking gate fails (exit 0 with --advisory). Never writes, never converts,
-never rewrites canonical memory.
+never rewrites canonical memory; `wiki_lint` refreshes derived `graphify-out/` when installed
+(pass `--no-graph` to skip).
 
 Public functions: run_gates(root, agent, ...) -> {"gates": [...], "blockers": n, "warnings": n},
 GATES (ordered names).
 
 Usage:
-  python3 12-shared/scripts/memory_gates.py [check-all] [--agent A] [--no-hash] [--only g1,g2] [--advisory] [--json]
+  python3 12-shared/scripts/memory_gates.py [check-all] [--agent A] [--no-hash] [--no-graph] [--only g1,g2] [--advisory] [--json]
 """
 from __future__ import annotations
 
@@ -93,10 +94,16 @@ def _g_git_diff_check(root: Path, agent: str, opts: dict) -> dict:
 
 def _g_wiki_lint(root: Path, agent: str, opts: dict) -> dict:
     import wiki_lint
-    report = wiki_lint.lint(root, opts.get("stale_days", 180))
+    report = wiki_lint.lint(root, opts.get("stale_days", 180), refresh_graph=not opts.get("no_graph"))
     counts = report.get("counts", {})
     debt = [f"{k}: {v}" for k, v in counts.items() if v]
-    return _gate("wiki_lint", [], debt, f"{report.get('pages', 0)} page(s), {sum(counts.values())} finding(s)", "python3 12-shared/scripts/wiki_lint.py")
+    graph = report.get("graph") or {}
+    if graph.get("error"):
+        debt.append(f"graph_refresh: {graph['error']}")
+    summary = f"{report.get('pages', 0)} page(s), {sum(counts.values())} finding(s)"
+    if graph.get("refreshed"):
+        summary += ", graph refreshed"
+    return _gate("wiki_lint", [], debt, summary, "python3 12-shared/scripts/wiki_lint.py")
 
 
 def _g_pdf_conversion_plan(root: Path, agent: str, opts: dict) -> dict:
@@ -151,8 +158,8 @@ RUNNERS: dict[str, Callable[[Path, str, dict], dict]] = {
 }
 
 
-def run_gates(root: Path, agent: str, *, only: list[str] | None = None, no_hash: bool = False, stale_days: int = 180) -> dict:
-    opts = {"no_hash": no_hash, "stale_days": stale_days}
+def run_gates(root: Path, agent: str, *, only: list[str] | None = None, no_hash: bool = False, no_graph: bool = False, stale_days: int = 180) -> dict:
+    opts = {"no_hash": no_hash, "no_graph": no_graph, "stale_days": stale_days}
     gates = []
     for name in GATES:
         if only and name not in only:
@@ -194,6 +201,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--agent", default=os.environ.get("OBSIDIAN_AGENT_ID", ""))
     ap.add_argument("--only", default="", help="comma-separated gate names")
     ap.add_argument("--no-hash", action="store_true", help="skip re-hashing RAW files (existence checks only)")
+    ap.add_argument("--no-graph", action="store_true", help="skip derived graph refresh in wiki_lint")
     ap.add_argument("--stale-days", type=int, default=180)
     ap.add_argument("--advisory", action="store_true", help="always exit 0")
     ap.add_argument("--json", action="store_true")
@@ -206,7 +214,7 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         print(f"ERROR: unknown gate(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
-    report = run_gates(Path(args.vault).expanduser().resolve(), args.agent, only=only or None, no_hash=args.no_hash, stale_days=args.stale_days)
+    report = run_gates(Path(args.vault).expanduser().resolve(), args.agent, only=only or None, no_hash=args.no_hash, no_graph=args.no_graph, stale_days=args.stale_days)
     print(json.dumps(report, ensure_ascii=False, indent=2) if args.json else render_md(report))
     return 0 if report["passed"] or args.advisory else 1
 
