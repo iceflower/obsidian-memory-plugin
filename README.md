@@ -1,6 +1,6 @@
 # obsidian-memory-plugin
 
-Obsidian 보관소(vault)를 AI 코딩 에이전트의 영구 메모리이자 LLM Wiki로 쓰게 해 주는 플러그인 모음이다. Claude Code, OpenCode, Google Antigravity, OpenAI Codex, Hermes Agent를 지원하며 필요한 런타임만 골라 설치할 수 있다. 다섯 플러그인은 같은 보관소, 공용 운영 도구, 같은 규칙(`wiki/AGENTS.md`)을 공유한다.
+Obsidian 보관소(vault)를 AI 코딩 에이전트의 영구 메모리이자 LLM Wiki로 쓰게 해 주는 플러그인 모음이다. Claude Code, OpenCode, Google Antigravity, OpenAI Codex, Hermes Agent, OMO native를 지원하며 필요한 런타임만 골라 설치할 수 있다. 여섯 플러그인은 같은 보관소, 공용 운영 도구, 같은 규칙(`wiki/AGENTS.md`)을 공유한다.
 
 ## 해결하려는 문제
 
@@ -29,11 +29,11 @@ cd ~/personal-projects/obsidian-memory-plugin
 node install.mjs all --yes --vault "~/Documents/agent-memory" --language Korean --device macbook --setup-vault
 ```
 
-저장소를 clone하거나 위키를 열 때는 읽기 권한이 있는 GitHub 계정으로 인증해야 한다. 모든 런타임에 설치하지 않으려면 `all` 대신 `claude`, `opencode`, `antigravity`, `codex`, `hermes` 중 필요한 대상을 지정한다. `node install.mjs`만 실행하면 대화형으로 설치한다.
+저장소를 clone하거나 위키를 열 때는 읽기 권한이 있는 GitHub 계정으로 인증해야 한다. 모든 런타임에 설치하지 않으려면 `all` 대신 `claude`, `opencode`, `antigravity`, `codex`, `hermes`, `omo` 중 필요한 대상을 지정한다. `node install.mjs`만 실행하면 대화형으로 설치한다.
 
 `--setup-vault`를 빼면 보관소 설정은 실제로 적용되지 않고 dry-run 결과만 표시된다. 재설치할 때 백업 범위는 런타임과 파일 종류에 따라 다르다. 설정 파일은 빈 키만 채우며 보관소의 기존 노트는 덮어쓰지 않는다.
 
-설치 후 Claude Code는 다시 시작하거나 `/reload-plugins`를 실행하고 OpenCode와 Antigravity는 다시 시작한다. Codex는 `/hooks`에서 obsidian-memory 훅을 신뢰해야 한다. Hermes Agent는 새 세션부터 적용하며 gateway를 쓰면 재시작한다.
+설치 후 Claude Code는 다시 시작하거나 `/reload-plugins`를 실행하고 OpenCode와 Antigravity는 다시 시작한다. Codex는 `/hooks`에서 obsidian-memory 훅을 신뢰해야 한다. Hermes Agent는 새 세션부터 적용하며 gateway를 쓰면 재시작한다. OMO는 다시 시작하거나 `/reload`를 실행한다.
 
 업데이트는 `git pull && node install.mjs --yes`로 실행한다. 공용 Python 도구가 바뀌었다면 보관소에 설치된 도구도 별도로 갱신해야 한다.
 
@@ -52,7 +52,7 @@ node install.mjs all --yes --vault "~/Documents/agent-memory" --language Korean 
 | [설치와 설정](https://github.com/iceflower/obsidian-memory-plugin/wiki/설치와-설정) | 전체 설치 옵션, 설정 파일과 키, 보관소 공유, 업데이트 |
 | [개발 가이드](https://github.com/iceflower/obsidian-memory-plugin/wiki/개발-가이드) | 저장소 구조, 코어 공유 방식, 검사와 테스트 |
 
-런타임별 세부 사항은 [Claude Code](claude/README.md), [Antigravity](antigravity/README.md), [Codex](codex/README.md), [Hermes Agent](hermes/README.md) 안내에 있다.
+런타임별 세부 사항은 [Claude Code](claude/README.md), [Antigravity](antigravity/README.md), [Codex](codex/README.md), [Hermes Agent](hermes/README.md), [OMO](omo/README.md) 안내에 있다.
 
 ## 출처와 라이선스
 

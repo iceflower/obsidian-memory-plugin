@@ -115,14 +115,14 @@ function render(S, meta, t) {
 }
 
 // One draft per session per day; refreshed unless it was already reviewed. Returns the path or "".
-function saveDraft(S, meta, t) {
+function saveDraft(S, meta, t, options = {}) {
   if (!S.vaultExists || !t.prompts.length) return "";
   fs.mkdirSync(S.draftRoot, { recursive: true });
   const sid = meta.sessionId ? String(meta.sessionId).slice(0, 8) : shortHash(meta.transcript || "unknown");
   const target = path.join(S.draftRoot, `draft-${today()}-${S.agentId}-${sid}.md`);
   if (fs.existsSync(target) && !/^status:\s*draft\s*$/m.test(fs.readFileSync(target, "utf8"))) return "";
   fs.writeFileSync(target, render(S, meta, t), "utf8");
-  maybeAutoApply(S);
+  if (!options.skipAutoApply) maybeAutoApply(S);
   return target;
 }
 

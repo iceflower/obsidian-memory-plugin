@@ -9,8 +9,8 @@ const path = require("path");
 const crypto = require("crypto");
 const { execFileSync } = require("child_process");
 
-// Host runtime. This core is shared by the Claude Code, Antigravity, Codex and Hermes plugins;
-// the Antigravity/Codex/Hermes wrappers set OBSIDIAN_RUNTIME before loading it.
+// Host runtime. This core is shared by the Claude Code, Antigravity, Codex, Hermes and OMO plugins;
+// the Antigravity/Codex/Hermes/OMO wrappers set OBSIDIAN_RUNTIME before loading it.
 const RUNTIMES = {
   claude: {
     configDir: () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
@@ -36,13 +36,22 @@ const RUNTIMES = {
     label: "Hermes Agent plugin (obsidian-memory)",
     summaryHint: "the `obsidian-memory:session-summary` skill",
   },
+  omo: {
+    configDir: () => process.env.OMO_HOME || path.join(os.homedir(), ".omo"),
+    agentPrefix: "omo",
+    label: "OMO plugin (obsidian-memory)",
+    summaryHint: "the `session-summary` skill (`$session-summary` or `/skill:session-summary`)",
+  },
 };
 const RUNTIME_NAME = RUNTIMES[process.env.OBSIDIAN_RUNTIME] ? process.env.OBSIDIAN_RUNTIME : "claude";
 const RUNTIME = RUNTIMES[RUNTIME_NAME];
 
 // Config file: $OBSIDIAN_MEMORY_CONFIG > <runtime config dir>/obsidian-memory.json
-// (Claude: ${CLAUDE_CONFIG_DIR:-~/.claude}, Antigravity: ~/.gemini, Codex: ${CODEX_HOME:-~/.codex}, Hermes: ${HERMES_HOME:-~/.hermes})
-const CONFIG_FILE = process.env.OBSIDIAN_MEMORY_CONFIG || path.join(RUNTIME.configDir(), "obsidian-memory.json");
+// (Claude: ${CLAUDE_CONFIG_DIR:-~/.claude}, Antigravity: ~/.gemini, Codex: ${CODEX_HOME:-~/.codex}, Hermes: ${HERMES_HOME:-~/.hermes}, OMO: ${OMO_HOME:-~/.omo})
+function resolveConfigFile() {
+  return process.env.OBSIDIAN_MEMORY_CONFIG || path.join(RUNTIME.configDir(), "obsidian-memory.json");
+}
+const CONFIG_FILE = resolveConfigFile();
 
 // The memory CLI the agent should call (the Antigravity/Codex wrappers set OBSIDIAN_CLI to themselves).
 const CLI_PATH = process.env.OBSIDIAN_CLI || path.join(__dirname, "memory.js");
@@ -105,7 +114,8 @@ function readSafe(filePath, maxChars = Infinity) {
 // Priority: env (OBSIDIAN_*) > plugin userConfig (CLAUDE_PLUGIN_OPTION_*) > config file > defaults.
 // Every machine-specific value lives here, never in skills/docs.
 function loadSettings() {
-  const file = parseJson(readSafe(CONFIG_FILE));
+  const configFile = resolveConfigFile();
+  const file = parseJson(readSafe(configFile));
   const env = process.env;
   const pick = (envKeys, fileKey, fallback) => {
     for (const k of envKeys) if (env[k]) return env[k];
@@ -121,7 +131,7 @@ function loadSettings() {
     runtime: RUNTIME.label,
     summaryHint: RUNTIME.summaryHint,
     cli: CLI_PATH,
-    configFile: CONFIG_FILE,
+    configFile,
     vaultPath,
     agentId,
     deviceId,

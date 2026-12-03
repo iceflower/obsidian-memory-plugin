@@ -265,6 +265,212 @@ console.log(result.content);
         assert {"wiki/entities/Alpha.md", "wiki/summaries/summary-bench.md"} <= oc_files
 
 
+def test_omo_installer_cli_and_extension_hooks() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        vault = root / "vault"
+        vault.mkdir(parents=True)
+        omo_home = root / "omo-home"
+        agent_dir = omo_home / "agent"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "settings.json").write_text("{}\n", encoding="utf-8")
+
+        env = dict(os.environ, OMO_HOME=str(omo_home), OMO_CODING_AGENT_DIR=str(agent_dir))
+        env.pop("OBSIDIAN_MEMORY_CONFIG", None)
+        env.pop("OBSIDIAN_RUNTIME", None)
+        env.pop("OBSIDIAN_CLI", None)
+
+        install_res = subprocess.run(
+            [
+                "node", str(REPO / "install.mjs"), "omo", "--yes",
+                "--vault", str(vault), "--language", "Korean",
+                "--device", "test", "--omo-agent-id", "omo-test",
+                "--python", sys.executable, "--setup-vault",
+            ],
+            env=env, text=True, capture_output=True,
+        )
+        assert install_res.returncode == 0, install_res.stderr + install_res.stdout
+
+        ext_dir = agent_dir / "extensions" / "obsidian-memory"
+        config_file = omo_home / "obsidian-memory.json"
+        assert config_file.is_file()
+        assert (ext_dir / "index.js").is_file()
+        assert (ext_dir / "core" / "package.json").is_file()
+        assert (ext_dir / "scripts" / "memory.js").is_file()
+        assert (ext_dir / "assets" / "vault" / "wiki" / "AGENTS.md").is_file()
+        for skill_name in ("obsidian-memory", "remember", "session-summary", "vault-ops", "wiki", "wiki-ingest", "wiki-lint"):
+            assert (ext_dir / "skills" / skill_name / "SKILL.md").is_file()
+        assert (ext_dir / "skills" / "obsidian-memory" / "references" / "memory-schema.md").is_file()
+
+        routing = json.loads((vault / "12-shared" / "memory_routing.json").read_text(encoding="utf-8"))
+        assert routing["agents"]["omo-test"]["vault_private_root"] == "12-omo-test"
+
+        # Seed other-agent file for isolation tests + omo-test recall target
+        other_active = vault / "12-hermes-test" / "memory_active.md"
+        other_active.parent.mkdir(parents=True)
+        other_active.write_text("---\nstatus: active\n---\n\nneedle wrong agent\n", encoding="utf-8")
+
+        omo_cli = ext_dir / "scripts" / "memory.js"
+        st = subprocess.run(["node", str(omo_cli), "status"], env=env, text=True, capture_output=True)
+        assert st.returncode == 0, st.stderr + st.stdout
+        assert "agent_id:     omo-test" in st.stdout
+
+        dn = subprocess.run(["node", str(omo_cli), "done", "needle omo done"], env=env, text=True, capture_output=True)
+        assert dn.returncode == 0, dn.stderr + dn.stdout
+        assert (vault / "12-omo-test" / "memory_active.md").is_file()
+
+        rc = subprocess.run(["node", str(omo_cli), "recall", "needle", "--cwd", str(root), "--json"], env=env, text=True, capture_output=True)
+        assert rc.returncode == 0, rc.stderr + rc.stdout
+        rc_payload = json.loads(rc.stdout)
+        assert rc_payload["agent_id"] == "omo-test"
+        assert [hit["path"] for hit in rc_payload["results"]] == ["12-omo-test/memory_active.md"]
+
+        # Harness for OMO extension hooks & /vault command
+        harness = root / "omo-harness.mjs"
+        harness.write_text(f"""
+import assert from "node:assert/strict";
+const ext = (await import({json.dumps((ext_dir / "index.js").as_uri())})).default;
+
+function makeHost(sessionKind = "interactive", confirmResult = false, hasUI = true) {{
+  const handlers = new Map();
+  const commands = new Map();
+  const notifications = [];
+  const pi = {{
+    cwd: {json.dumps(str(root))},
+    sessionKind,
+    on(ev, fn, opts) {{
+      if (!handlers.has(ev)) handlers.set(ev, []);
+      handlers.get(ev).push({{ fn, opts }});
+    }},
+    registerCommand(name, spec) {{
+      commands.set(name, spec);
+    }},
+  }};
+  ext(pi);
+  const ctx = {{
+    cwd: {json.dumps(str(root))},
+    hasUI,
+    ui: {{
+      confirm: async () => confirmResult,
+      notify: (msg, level) => notifications.push({{ msg, level }}),
+    }},
+    sessionManager: {{
+      getSessionId: () => "sess-12345678",
+      getSessionFile: () => {json.dumps(str(root / "sess.jsonl"))},
+      getEntryCount: () => 0,
+      getHeader: () => (sessionKind === "worker" ? {{ spawnedBy: {{ parentSessionId: "root" }} }} : {{}}),
+    }},
+  }};
+  async function fire(ev, event = {{}}) {{
+    let last;
+    for (const h of handlers.get(ev) || []) {{
+      const res = await h.fn(event, ctx);
+      if (res !== undefined) last = res;
+    }}
+    return last;
+  }}
+  return {{ pi, ctx, commands, notifications, fire }};
+}}
+
+// 1. Root session: env non-leakage, skills, previewSafe, prompt injection, guard, git push, drafts, /vault
+const host = makeHost("interactive", false, true);
+assert.equal(process.env.OBSIDIAN_RUNTIME, undefined, "must not leak OBSIDIAN_RUNTIME to host env");
+
+const rd = await host.fire("resources_discover", {{ scopedEntries: true }});
+assert.equal(rd.skillPaths[0].path, {json.dumps(str(ext_dir / "skills"))});
+assert.equal(rd.skillPaths[0].scope, "user");
+
+await host.fire("session_start", {{ reason: "startup" }});
+assert.equal(process.env.OBSIDIAN_RUNTIME, undefined, "must not leak OBSIDIAN_RUNTIME after session_start");
+
+const prev = await host.fire("before_agent_start", {{ preview: true, systemPrompt: "BASE" }});
+assert.equal(prev.systemPromptCache, "volatile");
+assert.ok(prev.systemPrompt.includes("agent_id: `omo-test`"));
+
+const real1 = await host.fire("before_agent_start", {{ trigger: "prompt", prompt: "First prompt", systemPrompt: "BASE" }});
+assert.ok(real1.systemPrompt.includes("needle omo done"));
+
+// Guard blocks (when confirm returns false) on protected targets, allows own private & CLI decision
+const gOther = await host.fire("tool_call", {{ toolName: "write", input: {{ path: {json.dumps(str(other_active))} }} }});
+assert.equal(gOther.block, true);
+
+const gDec = await host.fire("tool_call", {{ toolName: "edit", input: {{ path: {json.dumps(str(vault / "12-shared/memory_decisions.md"))} }} }});
+assert.equal(gDec.block, true);
+
+const gPatch = await host.fire("tool_call", {{
+  toolName: "apply_patch",
+  input: {{ input: "*** Begin Patch\\n*** Update File: " + {json.dumps(str(other_active))} + "\\n@@\\n-a\\n+b\\n*** End Patch" }},
+}});
+assert.equal(gPatch.block, true);
+
+const gBash = await host.fire("tool_call", {{ toolName: "bash", input: {{ command: "echo x >> " + {json.dumps(str(other_active))} }} }});
+assert.equal(gBash.block, true);
+
+const gEval = await host.fire("tool_call", {{ toolName: "eval", input: {{ language: "js", code: `write(${json.dumps(str(other_active))}, "x")` }} }});
+assert.equal(gEval.block, true);
+
+const gOwn = await host.fire("tool_call", {{ toolName: "write", input: {{ path: {json.dumps(str(vault / "12-omo-test/memory_active.md"))} }} }});
+assert.equal(gOwn, undefined);
+
+const gCli = await host.fire("tool_call", {{ toolName: "bash", input: {{ command: `node ${json.dumps(str(omo_cli))} decision "test ok"` }} }});
+assert.equal(gCli, undefined);
+
+// tool_result git push reminder (deduped within one turn across bash + eval)
+await host.fire("turn_start", {{}});
+const pushBash = await host.fire("tool_result", {{ toolName: "bash", input: {{ command: "git push origin main" }}, content: [{{ type: "text", text: "ok" }}], isError: false }});
+assert.ok(pushBash.content.some((b) => b.text && b.text.includes("`git push` done")));
+
+const pushEvalSameTurn = await host.fire("tool_result", {{ toolName: "eval", input: {{ language: "js", code: "await Bun.$`git push`" }}, content: [{{ type: "text", text: "ok" }}], isError: false }});
+assert.equal(pushEvalSameTurn, undefined);
+
+await host.fire("turn_start", {{}});
+const pushEvalNewTurn = await host.fire("tool_result", {{
+  toolName: "eval",
+  input: {{ language: "py", code: "subprocess.run(['git', 'push'])", summary: "push" }},
+  content: [{{ type: "text", text: "ok" }}],
+  details: {{ writtenFiles: ["src/app.ts"] }},
+  isError: false,
+}});
+assert.ok(pushEvalNewTurn.content.some((b) => b.text && b.text.includes("`git push` done")));
+
+// Assistant message + compact + shutdown draft creation
+await host.fire("message_end", {{ message: {{ role: "assistant", content: [{{ type: "text", text: "Completed step" }}] }} }});
+await host.fire("session_before_compact", {{ reason: "threshold" }});
+await host.fire("session_compact", {{ accepted: true }});
+await host.fire("before_agent_start", {{ trigger: "prompt", prompt: "Second prompt", systemPrompt: "BASE" }});
+await host.fire("before_agent_start", {{ trigger: "prompt", prompt: "Third prompt", systemPrompt: "BASE" }});
+await host.fire("agent_end", {{}});
+await host.fire("session_shutdown", {{ reason: "quit" }});
+
+// /vault command
+const cmdOut = await host.commands.get("vault").handler("status", host.ctx);
+assert.ok(cmdOut.includes("agent_id:     omo-test"));
+assert.ok(host.notifications.some((n) => n.msg.includes("agent_id:     omo-test")));
+
+// 2. Worker child session skips context injection but still enforces tool_call guard
+const worker = makeHost("worker", true, false);
+await worker.fire("session_start", {{ reason: "startup" }});
+const wStart = await worker.fire("before_agent_start", {{ trigger: "prompt", prompt: "child task", systemPrompt: "BASE" }});
+assert.equal(wStart, undefined);
+const wGuard = await worker.fire("tool_call", {{ toolName: "write", input: {{ path: {json.dumps(str(other_active))} }} }});
+assert.equal(wGuard.block, true);
+
+console.log("OMO_HARNESS_OK");
+""", encoding="utf-8")
+
+        h_res = subprocess.run(["node", str(harness)], env=env, text=True, capture_output=True)
+        assert h_res.returncode == 0, h_res.stderr + h_res.stdout
+        assert "OMO_HARNESS_OK" in h_res.stdout, h_res.stdout
+
+        drafts = list((vault / "12-omo-test" / "session-drafts").glob("draft-*.md"))
+        assert len(drafts) == 1, drafts
+        draft_text = drafts[0].read_text(encoding="utf-8")
+        assert "status: draft" in draft_text
+        assert "First prompt" in draft_text
+        assert "src/app.ts" in draft_text
+        assert "Completed step" in draft_text
+
+
 if __name__ == "__main__":
     test_node_cli_exposes_promotion_and_reconcile_operator_scripts()
     test_opencode_exposes_promotion_operator_through_real_tool_registration()
@@ -272,4 +478,5 @@ if __name__ == "__main__":
     test_opencode_recall_tool_uses_its_own_agent_id()
     test_node_and_opencode_lint_refresh_graph_and_return_valid_json()
     test_node_and_opencode_retrieve_auto_build_graph_and_expand_backlinks()
+    test_omo_installer_cli_and_extension_hooks()
     print("CLI integration tests passed")

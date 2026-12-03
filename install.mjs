@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// obsidian-memory installer for Claude Code, OpenCode, Google Antigravity, OpenAI Codex and/or Hermes Agent.
+// obsidian-memory installer for Claude Code, OpenCode, Google Antigravity, OpenAI Codex, Hermes Agent and/or OMO native.
 //
-//   node install.mjs                                        # interactive; installs for every tool found on this machine
-//   node install.mjs claude|opencode|antigravity|codex|hermes|all  # pick targets (several allowed)
+//   node install.mjs                                            # interactive; installs for every tool found on this machine
+//   node install.mjs claude|opencode|antigravity|codex|hermes|omo|all  # pick targets (several allowed)
 //   node install.mjs --yes --vault ~/Documents/agent-memory --language Korean --device macbook
 //
 // Options
@@ -14,6 +14,7 @@
 //   --antigravity-agent-id ID  default antigravity-<device>
 //   --codex-agent-id ID     default codex-<device>
 //   --hermes-agent-id ID    default hermes-<device>
+//   --omo-agent-id ID       default omo-<device>
 //   --codex-writable-vault  add the vault to Codex sandbox writable_roots (~/.codex/config.toml)
 //   --python CMD            python executable for vault tools (default python3)
 //   --setup-vault           install vault structure + shared tools into the vault after installing
@@ -76,8 +77,20 @@ const CODEX_CONFIG = path.join(CODEX_DIR, "obsidian-memory.json")
 const CODEX_MARKETPLACE = path.join(home, ".agents", "plugins", "marketplace.json") // personal marketplace; root = home
 const HERMES_DIR = process.env.HERMES_HOME || path.join(home, ".hermes")
 const HERMES_CONFIG = path.join(HERMES_DIR, "obsidian-memory.json")
-const TOOLS = ["claude", "opencode", "antigravity", "codex", "hermes"]
-// core modules the Antigravity/Codex/Hermes plugins reuse from the Claude plugin
+const OMO_DIR = process.env.OMO_HOME || path.join(home, ".omo")
+const OMO_CONFIG = path.join(OMO_DIR, "obsidian-memory.json")
+function resolveOmoAgentDir() {
+  for (const k of ["OMO_CODING_AGENT_DIR", "SENPI_CODING_AGENT_DIR", "PI_CODING_AGENT_DIR"]) {
+    if (process.env[k] && process.env[k].trim()) return path.resolve(lib.expandHome(process.env[k].trim()))
+  }
+  const canonical = path.join(OMO_DIR, "agent")
+  if (fs.existsSync(path.join(canonical, "settings.json"))) return canonical
+  if (fs.existsSync(path.join(OMO_DIR, "settings.json"))) return OMO_DIR
+  return canonical
+}
+const OMO_AGENT_DIR = resolveOmoAgentDir()
+const TOOLS = ["claude", "opencode", "antigravity", "codex", "hermes", "omo"]
+// core modules the Antigravity/Codex/Hermes/OMO plugins reuse from the Claude plugin
 const CORE_FILES = ["lib.js", "memory.js", "context.js", "setup.js", "guard.js", "post-tool-use.js", "autosave.js"]
 const stamp = (() => {
   const d = new Date()
@@ -217,14 +230,15 @@ async function main() {
       want.push("antigravity")
     if (fs.existsSync(CODEX_DIR)) want.push("codex")
     if (fs.existsSync(HERMES_DIR)) want.push("hermes")
+    if (fs.existsSync(OMO_DIR) || Boolean(process.env.OMO_CODING_AGENT_DIR)) want.push("omo")
   }
   if (!want.length) {
-    log(`No Claude Code, OpenCode, Antigravity, Codex or Hermes Agent config found. Pass a target explicitly: node install.mjs ${TOOLS.join("|")}|all`)
+    log(`No Claude Code, OpenCode, Antigravity, Codex, Hermes Agent or OMO config found. Pass a target explicitly: node install.mjs ${TOOLS.join("|")}|all`)
     process.exit(1)
   }
 
   // defaults: CLI flag > existing config (any tool) > derived
-  const existing = { ...(readJson(HERMES_CONFIG) || {}), ...(readJson(CODEX_CONFIG) || {}), ...(readJson(ANTIGRAVITY_CONFIG) || {}), ...(readJson(OPENCODE_CONFIG) || {}), ...(readJson(CLAUDE_CONFIG) || {}) }
+  const existing = { ...(readJson(OMO_CONFIG) || {}), ...(readJson(HERMES_CONFIG) || {}), ...(readJson(CODEX_CONFIG) || {}), ...(readJson(ANTIGRAVITY_CONFIG) || {}), ...(readJson(OPENCODE_CONFIG) || {}), ...(readJson(CLAUDE_CONFIG) || {}) }
   const defaults = {
     vault: flags.vault || existing.vaultPath || path.join(lib.documentsDir(), "agent-memory").replace(home, "~"),
     language: flags.language || existing.language || languageFromLocale(),
@@ -244,6 +258,7 @@ async function main() {
   const antigravityAgent = flags["antigravity-agent-id"] || (readJson(ANTIGRAVITY_CONFIG) || {}).agentId || `antigravity-${device}`
   const codexAgent = flags["codex-agent-id"] || (readJson(CODEX_CONFIG) || {}).agentId || `codex-${device}`
   const hermesAgent = flags["hermes-agent-id"] || (readJson(HERMES_CONFIG) || {}).agentId || `hermes-${device}`
+  const omoAgent = flags["omo-agent-id"] || (readJson(OMO_CONFIG) || {}).agentId || `omo-${device}`
   const vaultAbs = path.resolve(expand(vault))
 
   if (!fs.existsSync(vaultAbs)) {
@@ -378,6 +393,23 @@ async function main() {
     installed.push({ tool: "hermes", agentId: (readJson(HERMES_CONFIG) || {}).agentId || hermesAgent })
   }
 
+  if (want.includes("omo")) {
+    const dest = path.join(OMO_AGENT_DIR, "extensions", "obsidian-memory")
+    const b = replaceDir(path.join(REPO, "omo"), dest, path.join(OMO_DIR, "backups-obsidian-memory"))
+    if (!DRY) {
+      fs.mkdirSync(path.join(dest, "core"), { recursive: true })
+      fs.writeFileSync(path.join(dest, "core", "package.json"), '{\n  "type": "commonjs"\n}\n', "utf8")
+      for (const f of CORE_FILES) fs.copyFileSync(path.join(REPO, "claude", "scripts", f), path.join(dest, "core", f))
+      copyDir(path.join(REPO, "shared", "vault"), path.join(dest, "assets", "vault"))
+      copyDir(path.join(REPO, "claude", "skills", "obsidian-memory", "references"), path.join(dest, "skills", "obsidian-memory", "references"))
+      fs.copyFileSync(path.join(REPO, "LICENSE.upstream"), path.join(dest, "LICENSE.upstream"))
+    }
+    const { changed } = writeConfig(OMO_CONFIG, { ...common, agentId: omoAgent })
+    log(`✓ OMO extension → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}`)
+    log(`  config ${OMO_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
+    installed.push({ tool: "omo", agentId: (readJson(OMO_CONFIG) || {}).agentId || omoAgent })
+  }
+
   // vault structure + shared tools (one setup per vault is enough; each agent registers itself)
   if (fs.existsSync(vaultAbs)) {
     for (const it of installed) {
@@ -389,7 +421,7 @@ async function main() {
         deviceId: device,
         language,
         privateName: `12-${it.agentId}`,
-        runtime: { claude: "Claude Code plugin (obsidian-memory)", opencode: "OpenCode plugin (obsidian-memory)", antigravity: "Antigravity plugin (obsidian-memory)", codex: "Codex plugin (obsidian-memory)", hermes: "Hermes Agent plugin (obsidian-memory)" }[it.tool],
+        runtime: { claude: "Claude Code plugin (obsidian-memory)", opencode: "OpenCode plugin (obsidian-memory)", antigravity: "Antigravity plugin (obsidian-memory)", codex: "Codex plugin (obsidian-memory)", hermes: "Hermes Agent plugin (obsidian-memory)", omo: "OMO plugin (obsidian-memory)" }[it.tool],
       }
       const apply = Boolean(flags["setup-vault"]) && !DRY
       log(`\n[vault setup for ${it.agentId}]`)
@@ -407,6 +439,7 @@ async function main() {
     if (!flags["codex-writable-vault"]) log("    vault writes from Codex's sandbox may ask for approval; re-run with --codex-writable-vault to add the vault to writable_roots")
   }
   if (want.includes("hermes")) log(`  • Hermes Agent: start a new session (gateway: restart it), then /vault status — or \`node ${path.join(HERMES_DIR, "plugins", "obsidian-memory", "scripts", "memory.js")} status\``)
+  if (want.includes("omo")) log(`  • OMO: restart omo or run /reload, then /vault status — or \`node ${path.join(OMO_AGENT_DIR, "extensions", "obsidian-memory", "scripts", "memory.js")} status\``)
 }
 
 main().catch((e) => {

@@ -175,11 +175,11 @@ function backlog(text, f) {
   return `${path.relative(S.vaultPath, file)} [Active] ← ${line}`;
 }
 
-function otherPrivateRoots() {
+function otherPrivateRoots(settings = S) {
   try {
     return fs
-      .readdirSync(S.vaultPath, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && /^12-/.test(d.name) && d.name !== S.sharedName && d.name !== S.privateName)
+      .readdirSync(settings.vaultPath, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && /^12-/.test(d.name) && d.name !== settings.sharedName && d.name !== settings.privateName)
       .map((d) => d.name);
   } catch {
     return [];
@@ -212,12 +212,12 @@ function search(query, all) {
   }
 }
 
-function listDrafts() {
+function listDrafts(settings = S) {
   try {
     return fs
-      .readdirSync(S.draftRoot)
+      .readdirSync(settings.draftRoot)
       .filter((f) => f.endsWith(".md"))
-      .filter((f) => /^status:\s*draft\s*$/m.test(readSafe(path.join(S.draftRoot, f), 2000)))
+      .filter((f) => /^status:\s*draft\s*$/m.test(readSafe(path.join(settings.draftRoot, f), 2000)))
       .sort();
   } catch {
     return [];

@@ -200,8 +200,8 @@ function buildContext(cwd) {
 
   const repo = repoInfo(cwd);
   const rel = (p) => path.relative(S.vaultPath, p);
-  const drafts = listDrafts();
-  const others = otherPrivateRoots();
+  const drafts = listDrafts(S);
+  const others = otherPrivateRoots(S);
 
   const header = [
     "# Obsidian Memory (persistent memory vault)",

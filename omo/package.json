@@ -1,0 +1,10 @@
+{
+  "name": "obsidian-memory-omo",
+  "private": true,
+  "version": "0.3.0",
+  "description": "Obsidian vault persistent memory and LLM wiki extension for OMO native (Senpi).",
+  "type": "module",
+  "pi": {
+    "extensions": ["./index.js"]
+  }
+}
