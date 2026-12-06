@@ -439,7 +439,7 @@ async function main() {
     if (!flags["codex-writable-vault"]) log("    vault writes from Codex's sandbox may ask for approval; re-run with --codex-writable-vault to add the vault to writable_roots")
   }
   if (want.includes("hermes")) log(`  • Hermes Agent: start a new session (gateway: restart it), then /vault status — or \`node ${path.join(HERMES_DIR, "plugins", "obsidian-memory", "scripts", "memory.js")} status\``)
-  if (want.includes("omo")) log(`  • OMO: restart omo or run /reload, then /vault status — or \`node ${path.join(OMO_AGENT_DIR, "extensions", "obsidian-memory", "scripts", "memory.js")} status\``)
+  if (want.includes("omo")) log(`  • OMO: restart omo or run /reload, then /obsidian-memory-vault status — or \`node ${path.join(OMO_AGENT_DIR, "extensions", "obsidian-memory", "scripts", "memory.js")} status\``)
 }
 
 main().catch((e) => {

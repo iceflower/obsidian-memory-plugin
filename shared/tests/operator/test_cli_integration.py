@@ -298,8 +298,21 @@ def test_omo_installer_cli_and_extension_hooks() -> None:
         assert (ext_dir / "core" / "package.json").is_file()
         assert (ext_dir / "scripts" / "memory.js").is_file()
         assert (ext_dir / "assets" / "vault" / "wiki" / "AGENTS.md").is_file()
-        for skill_name in ("obsidian-memory", "remember", "session-summary", "vault-ops", "wiki", "wiki-ingest", "wiki-lint"):
-            assert (ext_dir / "skills" / skill_name / "SKILL.md").is_file()
+        expected_skills = (
+            "obsidian-memory",
+            "obsidian-memory-remember",
+            "obsidian-memory-session-summary",
+            "obsidian-memory-vault-ops",
+            "obsidian-memory-wiki",
+            "obsidian-memory-wiki-ingest",
+            "obsidian-memory-wiki-lint",
+        )
+        for skill_name in expected_skills:
+            skill_md = ext_dir / "skills" / skill_name / "SKILL.md"
+            assert skill_md.is_file(), skill_md
+            assert f"\nname: {skill_name}\n" in skill_md.read_text(encoding="utf-8"), skill_md
+        for old_name in ("remember", "session-summary", "vault-ops", "wiki", "wiki-ingest", "wiki-lint"):
+            assert not (ext_dir / "skills" / old_name).exists(), old_name
         assert (ext_dir / "skills" / "obsidian-memory" / "references" / "memory-schema.md").is_file()
 
         routing = json.loads((vault / "12-shared" / "memory_routing.json").read_text(encoding="utf-8"))
@@ -325,7 +338,7 @@ def test_omo_installer_cli_and_extension_hooks() -> None:
         assert rc_payload["agent_id"] == "omo-test"
         assert [hit["path"] for hit in rc_payload["results"]] == ["12-omo-test/memory_active.md"]
 
-        # Harness for OMO extension hooks & /vault command
+        # Harness for OMO extension hooks & /obsidian-memory-vault command
         harness = root / "omo-harness.mjs"
         harness.write_text(f"""
 import assert from "node:assert/strict";
@@ -372,7 +385,7 @@ function makeHost(sessionKind = "interactive", confirmResult = false, hasUI = tr
   return {{ pi, ctx, commands, notifications, fire }};
 }}
 
-// 1. Root session: env non-leakage, skills, previewSafe, prompt injection, guard, git push, drafts, /vault
+// 1. Root session: env non-leakage, skills, previewSafe, prompt injection, guard, git push, drafts, /obsidian-memory-vault
 const host = makeHost("interactive", false, true);
 assert.equal(process.env.OBSIDIAN_RUNTIME, undefined, "must not leak OBSIDIAN_RUNTIME to host env");
 
@@ -386,6 +399,7 @@ assert.equal(process.env.OBSIDIAN_RUNTIME, undefined, "must not leak OBSIDIAN_RU
 const prev = await host.fire("before_agent_start", {{ preview: true, systemPrompt: "BASE" }});
 assert.equal(prev.systemPromptCache, "volatile");
 assert.ok(prev.systemPrompt.includes("agent_id: `omo-test`"));
+assert.ok(prev.systemPrompt.includes("obsidian-memory-wiki"));
 
 const real1 = await host.fire("before_agent_start", {{ trigger: "prompt", prompt: "First prompt", systemPrompt: "BASE" }});
 assert.ok(real1.systemPrompt.includes("needle omo done"));
@@ -442,8 +456,9 @@ await host.fire("before_agent_start", {{ trigger: "prompt", prompt: "Third promp
 await host.fire("agent_end", {{}});
 await host.fire("session_shutdown", {{ reason: "quit" }});
 
-// /vault command
-const cmdOut = await host.commands.get("vault").handler("status", host.ctx);
+// /obsidian-memory-vault command
+assert.equal(host.commands.get("vault"), undefined);
+const cmdOut = await host.commands.get("obsidian-memory-vault").handler("status", host.ctx);
 assert.ok(cmdOut.includes("agent_id:     omo-test"));
 assert.ok(host.notifications.some((n) => n.msg.includes("agent_id:     omo-test")));
 

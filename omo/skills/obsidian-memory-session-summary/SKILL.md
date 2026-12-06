@@ -1,5 +1,5 @@
 ---
-name: session-summary
+name: obsidian-memory-session-summary
 description: Review autosaved session drafts (12-<agentId>/session-drafts/, status draft) and the current conversation, and promote them into canonical memory (memory_active, memory_decisions, memory_corrections). Use for "세션 정리", "메모리 정리", "session summary", "초안 정리", or when wrapping up long work.
 ---
 

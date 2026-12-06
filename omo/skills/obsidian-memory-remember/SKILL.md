@@ -1,5 +1,5 @@
 ---
-name: remember
+name: obsidian-memory-remember
 description: Immediately save a fact, preference, or decision the user gave into the Obsidian memory vault. Use for "remember this", "save this to memory", "이거 기억해", "메모리에 저장해", "앞으로는 ~하도록 기억해".
 ---
 

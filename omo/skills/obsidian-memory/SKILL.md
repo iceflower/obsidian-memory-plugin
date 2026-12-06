@@ -36,7 +36,7 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 └── 12-shared/scripts, graph/      # shared operator/graph tools (Python)
 ```
 
-For wiki work use the `wiki` skill (`$wiki`, `$wiki-ingest`, `$wiki-lint`, or `/skill:wiki`); for operator tools use `$vault-ops`.
+For wiki work use the `obsidian-memory-wiki` skill (`$obsidian-memory-wiki`, `$obsidian-memory-wiki-ingest`, `$obsidian-memory-wiki-lint`, or `/skill:obsidian-memory-wiki`); for operator tools use `$obsidian-memory-vault-ops`.
 
 **Separation:** private = my own work context / shared = stable rules common to agents / wiki = source-based knowledge. Do not mix them.
 
@@ -52,7 +52,7 @@ For wiki work use the `wiki` skill (`$wiki`, `$wiki-ingest`, `$wiki-lint`, or `/
 ## Writing — use the CLI (handles format, date, attribution)
 
 `CLI` is shown with its absolute path in the injected session context: `node "<plugin>/scripts/memory.js"`.
-When Code Mode (`eval`) is active and `bash` is eval-only, invoke it inside an `eval` cell with `await tool.bash({ command: 'node "<plugin>/scripts/memory.js" ...' })` (or directly via `bash` when `bash` is a direct tool). Interactive users can also run `/vault <args>`.
+When Code Mode (`eval`) is active and `bash` is eval-only, invoke it inside an `eval` cell with `await tool.bash({ command: 'node "<plugin>/scripts/memory.js" ...' })` (or directly via `bash` when `bash` is a direct tool). Interactive users can also run `/obsidian-memory-vault <args>`.
 
 | Content | Command | Target |
 |---|---|---|
@@ -77,7 +77,7 @@ When Code Mode (`eval`) is active and `bash` is eval-only, invoke it inside an `
 | Location/access method of a project, server, or tool (no passwords) | `memory_projects`/`memory_tools` section or `decision` |
 | Progress and next steps of current work | `memory_active` (focus / done) |
 | A wrong assumption, wrong path, or risky operation I made | `correction` |
-| Knowledge from source documents | not memory → `wiki/` (INGEST via the `wiki` skill) |
+| Knowledge from source documents | not memory → `wiki/` (INGEST via the `obsidian-memory-wiki` skill) |
 
 **Never write:** password/token/key contents (record only the location), anything derivable from code or git history, things meaningful only to this conversation, duplicates. Before writing, check duplicates with `CLI search` → update if found.
 
@@ -100,7 +100,7 @@ When Code Mode (`eval`) is active and `bash` is eval-only, invoke it inside an `
 
 ## Session drafts
 
-Files in `session-drafts/` with `status: draft` are non-canonical. Review them with `$session-summary` (`/skill:session-summary`), promote to canonical files, and mark the draft `status: reviewed`.
+Files in `session-drafts/` with `status: draft` are non-canonical. Review them with `$obsidian-memory-session-summary` (`/skill:obsidian-memory-session-summary`), promote to canonical files, and mark the draft `status: reviewed`.
 
 ## References (upstream)
 

@@ -1,5 +1,5 @@
 ---
-name: wiki-lint
+name: obsidian-memory-wiki-lint
 description: Obsidian vault wiki health check — broken links, orphan pages, missing frontmatter, stale pages, converted files without summaries, missing index rows, duplicate entities, provenance gaps, plus graph link suggestions. Use for "check the wiki", "위키 점검", "vault 정리".
 ---
 

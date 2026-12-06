@@ -1,5 +1,5 @@
 ---
-name: wiki
+name: obsidian-memory-wiki
 description: Operate the Obsidian vault LLM Wiki (wiki/) — source ingest (INGEST), wiki-grounded Q&A (QUERY), checks (LINT), graph review. Use when the user says "add to the wiki", "search the wiki", "위키에 정리해", "이 문서/PDF/글을 vault에 넣어", "위키에서 찾아줘", "지식베이스", "요약 페이지", "synthesis", "wiki lint", "그래프/링크 제안". Not for everyday coding.
 ---
 

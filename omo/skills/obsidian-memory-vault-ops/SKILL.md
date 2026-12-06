@@ -1,5 +1,5 @@
 ---
-name: vault-ops
+name: obsidian-memory-vault-ops
 description: Operator tools for the Obsidian memory vault — bridge health (gaps between layers), lesson/decision review (mistakes→lessons, promoting decision candidates), retrieval quality (QUALIFY), release/branch close checks (TOWER), vault setup and tool updates. Use for "memory health", "review lessons/decisions", "vault setup", "update tools", "메모리 건강 상태", "교훈 정리", "결정 리뷰", "검색 품질", "vault setup", "도구 업데이트".
 ---
 

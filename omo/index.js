@@ -431,7 +431,7 @@ export default function obsidianMemoryOmo(pi) {
     sessions.delete(sessionKey(ctx));
   });
 
-  pi.registerCommand("vault", {
+  pi.registerCommand("obsidian-memory-vault", {
     description: "Obsidian memory CLI (status, search, done, focus, decision, ...)",
     argumentHint: "<command> [args]",
     requiresArguments: false,

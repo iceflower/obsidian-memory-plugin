@@ -50,7 +50,7 @@ function sectionExcerpt(md, needles, maxChars) {
 }
 
 // One-line pointer to the LLM Wiki layer (page counts), never the index itself.
-function wikiSummary(vaultPath) {
+function wikiSummary(vaultPath, wikiHint = "the `wiki` skill") {
   const wikiDir = path.join(vaultPath, "wiki");
   if (!fs.existsSync(wikiDir)) return "";
   const counts = [];
@@ -63,7 +63,7 @@ function wikiSummary(vaultPath) {
   try {
     inbox = fs.readdirSync(path.join(vaultPath, "raw-sources", "00 RAW INBOX")).filter((f) => !f.startsWith(".")).length;
   } catch {}
-  return `- LLM Wiki: ${counts.join(" · ")}${inbox ? ` · RAW INBOX ${inbox} file(s)` : ""} — for knowledge questions/ingest use the \`wiki\` skill (rules: wiki/AGENTS.md)`;
+  return `- LLM Wiki: ${counts.join(" · ")}${inbox ? ` · RAW INBOX ${inbox} file(s)` : ""} — for knowledge questions/ingest use ${wikiHint} (rules: wiki/AGENTS.md)`;
 }
 
 // Active operational lessons (<private>/lessons/*.md, schema: lesson_lint.py).
@@ -217,7 +217,7 @@ function buildContext(cwd) {
     "- Write when it makes future work safer/faster/more accurate — no performative writes. Never store secrets/passwords.",
     `- Session: cwd=${repo.cwd}${repo.gitRoot ? ` · repo=${path.basename(repo.gitRoot)}${repo.branch ? `@${repo.branch}` : ""}` : ""}`,
   ];
-  const wiki = wikiSummary(S.vaultPath);
+  const wiki = wikiSummary(S.vaultPath, S.wikiHint);
   if (wiki) header.push(wiki);
   if (drafts.length) {
     header.push(
