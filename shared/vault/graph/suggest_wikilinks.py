@@ -146,6 +146,8 @@ def render_section(title: str, items: list[dict], empty: str) -> list[str]:
     return lines
 
 
+if not GRAPH.is_file():
+    raise SystemExit(f"suggest_wikilinks: graph.json not found at {GRAPH}; run extract_vault.py first")
 review_state = load_review_state(REVIEW_STATE)
 review_rank = {action_id: rank for rank, action_id in enumerate(review_state)}
 data = json.loads(GRAPH.read_text(encoding="utf-8"))
@@ -191,12 +193,15 @@ for cid, members in sorted(communities.items(), key=lambda x: -len(x[1])):
             break
         if frozenset((a, b)) in extracted_pairs:
             continue
+        if not node_file(a).startswith("wiki/") and not node_file(b).startswith("wiki/"):
+            continue
+        pair_key = tuple(sorted((a, b)))
         add_action(
             actions,
             "add_wikilink",
             f"wikilink 검토: {node_label(a)} ↔ {node_label(b)}",
             [node_file(a), node_file(b)],
-            key_parts=(cid, a, b),
+            key_parts=pair_key,
             reason=f"두 페이지가 같은 community-{cid}에 있지만 직접 wikilink가 없음.",
             meta={"community": cid, "degree_a": G.degree(a), "degree_b": G.degree(b)},
         )

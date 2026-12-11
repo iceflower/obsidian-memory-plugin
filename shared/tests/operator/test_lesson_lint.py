@@ -2,12 +2,18 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 import tempfile
 from pathlib import Path
 
+for _k in list(os.environ):
+    if _k.startswith("OBSIDIAN_") and _k != "OBSIDIAN_MEMORY_PLUGIN_REPO":
+        os.environ.pop(_k, None)
 
-ROOT = Path(__file__).resolve().parents[1]
+
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
 SCRIPT = ROOT / "lesson_lint.py"
 SCRIPTS_DIR = SCRIPT.parent
 
@@ -83,7 +89,30 @@ def test_active_unreviewed_pattern_blocks() -> None:
         assert any(item.severity == "blocker" for item in findings)
 
 
+def test_quoted_false_human_reviewed_blocks_and_flow_list_parsed() -> None:
+    lesson_lint = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base = root / "12-agent/lessons"
+        base.mkdir(parents=True)
+        (base / "README.md").write_text("# Lessons\n", encoding="utf-8")
+        quoted_false = (
+            lesson_text()
+            .replace("id: case-fixture", "id: pattern-quoted")
+            .replace("type: case", "type: pattern")
+            .replace("status: draft", "status: active")
+            .replace("human_reviewed: true", 'human_reviewed: "false"\nsource_cases: ["case-a", "case-b"]')
+        )
+        (base / "pattern-quoted.md").write_text(quoted_false, encoding="utf-8")
+        findings = lesson_lint.lint(root, "agent")
+        assert any(item.severity == "blocker" and "human_reviewed" in item.issue for item in findings), findings
+        parsed = lesson_lint.parse_simple_yaml('source_cases: ["case-a", "case-b"]\ncount: 2\n')
+        assert parsed["source_cases"] == ["case-a", "case-b"]
+        assert lesson_lint.as_int(True) is None and lesson_lint.as_int(3.9) is None
+
+
 if __name__ == "__main__":
     test_valid_case_has_no_blockers()
     test_active_unreviewed_pattern_blocks()
+    test_quoted_false_human_reviewed_blocks_and_flow_list_parsed()
     print("lesson_lint tests passed")

@@ -9,7 +9,8 @@ import tempfile
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
 SCRIPT = ROOT / "release_status.py"
 SCRIPTS_DIR = SCRIPT.parent
 
@@ -123,6 +124,21 @@ def test_agents_monorepo_obsidian_memory_has_standalone_blocker() -> None:
         assert report["verdict"] == "blocked"
 
 
+def test_staged_spaced_raw_inbox_binary_blocks() -> None:
+    release = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "repo"
+        root.mkdir()
+        init_repo(root, upstream=True)
+        raw = root / "raw-sources/00 RAW INBOX/secret doc.pdf"
+        raw.parent.mkdir(parents=True, exist_ok=True)
+        raw.write_bytes(b"%PDF-1.4\n")
+        run(["git", "add", str(raw.relative_to(root))], root)
+        report = release.collect(args(repo=str(root)))
+        assert report["verdict"] == "blocked", report
+        assert any(risk["code"] == "staged_raw_binary" for risk in report["risks"])
+
+
 def test_json_output_contains_stable_keys_and_ready_exit_zero() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "repo"
@@ -140,6 +156,7 @@ if __name__ == "__main__":
     test_dirty_repo_needs_review()
     test_expected_branch_mismatch_strict_blocks_cli()
     test_staged_raw_binary_blocks()
+    test_staged_spaced_raw_inbox_binary_blocks()
     test_agents_monorepo_obsidian_memory_has_standalone_blocker()
     test_json_output_contains_stable_keys_and_ready_exit_zero()
     print("release_status tests passed")

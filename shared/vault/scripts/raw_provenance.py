@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -46,7 +47,10 @@ def frontmatter_value(text: str, key: str) -> str:
 def _head(path: Path, size: int = 8192) -> str:
     try:
         with path.open("r", encoding="utf-8", errors="ignore") as handle:
-            return handle.read(size)
+            text = handle.read(size)
+            if text.startswith("---") and not FRONTMATTER_RE.match(text):
+                text += handle.read(65536)
+            return text
     except OSError:
         return ""
 
@@ -63,14 +67,19 @@ def run(root: Path, hash_files: bool = True) -> dict:
     shas = {row.get("sha256", "") for row in manifest.values()} - {""}
     blockers: list[dict] = []
     warnings: list[dict] = []
-    here = raw_intake.SOURCE_AVAILABILITY
+    here = raw_intake.source_availability()
+    explicit_dev = bool(os.environ.get("OBSIDIAN_DEVICE_ID") or os.environ.get("OBSIDIAN_SOURCE_AVAILABILITY"))
 
     for row in manifest.values():
         if row.get("archive_status") != "local_verified":
             continue
         cache = row.get("local_cache_path", "")
         name = row.get("source_filename") or cache
-        if row.get("source_availability", here) != here:
+        row_avail = row.get("source_availability", here)
+        should_check_local = row_avail == here or (
+            not explicit_dev and row_avail.startswith("local_") and bool(cache) and (root / cache).exists()
+        )
+        if not should_check_local:
             if cache and not (root / cache).exists():
                 warnings.append({"item": name, "issue": f"RAW recorded on {row.get('source_availability')}, not present on this device"})
             continue

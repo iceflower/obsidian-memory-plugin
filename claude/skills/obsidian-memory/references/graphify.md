@@ -6,10 +6,9 @@ Obsidian Markdown remains the source of truth. Generated graph outputs are deriv
 
 ## What This Skill Ships
 
-Copy `assets/graph/` into the graph folder in your vault:
+Copy `shared/vault/graph/` into your vault (automatically installed by `CLI setup --apply` or `node install.mjs --setup-vault`):
 
-- Single-agent vault: `memory/graph/`
-- Multi-agent vault: `12-shared/graph/`
+- Vault graph folder: `{VAULT}/12-shared/graph/`
 
 Bundled files:
 
@@ -18,8 +17,7 @@ Bundled files:
 - `suggest_wikilinks.py` - builds `graphify-out/missing-links.md` and `GRAPH_READY.md`.
 - `hybrid_retrieval.py` - ranks lexical seeds plus hub-damped 1-hop graph neighbors (backlinks, outlinks, `derived_from`, `shares_tag`, supersession) into `graphify-out/retrieval_candidates.jsonl` and prints top candidates.
 - `review-state.jsonl` - append-only review state.
-- `requirements.txt` - optional packages for external graph inspection; not required for the bundled fixture test.
-- `tests/test_graphify_beads.py` - fixture test for stable IDs, review-state behavior, and raw-source safety.
+- Repository fixture test (`shared/tests/graph/test_graphify_beads.py`) - checks stable IDs, review-state behavior, and raw-source safety.
 
 ## Review Queue
 
@@ -63,18 +61,10 @@ Allowed statuses:
 ## Regenerate
 
 ```bash
-cd {VAULT}/memory/graph
-python3 extract_vault.py
-python3 suggest_wikilinks.py
-python3 hybrid_retrieval.py "current project priorities"
-```
-
-For multi-agent vaults:
-
-```bash
 cd {VAULT}/12-shared/graph
 python3 extract_vault.py
 python3 suggest_wikilinks.py
+python3 hybrid_retrieval.py "current project priorities"
 ```
 
 Generated outputs:
@@ -98,9 +88,8 @@ Generated outputs:
 ## Validate
 
 ```bash
-cd {VAULT}/memory/graph
-python3 -m py_compile *.py tests/test_graphify_beads.py
-python3 tests/test_graphify_beads.py
+python3 -m py_compile shared/vault/graph/*.py shared/tests/graph/test_graphify_beads.py
+PYTHONDONTWRITEBYTECODE=1 python3 shared/tests/graph/test_graphify_beads.py
 ```
 
 The fixture test checks:
@@ -115,12 +104,6 @@ The fixture test checks:
 ## Optional External Consumers
 
 The public skill does not ship an MCP runtime. If another local tool wants to consume the derived graph, point that tool at the generated JSON:
-
-```text
-{VAULT}/memory/graph/graphify-out/graph.json
-```
-
-For multi-agent vaults, use:
 
 ```text
 {VAULT}/12-shared/graph/graphify-out/graph.json

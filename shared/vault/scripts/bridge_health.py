@@ -7,26 +7,49 @@ import json
 import os
 import re
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Iterable
 
-from _operator_utils import FRONTMATTER_RE, approval_packet, markdown_table, read_text, rel, vault_root
+from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, approval_packet, markdown_table, read_text, rel, resolve_private_root, vault_root
 
 
 MANIFEST = Path("raw-sources/provenance/raw-local-manifest.jsonl")
 GRAPH_READY = Path("12-shared/graph/graphify-out/GRAPH_READY.md")
 GRAPH_REPORT = Path("12-shared/graph/graphify-out/GRAPH_REPORT.md")
-AGENT_ID = os.environ.get("OBSIDIAN_AGENT_ID", "codex")
-PRIVATE_ROOT = Path(os.environ.get("OBSIDIAN_PRIVATE_ROOT", f"12-{AGENT_ID}"))
 GRAPH_REVIEW_STATE = Path("12-shared/graph/review-state.jsonl")
 LESSON_LINT = Path("12-shared/scripts/lesson_lint.py")
 MEMORY_OPERATOR = Path("12-shared/scripts/memory_operator.py")
 MEMORY_GATES = Path("12-shared/scripts/memory_gates.py")
 OPERATION_REGISTRY = Path("12-shared/scripts/operation_registry.py")
-SESSION_DRAFTS = PRIVATE_ROOT / "session-drafts"
-MEMORY_ACTIVE = PRIVATE_ROOT / "memory_active.md"
-MEMORY_CORRECTIONS = PRIVATE_ROOT / "memory_corrections.md"
-LESSONS_DIR = PRIVATE_ROOT / "lessons"
+BRIDGE_NAMES = (
+    "raw_to_converted",
+    "converted_to_summary",
+    "summary_to_domain",
+    "wiki_to_graph",
+    "graph_action_to_review_state",
+    "correction_to_lesson",
+    "lesson_to_gate",
+    "session_draft_to_memory_active",
+    "memory_to_wiki",
+)
+
+
+_DYNAMIC_ATTRS = {"AGENT_ID", "PRIVATE_ROOT", "SESSION_DRAFTS", "MEMORY_ACTIVE", "MEMORY_CORRECTIONS", "LESSONS_DIR"}
+
+
+def __getattr__(name: str):
+    if name not in _DYNAMIC_ATTRS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    agent_id, priv_rel = _resolve_agent_context(vault_root())
+    mapping = {
+        "AGENT_ID": agent_id,
+        "PRIVATE_ROOT": priv_rel,
+        "SESSION_DRAFTS": priv_rel / "session-drafts",
+        "MEMORY_ACTIVE": priv_rel / "memory_active.md",
+        "MEMORY_CORRECTIONS": priv_rel / "memory_corrections.md",
+        "LESSONS_DIR": priv_rel / "lessons",
+    }
+    return mapping[name]
 
 
 @dataclass
@@ -158,8 +181,14 @@ def converted_summary_map(root: Path) -> dict[str, str]:
     for path in md_files(root / "wiki/summaries"):
         fm = parse_frontmatter(read_text(path))
         source = normalized_source(fm.get("source_file", ""))
-        if source.startswith("raw-sources/converted/"):
-            mapping[source] = rel(path, root)
+        if not source:
+            continue
+        low = source.casefold()
+        if "/" in low:
+            if low.startswith("raw-sources/converted/"):
+                mapping[low] = rel(path, root)
+        else:
+            mapping[PurePosixPath(low).name] = rel(path, root)
     return mapping
 
 
@@ -170,8 +199,8 @@ def bridge_converted_to_summary(root: Path) -> list[BridgeFinding]:
         fm = parse_frontmatter(read_text(path))
         if fm.get("conversion_status", "").startswith("blocked"):
             continue
-        key = rel(path, root).removesuffix(".md")
-        if key not in summaries:
+        key = rel(path, root).removesuffix(".md").casefold()
+        if key not in summaries and path.stem.casefold() not in summaries:
             findings.append(
                 BridgeFinding("converted_to_summary", "unreviewed", "warn", rel(path, root), "converted source has no summary bridge", "create/link a wiki summary or mark as intentionally parked")
             )
@@ -183,10 +212,19 @@ def bridge_summary_to_domain(root: Path) -> list[BridgeFinding]:
     domain_text = "\n".join(read_text(path) for path in md_files(root / "wiki/domains"))
     index_text = read_text(root / "wiki/index.md")
     combined = f"{domain_text}\n{index_text}"
+    linked_targets: set[str] = set()
+    for match in WIKILINK_RE.finditer(combined):
+        raw = match.group(1).strip().strip("/")
+        if raw.lower().endswith(".md"):
+            raw = raw[:-3]
+        if raw:
+            linked_targets.add(raw)
+            linked_targets.add(raw.rsplit("/", 1)[-1])
     for path in md_files(root / "wiki/summaries"):
         stem = path.stem
         path_rel = rel(path, root)
-        if stem not in combined and path_rel not in combined:
+        rel_no_ext = path_rel[:-3] if path_rel.lower().endswith(".md") else path_rel
+        if stem not in linked_targets and rel_no_ext not in linked_targets and path_rel not in combined:
             findings.append(
                 BridgeFinding("summary_to_domain", "stale", "warn", path_rel, "summary is not visible from domain MOCs or index", "link from a relevant domain page or wiki/index.md")
             )
@@ -269,15 +307,9 @@ def _resolve_agent_context(
 ) -> tuple[str, Path]:
     env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
     eff_agent = (agent or "").strip() or env_agent or "codex"
-    if private_root is not None and str(private_root).strip():
-        return eff_agent, Path(private_root)
-    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
-    if env_priv and (not (agent or "").strip() or (agent or "").strip() == env_agent):
-        return eff_agent, Path(env_priv)
-    routed = _routing_private_root(root, eff_agent)
-    if routed:
-        return eff_agent, Path(routed)
-    return eff_agent, Path(f"12-{eff_agent}")
+    priv_arg = str(private_root).strip() if private_root is not None and str(private_root).strip() else None
+    resolved = resolve_private_root(root, eff_agent, private_root=priv_arg)
+    return eff_agent, Path(resolved.relative_to(root.expanduser().resolve()))
 
 
 def correction_sections(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> int:
@@ -289,7 +321,7 @@ def correction_sections(root: Path, *, agent: str | None = None, private_root: s
 def lesson_count(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> int:
     _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
     lessons_dir = root / priv_rel / "lessons"
-    return len([path for path in lessons_dir.glob("*.md") if path.name != "README.md"]) if lessons_dir.exists() else 0
+    return len([path for path in lessons_dir.rglob("*.md") if path.name.lower() != "readme.md"]) if lessons_dir.exists() else 0
 
 
 def bridge_correction_to_lesson(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[BridgeFinding]:
@@ -412,6 +444,21 @@ def collect(root: Path, *, agent: str | None = None, private_root: str | Path | 
         bridge_graph_action_to_review_state,
     ):
         findings.extend(bridge(root))
+    private_error: ValueError | None = None
+    try:
+        _resolve_agent_context(root, agent=agent, private_root=private_root)
+    except ValueError as exc:
+        private_error = exc
+        findings.append(
+            BridgeFinding(
+                "private_root",
+                "broken",
+                "blocker",
+                str(private_root or agent or os.environ.get("OBSIDIAN_PRIVATE_ROOT") or "private_root"),
+                str(exc),
+                "fix --agent, OBSIDIAN_PRIVATE_ROOT, or 12-shared/memory_routing.json",
+            )
+        )
     for agent_bridge in (
         bridge_correction_to_lesson,
         bridge_lesson_to_gate,
@@ -420,27 +467,21 @@ def collect(root: Path, *, agent: str | None = None, private_root: str | Path | 
     ):
         if agent_bridge is bridge_lesson_to_gate:
             findings.extend(agent_bridge(root))
-        else:
+        elif private_error is None:
             findings.extend(agent_bridge(root, agent=agent, private_root=private_root))
     return findings
 
 
 def render_markdown(root: Path, findings: list[BridgeFinding], *, agent: str | None = None, private_root: str | Path | None = None) -> str:
-    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    try:
+        _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+        priv_str = priv_rel.as_posix()
+    except ValueError:
+        priv_str = "[invalid-private-root]"
     counts: dict[str, int] = {}
     for item in findings:
         counts[item.status] = counts.get(item.status, 0) + 1
-    bridge_names = [
-        "raw_to_converted",
-        "converted_to_summary",
-        "summary_to_domain",
-        "wiki_to_graph",
-        "graph_action_to_review_state",
-        "correction_to_lesson",
-        "lesson_to_gate",
-        "session_draft_to_memory_active",
-        "memory_to_wiki",
-    ]
+    bridge_names = list(BRIDGE_NAMES)
     unhealthy = {item.bridge for item in findings}
     healthy = [name for name in bridge_names if name not in unhealthy]
     lines = [
@@ -477,12 +518,12 @@ def render_markdown(root: Path, findings: list[BridgeFinding], *, agent: str | N
                 "wiki/domains/",
                 str(GRAPH_READY),
                 str(GRAPH_REVIEW_STATE),
-                f"{priv_rel.as_posix()}/lessons/",
-                f"{priv_rel.as_posix()}/session-drafts/",
+                f"{priv_str}/lessons/",
+                f"{priv_str}/session-drafts/",
             ],
             files_to_write=[],
             risks=["reports can surface stale derived graph queues that need regeneration, not manual wiki edits"],
-            verification=["python3 assets/operator/bridge_health.py --vault /path/to/vault", "run your local release gate after reviewing findings"],
+            verification=["python3 12-shared/scripts/bridge_health.py --vault /path/to/vault", "run your local release gate after reviewing findings"],
         ),
     ]
     if len(findings) > 200:
@@ -500,6 +541,9 @@ def finding_bucket(item: BridgeFinding) -> str:
     return "info"
 
 
+_BUCKET_RANK = {"blocker": 4, "warn": 3, "known_backlog": 2, "info": 1}
+
+
 def status_report(root: Path, findings: list[BridgeFinding]) -> dict[str, object]:
     buckets = {"blocker": 0, "warn": 0, "known_backlog": 0, "info": 0}
     by_bridge: dict[str, dict[str, object]] = {}
@@ -508,9 +552,11 @@ def status_report(root: Path, findings: list[BridgeFinding]) -> dict[str, object
         buckets[bucket] += 1
         entry = by_bridge.setdefault(item.bridge, {"count": 0, "bucket": bucket, "severity": item.severity, "sample": item.file, "next_step": item.next_step})
         entry["count"] = int(entry["count"]) + 1
-        if bucket == "blocker":
-            entry["bucket"] = "blocker"
+        if _BUCKET_RANK[bucket] > _BUCKET_RANK[str(entry["bucket"])]:
+            entry["bucket"] = bucket
             entry["severity"] = item.severity
+            entry["sample"] = item.file
+            entry["next_step"] = item.next_step
     return {
         "mode": "dry-run",
         "root": str(root),
@@ -550,7 +596,7 @@ def render_status(root: Path, findings: list[BridgeFinding]) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Read-only Phase 5 bridge-health report")
-    ap.add_argument("--vault", default=str(vault_root()))
+    ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
     ap.add_argument("--agent", default=None)
     ap.add_argument("--private-root", default=None)
     ap.add_argument("--json", action="store_true")

@@ -133,6 +133,9 @@ That label is part of the safety contract. The agent should still read direct so
 | `release_surface_check.py` | Check public-facing repo markers: README core narrative, hooks, graph/bridge, Control Tower visibility, license, attribution | read-only surface guard |
 | `decision_review_board.py` | Surface candidates for durable routing into decisions, wiki synthesis, runbooks, lessons, or public surface notes | read-only by default; mark is approval-gated |
 | `promotion.py` | Immutable exact-change proposals, approval manifests, stale-target checks, atomic apply, and lifecycle records | proposal-first; approve/apply require operator approval |
+| `wiki_promote.py` | Discover memory candidates and propose Core Wiki / `wiki/wings/` / locked `wiki/drawers/` promotions with atomic decision supersession | proposal-first (`--apply` only for `mark` with approval) |
+| `wiki_lint.py` / `wiki_review.py` | Validate wiki links, index drift, orphans, frontmatter, and semantic-review candidates; refresh derived graph | read-only (`wiki_lint` refreshes derived graph unless `--no-graph`) |
+| `raw_intake.py` | Scan `raw-sources/` inbox/pdfs, record manifest rows on `--apply`, and register converted/summary paths | read-only scan; `--apply` records manifest |
 | `wiki_reconcile.py` | Newer-evidence candidates and evidence-bound Wiki/index/log reconciliation proposals | semantic replacement is agent-authored; support/conflict do not write |
 | `memory_consolidate.py` | Session/drawer to drawer/wing plus review-only decision and draft lesson candidates | proposal-first; source documents remain |
 | `memory_recall.py` | Scoped lexical/metadata recall over approved memory and Wiki | read-only; no vector layer; context injection only with opt-in `autoApply.recall` |

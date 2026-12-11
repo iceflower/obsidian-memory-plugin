@@ -27,16 +27,39 @@ import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import WIKILINK_RE, load_review_state, markdown_table, read_text, vault_root
+from _operator_utils import WIKILINK_RE, load_review_state, markdown_table, read_text, strip_markdown_code, vault_root
 
 GRAPH_DIR = Path("12-shared/graph")
 READY = GRAPH_DIR / "graphify-out" / "GRAPH_READY.md"
 REVIEW_STATE = GRAPH_DIR / "review-state.jsonl"
 DECISIONS = {"accepted", "skipped", "obsolete"}
 RELATED_HEADINGS = ("## related", "## 관련", "## 관련 페이지", "## 관련 문서", "## see also", "## 함께 보기")
+
+
+def _ready_path(vault_root: Path) -> Path:
+    env_out = os.environ.get("GRAPHIFY_OUT", "").strip()
+    if env_out:
+        return Path(env_out).expanduser().resolve() / "GRAPH_READY.md"
+    return vault_root / READY
+
+
+def _review_state_path(vault_root: Path) -> Path:
+    env_state = os.environ.get("GRAPHIFY_REVIEW_STATE", "").strip()
+    if env_state:
+        p = Path(env_state).expanduser()
+        if p.is_symlink():
+            raise GraphReviewError(f"review state path is a symlink: {p}")
+        return p.resolve()
+    cursor = vault_root
+    for part in REVIEW_STATE.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise GraphReviewError(f"review state path contains a symlink: {REVIEW_STATE}")
+    return vault_root / REVIEW_STATE
 
 ACTION_RE = re.compile(r"^- \[[ xX]\] `(?P<id>gq-[0-9a-f]+)` \*\*(?P<title>.*)\*\*\s*$")
 TYPE_RE = re.compile(r"^\s+- type: `(?P<type>[^`]+)`; status: `(?P<status>[^`]+)`")
@@ -53,7 +76,7 @@ def load_actions(vault_root: Path) -> list[dict]:
     """Parse GRAPH_READY.md into action dicts (id, type, title, reason, files, blocked_by, generated_status)."""
     actions: dict[str, dict] = {}
     current: dict | None = None
-    for line in read_text(vault_root / READY).splitlines():
+    for line in read_text(_ready_path(vault_root)).splitlines():
         match = ACTION_RE.match(line)
         if match:
             current = actions.setdefault(match["id"], {
@@ -79,13 +102,30 @@ def load_actions(vault_root: Path) -> list[dict]:
 
 
 def _with_state(vault_root: Path) -> list[dict]:
-    state = load_review_state(vault_root / REVIEW_STATE)
+    state = load_review_state(_review_state_path(vault_root))
     out = []
     for action in load_actions(vault_root):
         decision = state.get(action["id"], {})
         status = decision.get("status") if decision.get("status") in DECISIONS else "open"
         out.append({**action, "status": status, "decision": decision})
     return out
+
+
+def _link_still_needed(root: Path, action: dict) -> bool:
+    files = action.get("files") or []
+    if len(files) < 2:
+        return False
+    source_rel, target_rel = files[0], files[1]
+    if not str(source_rel).startswith("wiki/"):
+        source_rel, target_rel = target_rel, source_rel
+    if not str(source_rel).startswith("wiki/"):
+        return False
+    try:
+        src_path = _safe_wiki_page(root, source_rel, "source")
+    except GraphReviewError:
+        return False
+    target_stem = PurePosixPath(target_rel).stem
+    return not _already_linked(read_text(src_path), target_stem)
 
 
 def list_actions(vault_root: Path, type_filter: str = "", include_decided: bool = False) -> dict:
@@ -95,7 +135,12 @@ def list_actions(vault_root: Path, type_filter: str = "", include_decided: bool 
     for action in actions:
         counts[action["status"]] = counts.get(action["status"], 0) + 1
     selected = [a for a in actions if (include_decided or a["status"] == "open") and (not type_filter or a["type"] == type_filter)]
-    ready = root / READY
+    ready = _ready_path(root)
+    accepted_links = [
+        a["id"]
+        for a in actions
+        if a["status"] == "accepted" and a["type"] == "add_wikilink" and _link_still_needed(root, a)
+    ]
     return {
         "mode": "read-only",
         "vault": str(root),
@@ -103,7 +148,7 @@ def list_actions(vault_root: Path, type_filter: str = "", include_decided: bool 
         "graph_ready_present": ready.exists(),
         "graph_ready_updated": dt.datetime.fromtimestamp(ready.stat().st_mtime).isoformat(timespec="minutes") if ready.exists() else "",
         "counts": counts,
-        "accepted_unproposed_links": [a["id"] for a in actions if a["status"] == "accepted" and a["type"] == "add_wikilink"],
+        "accepted_unproposed_links": accepted_links,
         "actions": selected,
     }
 
@@ -119,32 +164,60 @@ def mark_action(vault_root: Path, action_id: str, status: str, note: str, source
         raise GraphReviewError("a --note explaining the decision is required")
     root = vault_root.expanduser().resolve()
     # Older decided IDs may be absent from GRAPH_READY's capped history.
-    known = {a["id"] for a in load_actions(root)} | set(load_review_state(root / REVIEW_STATE))
+    state_path = _review_state_path(root)
+    known = {a["id"] for a in load_actions(root)} | set(load_review_state(state_path))
     if action_id not in known:
         raise GraphReviewError(f"action not found in {READY.as_posix()}: {action_id} (run `memory.js graph` first)")
     record = {"id": action_id, "status": status, "reason": note.strip(), "source": source or "agent", "date": dt.date.today().isoformat()}
-    path = root / REVIEW_STATE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = read_text(path)
-    with path.open("a", encoding="utf-8") as handle:
-        if existing and not existing.endswith("\n"):
-            handle.write("\n")
-        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = read_text(state_path)
+    if existing and not existing.endswith("\n"):
+        existing += "\n"
+    payload = existing + json.dumps(record, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{state_path.name}.", suffix=".tmp", dir=state_path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, state_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return record
 
 
 def _safe_wiki_page(root: Path, relative: str, label: str) -> Path:
     pure = PurePosixPath(relative)
-    if pure.is_absolute() or ".." in pure.parts or pure.suffix != ".md":
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts or pure.suffix != ".md":
         raise GraphReviewError(f"unsafe {label} path: {relative}")
-    path = root / Path(*pure.parts)
+    if pure.parts[0].startswith("12-") or pure.parts[0] == "templates":
+        raise GraphReviewError(f"unsafe {label} path: {relative}")
+    if pure.parts[0] == "raw-sources":
+        if label != "target" or (len(pure.parts) > 1 and pure.parts[1] == "quarantine"):
+            raise GraphReviewError(f"unsafe {label} path: {relative}")
+    elif pure.parts[0] != "wiki":
+        raise GraphReviewError(f"unsafe {label} path: {relative}")
+    cursor = root
+    for part in pure.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise GraphReviewError(f"{label} contains a symlink component: {relative}")
+    path = (root / Path(*pure.parts)).resolve()
+    wiki_root = (root / "wiki").resolve()
+    raw_root = (root / "raw-sources").resolve()
+    if label == "source" and wiki_root not in path.parents and path.parent != wiki_root:
+        raise GraphReviewError(f"unsafe {label} path escapes wiki/: {relative}")
+    if label == "target" and wiki_root not in path.parents and raw_root not in path.parents:
+        raise GraphReviewError(f"unsafe {label} path: {relative}")
+    if root.resolve() not in path.parents:
+        raise GraphReviewError(f"{label} escapes vault root: {relative}")
     if not path.is_file():
         raise GraphReviewError(f"{label} page missing: {relative}")
     return path
 
 
 def _already_linked(text: str, target_stem: str) -> bool:
-    for match in WIKILINK_RE.finditer(text):
+    for match in WIKILINK_RE.finditer(strip_markdown_code(text)):
         link = match.group(1).strip()
         if link.casefold() == target_stem.casefold() or link.rsplit("/", 1)[-1].removesuffix(".md").casefold() == target_stem.casefold():
             return True
@@ -153,10 +226,37 @@ def _already_linked(text: str, target_stem: str) -> bool:
 
 def _add_related(text: str, link_line: str) -> str:
     lines = text.split("\n")
-    start = next((i for i, l in enumerate(lines) if l.strip().casefold() in RELATED_HEADINGS), -1)
+    in_fm = False
+    fence = ""
+    fence_len = 0
+    start = -1
+    heading_positions: dict[int, bool] = {}
+    for i, raw in enumerate(lines):
+        if i == 0 and raw.strip() == "---":
+            in_fm = True
+            continue
+        if in_fm:
+            if raw.strip() == "---":
+                in_fm = False
+            continue
+        stripped = raw.lstrip()
+        fm = re.match(r"^(`{3,}|~{3,})", stripped)
+        if fm:
+            marker = fm.group(1)
+            if not fence:
+                fence, fence_len = marker[0], len(marker)
+            elif marker[0] == fence and len(marker) >= fence_len and stripped[len(marker):].strip() == "":
+                fence, fence_len = "", 0
+            continue
+        if fence:
+            continue
+        if re.match(r"^#{1,2}\s", raw):
+            heading_positions[i] = raw.strip().casefold() in RELATED_HEADINGS
+            if start == -1 and heading_positions[i]:
+                start = i
     if start == -1:
         return text.rstrip("\n") + f"\n\n## Related\n\n{link_line}\n"
-    end = next((i for i in range(start + 1, len(lines)) if re.match(r"^#{1,2}\s", lines[i])), len(lines))
+    end = next((i for i in range(start + 1, len(lines)) if i in heading_positions), len(lines))
     body_end = end
     while body_end > start + 1 and not lines[body_end - 1].strip():
         body_end -= 1

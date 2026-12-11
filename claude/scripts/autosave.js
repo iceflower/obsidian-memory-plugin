@@ -8,7 +8,7 @@
 const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
-const { loadSettings, parseJson, readStdin, runtimeRoot, shortHash, today, toolEnv } = require("./lib");
+const { loadSettings, parseJson, readStdin, runtimeRoot, shortHash, today, toolEnv, writeAtomic } = require("./lib");
 
 const AUTO_APPLY_INTERVAL_MS = 10 * 60 * 1000;
 
@@ -78,14 +78,14 @@ function render(S, meta, t) {
     `type: session-draft`,
     `status: draft`,
     `canonical: false`,
-    `agent_id: ${S.agentId}`,
-    `session_id: ${meta.sessionId || "unknown"}`,
+    `agent_id: ${JSON.stringify(String(S.agentId))}`,
+    `session_id: ${JSON.stringify(String(meta.sessionId || "unknown"))}`,
     `session_date: ${day}`,
     `updated: ${now}`,
-    `trigger: ${meta.trigger}`,
-    `cwd: "${t.cwd || meta.cwd || ""}"`,
-    t.branch ? `branch: "${t.branch}"` : null,
-    `transcript: "${meta.transcript || ""}"`,
+    `trigger: ${JSON.stringify(String(meta.trigger || ""))}`,
+    `cwd: ${JSON.stringify(String(t.cwd || meta.cwd || ""))}`,
+    t.branch ? `branch: ${JSON.stringify(String(t.branch))}` : null,
+    `transcript: ${JSON.stringify(String(meta.transcript || ""))}`,
     "tags:",
     "  - memory",
     "  - session-draft",
@@ -118,10 +118,10 @@ function render(S, meta, t) {
 function saveDraft(S, meta, t, options = {}) {
   if (!S.vaultExists || !t.prompts.length) return "";
   fs.mkdirSync(S.draftRoot, { recursive: true });
-  const sid = meta.sessionId ? String(meta.sessionId).slice(0, 8) : shortHash(meta.transcript || "unknown");
+  const sid = shortHash(S.agentId, String(meta.sessionId || meta.transcript || "unknown"));
   const target = path.join(S.draftRoot, `draft-${today()}-${S.agentId}-${sid}.md`);
   if (fs.existsSync(target) && !/^status:\s*draft\s*$/m.test(fs.readFileSync(target, "utf8"))) return "";
-  fs.writeFileSync(target, render(S, meta, t), "utf8");
+  writeAtomic(target, render(S, meta, t));
   if (!options.skipAutoApply) maybeAutoApply(S);
   return target;
 }
@@ -131,7 +131,7 @@ function saveDraft(S, meta, t, options = {}) {
 // do not run it every turn. Never throws: a failed run only leaves a note on stderr.
 function maybeAutoApply(S, { force = false } = {}) {
   if (!S.autoApply || S.autoApply.enabled !== true) return "";
-  const script = path.join(S.vaultPath, "12-shared", "scripts", "auto_apply.py");
+  const script = path.join(S.vaultPath, S.sharedName || "12-shared", "scripts", "auto_apply.py");
   if (!fs.existsSync(script)) return "";
   const marker = path.join(runtimeRoot(S.vaultPath), "auto-apply", `last-run-${S.agentId}`);
   try {
@@ -163,9 +163,10 @@ function main() {
   if (!S.vaultExists || !input.transcript_path) return;
 
   const t = parseTranscript(input.transcript_path);
-  if (input.hook_event_name === "SessionEnd" && t.prompts.length < MIN_PROMPTS_FOR_SESSION_END && t.files.size === 0) return;
-  const trigger = input.hook_event_name === "SessionEnd" ? `session-end (${input.reason || "other"})` : `precompact (${input.trigger || "auto"})`;
-  const target = saveDraft(S, { sessionId: input.session_id, trigger, cwd: input.cwd, transcript: input.transcript_path }, t);
+  const isEnd = input.hook_event_name === "SessionEnd";
+  if (isEnd && t.prompts.length < MIN_PROMPTS_FOR_SESSION_END && t.files.size === 0) return;
+  const trigger = isEnd ? `session-end (${input.reason || "other"})` : `precompact (${input.trigger || "auto"})`;
+  const target = saveDraft(S, { sessionId: input.session_id, trigger, cwd: input.cwd, transcript: input.transcript_path }, t, { skipAutoApply: isEnd });
   if (target) process.stderr.write(`obsidian-memory: session draft saved → ${target}\n`);
 }
 

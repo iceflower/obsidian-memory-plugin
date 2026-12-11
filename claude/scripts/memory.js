@@ -29,23 +29,43 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
-const { ensureFile, isInside, loadSettings, parseJson, readSafe, runtimeRoot, today, toolEnv } = require("./lib");
+const { execFileSync, spawnSync } = require("child_process");
+const { ensureFile, isInside, loadSettings, parseJson, readExisting, readSafe, runtimeRoot, today, toolEnv, writeAtomic } = require("./lib");
 
 const S = loadSettings();
+
+const BOOL_FLAGS = new Set(["all", "no-promote", "apply", "update-tools", "json", "no-graph", "no-hash"]);
 
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
+  let stopFlags = false;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
+    if (stopFlags) {
+      positional.push(a);
+      continue;
+    }
+    if (a === "--") {
+      stopFlags = true;
+      continue;
+    }
     if (a.startsWith("--")) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) flags[key] = true;
-      else {
-        flags[key] = next;
-        i += 1;
+      const eq = a.indexOf("=");
+      if (eq !== -1) {
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        flags[key] = BOOL_FLAGS.has(key) ? !/^(false|0|no)$/i.test(val) : val;
+      } else {
+        const key = a.slice(2);
+        if (BOOL_FLAGS.has(key)) {
+          flags[key] = true;
+        } else {
+          const next = argv[i + 1];
+          if (next === undefined || next.startsWith("--")) fail(`flag --${key} requires a value`);
+          flags[key] = next;
+          i += 1;
+        }
       }
     } else positional.push(a);
   }
@@ -95,10 +115,9 @@ function oneLine(text) {
 }
 
 function bumpUpdated(md) {
-  if (/^---\n[\s\S]*?\n---/.test(md) && /^updated:.*$/m.test(md)) {
-    return md.replace(/^updated:.*$/m, `updated: ${today()}`);
-  }
-  return md;
+  return md.replace(/^(---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$))/, (fm) =>
+    /^updated:[ \t]*.*$/m.test(fm) ? fm.replace(/^updated:[ \t]*.*$/m, `updated: ${today()}`) : fm
+  );
 }
 
 // Insert `line` at the end of the `## heading` section (before the next ## or EOF).
@@ -160,7 +179,7 @@ function writeActive(heading, text, flags = {}) {
   const day = today();
   const clean = oneLine(text);
   const line = heading === "Recently Done" ? `- ${day}: ${clean}` : `- ${clean}`;
-  fs.writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), heading, line)), "utf8");
+  writeAtomic(file, bumpUpdated(appendToSection(readExisting(file), heading, line)));
   const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
   if (heading === "Recently Done") enqueuePromote("done", relFile, day, clean.slice(0, 80), clean, flags);
   return `${path.relative(S.vaultPath, file)} [${heading}] ← ${line}`;
@@ -168,34 +187,37 @@ function writeActive(heading, text, flags = {}) {
 
 function decision(text, by, flags = {}) {
   init();
+  if (by !== undefined && (typeof by !== "string" || !by.trim())) fail("flag --by requires a string value (user|agent|source)");
   const attribution = ["user", "agent", "source"].includes(by) ? by : "agent";
   const day = today();
   const clean = oneLine(text);
   const body = clean.replace(/\s*\.?$/, ".");
   const line = `- ${day}: ${body} Attribution: ${attribution} (${S.agentId}). Status: active.`;
   const file = P.decisions();
-  const current = readSafe(file);
-  fs.writeFileSync(file, `${bumpUpdated(current)}${current.endsWith("\n") ? "" : "\n"}${line}\n`, "utf8");
+  const current = readExisting(file);
+  writeAtomic(file, `${bumpUpdated(current)}${current.endsWith("\n") ? "" : "\n"}${line}\n`);
   const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
   enqueuePromote("decision", relFile, day, clean.slice(0, 80), clean, flags);
   return `${path.relative(S.vaultPath, file)} ← ${line}`;
 }
 
 function correction(f) {
-  if (!f.title || !f.error || !f.fix) fail("correction needs --title, --error and --fix (plus optional --context, --cause)");
+  if (typeof f.title !== "string" || !f.title.trim() || typeof f.error !== "string" || !f.error.trim() || typeof f.fix !== "string" || !f.fix.trim()) {
+    fail("correction needs string values for --title, --error and --fix (plus optional --context, --cause)");
+  }
   init();
   const day = today();
   const title = oneLine(f.title);
   const entry = [
     `## ${day} — ${title}`,
     `- Error: ${oneLine(f.error)}`,
-    `- Context: ${oneLine(f.context || "-")}`,
-    `- Root cause: ${oneLine(f.cause || "-")}`,
+    `- Context: ${oneLine(typeof f.context === "string" ? f.context : "-")}`,
+    `- Root cause: ${oneLine(typeof f.cause === "string" ? f.cause : "-")}`,
     `- Fix: ${oneLine(f.fix)}`,
     "",
   ].join("\n");
   const file = P.corrections();
-  const md = readSafe(file);
+  const md = readExisting(file);
   const marker = "<!-- entries below -->\n";
   let next;
   if (md.includes(marker)) next = md.replace(marker, `${marker}\n${entry}`);
@@ -203,7 +225,7 @@ function correction(f) {
     const idx = md.search(/^##\s+/m);
     next = idx === -1 ? `${md.replace(/\s*$/, "")}\n\n${entry}` : `${md.slice(0, idx)}${entry}\n${md.slice(idx)}`;
   }
-  fs.writeFileSync(file, next, "utf8");
+  writeAtomic(file, next);
   const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
   enqueuePromote("correction", relFile, day, title, `${title} | Error: ${oneLine(f.error)} | Fix: ${oneLine(f.fix)}`, f);
   return `${path.relative(S.vaultPath, file)} ← prepended "${title}"`;
@@ -211,37 +233,78 @@ function correction(f) {
 
 function backlog(text, f) {
   init();
-  const imp = f.impact || "M";
-  const eff = f.effort || "M";
-  const src = f.source || "session";
+  const imp = typeof f.impact === "string" ? f.impact : "M";
+  const eff = typeof f.effort === "string" ? f.effort : "M";
+  const src = typeof f.source === "string" ? f.source : "session";
   const line = `- [ ] ${oneLine(text)} — Impact: ${imp} | Effort: ${eff} | Source: ${src} | Added: ${today()}`;
   const file = P.backlog();
-  fs.writeFileSync(file, appendToSection(readSafe(file), "Active", line), "utf8");
+  writeAtomic(file, appendToSection(readExisting(file), "Active", line));
   return `${path.relative(S.vaultPath, file)} [Active] ← ${line}`;
 }
 
 function otherPrivateRoots(settings = S) {
+  const out = new Set();
+  const sharedName = settings.sharedName || "12-shared";
+  const privateNorm = String(settings.privateName || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   try {
-    return fs
-      .readdirSync(settings.vaultPath, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && /^12-/.test(d.name) && d.name !== settings.sharedName && d.name !== settings.privateName)
-      .map((d) => d.name);
-  } catch {
-    return [];
+    for (const d of fs.readdirSync(settings.vaultPath, { withFileTypes: true })) {
+      let isDir = d.isDirectory();
+      if (!isDir && d.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(path.join(settings.vaultPath, d.name)).isDirectory();
+        } catch {}
+      }
+      if (isDir && /^12-/.test(d.name) && d.name !== sharedName && d.name !== privateNorm) {
+        out.add(d.name);
+      }
+    }
+  } catch {}
+  const canonicalTop = new Set(["12-shared", "wiki", "raw-sources", "templates", sharedName.toLowerCase()]);
+  const routing = parseJson(readSafe(path.join(settings.sharedRoot, "memory_routing.json")), {});
+  if (routing && typeof routing.agents === "object") {
+    for (const [aid, info] of Object.entries(routing.agents)) {
+      if (aid === settings.agentId || !info || typeof info.vault_private_root !== "string") continue;
+      const raw = info.vault_private_root.trim();
+      if (!raw || path.isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || raw.includes("\\")) continue;
+      const relPriv = raw.replace(/^\/+|\/+$/g, "");
+      const parts = relPriv.split("/").filter(Boolean);
+      const top = (parts[0] || "").toLowerCase();
+      if (
+        relPriv &&
+        parts.length &&
+        !parts.includes(".") &&
+        !parts.includes("..") &&
+        !canonicalTop.has(top) &&
+        relPriv.toLowerCase() !== privateNorm.toLowerCase()
+      ) {
+        out.add(relPriv);
+      }
+    }
   }
+  return [...out];
 }
 
 function search(query, all) {
   requireVault();
   if (!query) fail("search needs a query");
-  const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash"];
-  if (!all) for (const d of otherPrivateRoots()) exclude.push(`--exclude-dir=${d}`);
+  const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash", "--exclude-dir=graphify-out"];
+  if (!all) {
+    for (const d of otherPrivateRoots()) {
+      exclude.push(`--exclude-dir=${d}`);
+      if (d.includes("/")) exclude.push(`--exclude-dir=./${d}`);
+    }
+  }
+  const check = spawnSync("grep", ["-iE", "-e", query], { input: "", encoding: "utf8" });
+  if (check.error) throw check.error;
+  if (check.status !== 0 && check.status !== 1) {
+    fail((check.stderr || `invalid search regex: ${query}`).trim());
+  }
   // Limit the output at the SOURCE (cut + head in the pipeline), not after buffering it:
   // broad queries (e.g. "Java") can match tens of MB, which overflows execFileSync maxBuffer
   // (ENOBUFS). Pass the pattern via a shell variable and single-quote exclude dirs to avoid
   // quoting/injection issues.
   const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-  const script = `grep -rniE --include=*.md ${exclude.map((d) => shq(d)).join(" ")} "$OBSIDIAN_SEARCH_QUERY" . | cut -c1-400 | head -n 200`;
+  const script = `grep -rniE '--include=*.md' ${exclude.map((d) => shq(d)).join(" ")} -e "$OBSIDIAN_SEARCH_QUERY" . | cut -c1-400 | head -n 200`;
   try {
     const out = execFileSync("sh", ["-c", script], {
       cwd: S.vaultPath,
@@ -289,6 +352,7 @@ function py(script, args, cwd, { propagateExit = false } = {}) {
       cwd: cwd || S.vaultPath,
       encoding: "utf8",
       maxBuffer: 32 * 1024 * 1024,
+      timeout: 120000,
       env: toolEnv(S),
     }).trimEnd();
   } catch (e) {
@@ -330,9 +394,47 @@ function status() {
   return lines.join("\n");
 }
 
+function findSubcommand(argv, subcommands, valueFlags = new Set()) {
+  let stopFlags = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (!stopFlags && a === "--") {
+      stopFlags = true;
+      continue;
+    }
+    if (!stopFlags && a.startsWith("-")) {
+      const key = a.split("=", 1)[0];
+      if (!a.includes("=") && valueFlags.has(key)) i += 1;
+      continue;
+    }
+    return subcommands.includes(a) ? a : "";
+  }
+  return "";
+}
+
+const NODE_PARSED_CMDS = new Set([
+  "status", "init", "done", "focus", "decision", "correction", "backlog",
+  "search", "drafts", "setup", "graph", "retrieve", "recall", "context",
+]);
+
+function usageText() {
+  return fs
+    .readFileSync(__filename, "utf8")
+    .split("\n")
+    .slice(3)
+    .filter((l, i, a) => a.slice(0, i + 1).every((x) => x.startsWith("//")))
+    .map((l) => l.replace(/^\/\/ ?/, ""))
+    .join("\n");
+}
+
 function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const { positional, flags } = parseArgs(rest);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+    process.stdout.write(`${usageText()}\n`);
+    return;
+  }
+  const sharedName = S.sharedName || "12-shared";
+  const { positional, flags } = NODE_PARSED_CMDS.has(cmd) ? parseArgs(rest) : { positional: [], flags: {} };
   const text = positional.join(" ");
   let out;
   switch (cmd) {
@@ -378,36 +480,52 @@ function main() {
       break;
     case "lint": {
       const lintArgs = passthroughArgs();
-      out = py("12-shared/scripts/wiki_lint.py", lintArgs, undefined, { propagateExit: lintArgs.includes("--json") });
+      out = py(`${sharedName}/scripts/wiki_lint.py`, lintArgs, undefined, {
+        propagateExit: lintArgs.includes("--json") || lintArgs.includes("--strict"),
+      });
       break;
     }
-    case "intake":
-      out = py("12-shared/scripts/raw_intake.py", ["scan", ...passthroughArgs()]);
+    case "intake": {
+      const intakeRaw = passthroughArgs();
+      const sub = findSubcommand(intakeRaw, ["scan", "record"], new Set(["--vault", "--root"]));
+      const intakeArgs = sub ? intakeRaw : ["scan", ...intakeRaw];
+      out = py(`${sharedName}/scripts/raw_intake.py`, intakeArgs, undefined, { propagateExit: true });
       break;
-    case "record":
-      out = py("12-shared/scripts/raw_intake.py", ["record", ...passthroughArgs()]);
+    }
+    case "record": {
+      const recordRaw = passthroughArgs();
+      const sub = findSubcommand(recordRaw, ["record"], new Set(["--vault", "--root"]));
+      const recordArgs = sub ? recordRaw : ["record", ...recordRaw];
+      out = py(`${sharedName}/scripts/raw_intake.py`, recordArgs, undefined, { propagateExit: true });
       break;
+    }
     case "graph": {
-      const dir = path.join(S.vaultPath, "12-shared/graph");
-      out = [py("12-shared/graph/extract_vault.py", [], dir), py("12-shared/graph/suggest_wikilinks.py", [], dir)].join("\n")
-        + `\n→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md`;
+      const dir = path.join(S.vaultPath, `${sharedName}/graph`);
+      out = [py(`${sharedName}/graph/extract_vault.py`, [], dir), py(`${sharedName}/graph/suggest_wikilinks.py`, [], dir)].join("\n")
+        + `\n→ review queue: ${sharedName}/graph/graphify-out/GRAPH_READY.md`;
       break;
     }
     case "retrieve": {
       if (!text) fail("retrieve needs a query");
-      const dir = path.join(S.vaultPath, "12-shared/graph");
+      const dir = path.join(S.vaultPath, `${sharedName}/graph`);
       if (!fs.existsSync(path.join(dir, "graphify-out/graph.json")) && fs.existsSync(path.join(dir, "extract_vault.py"))) {
-        py("12-shared/graph/extract_vault.py", [], dir);
-        py("12-shared/graph/suggest_wikilinks.py", [], dir);
+        py(`${sharedName}/graph/extract_vault.py`, [], dir);
+        py(`${sharedName}/graph/suggest_wikilinks.py`, [], dir);
       }
       const retrieveArgs = [text];
       if (flags.limit !== undefined) retrieveArgs.push("--limit", String(flags.limit));
       if (flags.json) retrieveArgs.push("--json");
-      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir, { propagateExit: Boolean(flags.json) });
+      out = py(`${sharedName}/graph/hybrid_retrieval.py`, retrieveArgs, dir, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "recall": {
       if (!text) fail("recall needs a query");
+      if (flags.cwd !== undefined && typeof flags.cwd !== "string") fail("flag --cwd requires a path");
+      if (flags.vault !== undefined && typeof flags.vault !== "string") fail("flag --vault requires a path");
+      if (flags.type !== undefined && typeof flags.type !== "string") fail("flag --type requires a string value");
+      if (flags.limit !== undefined && (typeof flags.limit !== "string" || !/^\d+$/.test(flags.limit))) {
+        fail("flag --limit requires a positive integer");
+      }
       const recallArgs = [
         "--query", text,
         "--vault", typeof flags.vault === "string" ? flags.vault : S.vaultPath,
@@ -417,16 +535,17 @@ function main() {
       if (typeof flags.type === "string") recallArgs.push("--type", flags.type);
       if (flags.limit !== undefined) recallArgs.push("--limit", String(flags.limit));
       if (flags.json) recallArgs.push("--json");
-      out = py("12-shared/scripts/memory_recall.py", recallArgs, undefined, { propagateExit: Boolean(flags.json) });
+      out = py(`${sharedName}/scripts/memory_recall.py`, recallArgs, undefined, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "op": {
       const [name, ...opArgs] = passthroughArgs();
       if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);
       const agentOps = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"];
-      if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
-      const propagateOp = opArgs.includes("--json") || name === "wiki_promote" || name === "promotion";
-      out = py(`12-shared/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
+      if (agentOps.includes(name) && !opArgs.some((a) => a === "--agent" || a.startsWith("--agent="))) opArgs.push("--agent", S.agentId);
+      const exitOps = ["wiki_promote", "promotion", "lesson_lint", "git_raw_guard", "raw_provenance", "release_status", "release_surface_check", "memory_gates"];
+      const propagateOp = opArgs.includes("--json") || opArgs.includes("--apply") || exitOps.includes(name);
+      out = py(`${sharedName}/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
       break;
     }
     case "promote": {
@@ -434,36 +553,40 @@ function main() {
       const sub = !rawArgs.length || rawArgs[0].startsWith("--") ? "candidates" : rawArgs[0];
       const restArgs = !rawArgs.length || rawArgs[0].startsWith("--") ? rawArgs : rawArgs.slice(1);
       const args = [sub, ...restArgs];
-      if (!args.includes("--vault")) args.push("--vault", S.vaultPath);
-      if (!args.includes("--agent-id")) args.push("--agent-id", S.agentId);
-      if (["candidates", "propose", "mark"].includes(sub) && !args.includes("--runtime-root")) {
+      if (!args.some((a) => a === "--vault" || a === "--root" || a.startsWith("--vault=") || a.startsWith("--root="))) args.push("--vault", S.vaultPath);
+      if (!args.some((a) => a === "--agent-id" || a.startsWith("--agent-id="))) args.push("--agent-id", S.agentId);
+      if (["candidates", "propose", "mark"].includes(sub) && !args.some((a) => a === "--runtime-root" || a.startsWith("--runtime-root="))) {
         args.push("--runtime-root", runtimeRoot(S.vaultPath));
       }
-      out = py("12-shared/scripts/wiki_promote.py", args, undefined, { propagateExit: true });
+      out = py(`${sharedName}/scripts/wiki_promote.py`, args, undefined, { propagateExit: true });
       break;
     }
     case "gates": {
-      const gatesArgs = ["check-all", ...passthroughArgs()];
-      out = py("12-shared/scripts/memory_gates.py", gatesArgs, undefined, { propagateExit: gatesArgs.includes("--json") });
+      const gatesRaw = passthroughArgs();
+      const sub = findSubcommand(gatesRaw, ["check-all", "list"], new Set(["--vault", "--root", "--agent", "--only", "--stale-days"]));
+      const gatesArgs = sub ? gatesRaw : ["check-all", ...gatesRaw];
+      out = py(`${sharedName}/scripts/memory_gates.py`, gatesArgs, undefined, { propagateExit: true });
       break;
     }
     case "auto-apply": {
-      const args = passthroughArgs();
-      if (!args.length) args.push("plan");
-      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args], undefined, { propagateExit: args.includes("--json") });
+      const autoRaw = passthroughArgs();
+      const sub = findSubcommand(
+        autoRaw,
+        ["plan", "run", "rollback", "audit"],
+        new Set(["--vault", "--root", "--runtime-root", "--agent-id", "--policy", "--proposal-id", "--limit"])
+      );
+      const autoArgs = sub ? autoRaw : ["plan", ...autoRaw];
+      const finalArgs = [];
+      if (!autoArgs.some((a) => a === "--vault" || a === "--root" || a.startsWith("--vault=") || a.startsWith("--root="))) finalArgs.push("--vault", S.vaultPath);
+      if (!autoArgs.some((a) => a === "--agent-id" || a.startsWith("--agent-id="))) finalArgs.push("--agent-id", S.agentId);
+      out = py(`${sharedName}/scripts/auto_apply.py`, [...finalArgs, ...autoArgs], undefined, { propagateExit: true });
       break;
     }
     case "context":
       out = require("./context").buildContext(typeof flags.cwd === "string" ? flags.cwd : process.cwd());
       break;
     default:
-      out = fs
-        .readFileSync(__filename, "utf8")
-        .split("\n")
-        .slice(3)
-        .filter((l, i, a) => a.slice(0, i + 1).every((x) => x.startsWith("//")))
-        .map((l) => l.replace(/^\/\/ ?/, ""))
-        .join("\n");
+      out = usageText();
   }
   process.stdout.write(`${out}\n`);
 }

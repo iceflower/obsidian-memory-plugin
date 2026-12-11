@@ -10,11 +10,26 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-from _operator_utils import markdown_table, read_text, rel, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    markdown_table,
+    read_text,
+    rel,
+    resolve_private_root,
+    runtime_file_lock,
+    strip_frontmatter,
+    vault_root,
+)
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 
 SCHEMA_VERSION = "decision-review-board.v1"
@@ -29,7 +44,7 @@ ARTIFACTS = {
     "public_surface_note",
     "no_durable_write",
 }
-SOURCE_TYPES = {"git_commit", "memory_in_progress", "memory_correction", "wiki_log", "session_draft"}
+SOURCE_TYPES = {"git_commit", "memory_in_progress", "memory_active", "memory_correction", "wiki_log", "session_draft"}
 REVIEW_STATUSES = {"accepted", "skipped", "duplicate", "deferred", "needs_user_decision"}
 RESOLVED_STATUSES = {"accepted", "skipped", "duplicate"}
 DECISION_KEYWORDS = {
@@ -108,16 +123,19 @@ class ReviewRecord:
     recommended_artifact: str | None = None
 
 
-def agent_dir(agent: str) -> str:
-    return f"12-{agent}"
+def private_base(root: Path, agent: str) -> Path:
+    return resolve_private_root(root, agent)
 
 
-def default_state_path(agent: str) -> Path:
-    return Path(agent_dir(agent)) / "decision-review" / "review-state.jsonl"
+def default_state_path(root: Path, agent: str) -> Path:
+    return private_base(root, agent) / "decision-review" / "review-state.jsonl"
 
 
 def run_git(root: Path, args: list[str]) -> tuple[int, str, str]:
-    result = subprocess.run(["git", "-C", str(root), *args], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run(["git", "-C", str(root), *args], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        return 127, "", "git executable not found"
     return result.returncode, result.stdout.rstrip("\n"), result.stderr.strip()
 
 
@@ -216,33 +234,41 @@ def split_sections(text: str) -> list[tuple[str, str]]:
 
 
 def memory_in_progress_candidates(root: Path, agent: str, findings: list[Finding]) -> list[Candidate]:
-    path = root / agent_dir(agent) / "memory_in_progress.md"
-    if not path.exists():
-        findings.append(Finding("warn", "missing_memory_in_progress", f"{rel(path, root)} is missing"))
-        return []
+    base = private_base(root, agent)
     candidates: list[Candidate] = []
-    for idx, line in enumerate(read_text(path).splitlines(), 1):
-        stripped = line.strip()
-        if not stripped.startswith("- "):
+    for rel_name, src_type in (("memory_in_progress.md", "memory_in_progress"), ("memory_active.md", "memory_active")):
+        path = base / rel_name
+        if not path.exists():
             continue
-        body = stripped[2:].strip()
-        if has_keyword(body):
-            candidates.append(make_candidate("memory_in_progress", f"{rel(path, root)}:{idx}", body))
+        in_done = False
+        for idx, line in enumerate(strip_frontmatter(read_text(path)).splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("## "):
+                in_done = stripped[3:].strip().lower() in {"recently done", "done"}
+                continue
+            if in_done or not stripped.startswith("- "):
+                continue
+            body = stripped[2:].strip()
+            if body.lower() in {"none", "(none)"}:
+                continue
+            if has_keyword(body):
+                candidates.append(make_candidate(src_type, f"{rel(path, root)}:{idx}", body))
     return candidates
 
 
 def memory_correction_candidates(root: Path, agent: str, findings: list[Finding]) -> list[Candidate]:
-    path = root / agent_dir(agent) / "memory_corrections.md"
+    path = private_base(root, agent) / "memory_corrections.md"
     if not path.exists():
         findings.append(Finding("warn", "missing_memory_corrections", f"{rel(path, root)} is missing"))
         return []
     candidates: list[Candidate] = []
-    for title, body in split_sections(read_text(path)):
+    markers = ("**error:**", "**fix:**", "**rule extracted:**", "- error:", "- fix:", "- root cause:", "- rule extracted:", "ошибка", "правило", "실수", "규칙")
+    for title, body in split_sections(strip_frontmatter(read_text(path))):
         if not title:
             continue
         excerpt_lines = [title]
         for line in body.splitlines():
-            if any(marker in line.lower() for marker in ("**error:**", "**fix:**", "**rule extracted:**", "ошибка", "правило", "실수", "규칙")):
+            if any(marker in line.lower() for marker in markers):
                 excerpt_lines.append(line)
         candidates.append(make_candidate("memory_correction", f"{rel(path, root)}#{title}", " ".join(excerpt_lines[:4]), "agent_lesson", "high", "correction section is a direct process-learning signal"))
     return candidates
@@ -284,30 +310,77 @@ def git_commit_candidates(root: Path, findings: list[Finding]) -> list[Candidate
     return candidates
 
 
+def _frontmatter_status(text: str) -> str:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return ""
+    for line in match.group(1).splitlines():
+        if line.startswith((" ", "\t")) or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        if k.strip() == "status":
+            return v.strip().strip('"').strip("'").lower()
+    return ""
+
+
 def session_draft_candidates(root: Path, agent: str, findings: list[Finding]) -> list[Candidate]:
-    base = root / agent_dir(agent) / "session-drafts"
+    base = private_base(root, agent) / "session-drafts"
     if not base.exists():
         findings.append(Finding("warn", "missing_session_drafts", f"{rel(base, root)} is missing; diagnostic candidates skipped"))
         return []
     candidates: list[Candidate] = []
     for path in sorted(base.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)[:10]:
-        for idx, line in enumerate(read_text(path).splitlines(), 1):
+        text = read_text(path)
+        fm_status = _frontmatter_status(text)
+        if fm_status and fm_status != "draft":
+            continue
+        body = strip_frontmatter(text)
+        offset = len(text.splitlines()) - len(body.splitlines())
+        skip_section = False
+        for rel_idx, line in enumerate(body.splitlines(), 1):
+            stripped_raw = line.strip()
+            if stripped_raw.startswith("## "):
+                heading = stripped_raw[3:].strip().lower()
+                skip_section = heading in {"files touched", "commands", "tools"}
+                continue
+            if skip_section:
+                continue
             stripped = line.strip("- >").strip()
             if stripped and has_keyword(stripped) and not re.fullmatch(r"#+\s*important decisions", stripped, flags=re.IGNORECASE):
-                candidates.append(make_candidate("session_draft", f"{rel(path, root)}:{idx}", stripped))
+                candidates.append(make_candidate("session_draft", f"{rel(path, root)}:{offset + rel_idx}", stripped))
     return candidates
+
+
+def _active_decisions_text(text: str) -> str:
+    lines: list[str] = []
+    for line in strip_frontmatter(text).splitlines():
+        if re.search(r"(?:^|\|\s*)Status:\s*(?:review|superseded|archived)\b", line, flags=re.IGNORECASE):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def dedupe_docs(root: Path, agent: str) -> list[tuple[str, str]]:
     docs: list[tuple[str, str]] = []
-    for path in (root / "12-shared" / "memory_decisions.md", root / "12-shared" / "memory_ops.md", root / "wiki" / "log.md"):
+    decisions_path = root / "12-shared" / "memory_decisions.md"
+    if decisions_path.exists():
+        docs.append((rel(decisions_path, root), _active_decisions_text(read_text(decisions_path))))
+    for path in (
+        root / "12-shared" / "memory_ops.md",
+        root / "12-shared" / "memory_projects.md",
+        root / "12-shared" / "memory_tools.md",
+        root / "12-shared" / "memory_repos.md",
+        root / "wiki" / "log.md",
+    ):
         if path.exists():
             docs.append((rel(path, root), read_text(path)))
-    lessons = root / agent_dir(agent) / "lessons"
+    lessons = private_base(root, agent) / "lessons"
     if lessons.exists():
-        for path in sorted(lessons.glob("*.md")):
+        for path in sorted(lessons.rglob("*.md")):
             if path.name.lower() != "readme.md":
-                docs.append((rel(path, root), read_text(path)))
+                text = read_text(path)
+                if _frontmatter_status(text) == "active":
+                    docs.append((rel(path, root), strip_frontmatter(text)))
     return docs
 
 
@@ -342,10 +415,26 @@ def validate_candidate(candidate: Candidate) -> Finding | None:
 
 
 def state_path(root: Path, agent: str, override: str | None = None) -> Path:
+    base = private_base(root, agent)
     if override:
-        path = Path(override)
-        return path if path.is_absolute() else root / path
-    return root / default_state_path(agent)
+        raw = Path(override).expanduser()
+        candidate = raw if raw.is_absolute() else (base / raw)
+        if raw.is_symlink() or candidate.is_symlink():
+            raise ValueError(f"review_state_path must not be a symlink: {override}")
+    else:
+        candidate = default_state_path(root, agent)
+        if candidate.is_symlink():
+            raise ValueError(f"review_state_path must not be a symlink: {candidate}")
+    resolved_base = base.resolve()
+    resolved = candidate.resolve()
+    if resolved != resolved_base and resolved_base not in resolved.parents:
+        raise ValueError(f"review_state_path escapes agent private root: {override or candidate}")
+    cursor = resolved_base
+    for part in resolved.relative_to(resolved_base).parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError(f"review_state_path contains a symlink: {override or candidate}")
+    return candidate
 
 
 def load_review_state(path: Path, findings: list[Finding]) -> dict[str, ReviewRecord]:
@@ -420,32 +509,34 @@ def summary(candidates: list[Candidate], shown: list[Candidate]) -> dict[str, in
     return out
 
 
-def collect(root: Path, agent: str = "agent", verbose: bool = False, include_reviewed: bool = False, review_state_path: str | None = None) -> dict[str, object]:
+def collect(root: Path, agent: str | None = None, verbose: bool = False, include_reviewed: bool = False, review_state_path: str | None = None) -> dict[str, object]:
+    resolved_agent = agent if agent is not None else (os.environ.get("OBSIDIAN_AGENT_ID") or "agent")
     findings: list[Finding] = []
     code, _out, err = run_git(root, ["rev-parse", "--show-toplevel"])
     if code != 0:
-        findings.append(Finding("blocker", "not_git_repo", err or f"{root} is not a git repo"))
+        findings.append(Finding("warn", "not_git_repo", err or f"{root} is not a git repo; git commit candidates skipped"))
     candidates: list[Candidate] = []
-    candidates.extend(memory_in_progress_candidates(root, agent, findings))
-    candidates.extend(memory_correction_candidates(root, agent, findings))
+    candidates.extend(memory_in_progress_candidates(root, resolved_agent, findings))
+    candidates.extend(memory_correction_candidates(root, resolved_agent, findings))
     candidates.extend(wiki_log_candidates(root, findings))
-    candidates.extend(git_commit_candidates(root, findings))
-    candidates.extend(session_draft_candidates(root, agent, findings))
-    docs = dedupe_docs(root, agent)
+    if code == 0:
+        candidates.extend(git_commit_candidates(root, findings))
+    candidates.extend(session_draft_candidates(root, resolved_agent, findings))
+    docs = dedupe_docs(root, resolved_agent)
     for candidate in candidates:
         candidate.duplicate_hint = duplicate_hint(candidate, docs)
         validation = validate_candidate(candidate)
         if validation:
             findings.append(validation)
-    resolved_state_path = state_path(root, agent, review_state_path)
+    resolved_state_path = state_path(root, resolved_agent, review_state_path)
     apply_review_state(candidates, load_review_state(resolved_state_path, findings))
     shown = select_candidates(candidates, verbose, include_reviewed)
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "dry-run",
-        "agent": agent,
+        "agent": resolved_agent,
         "generated_at_utc": utc_now(),
-        "review_state_path": rel(resolved_state_path, root) if resolved_state_path.is_relative_to(root) else str(resolved_state_path),
+        "review_state_path": rel(resolved_state_path, root) if resolved_state_path.resolve().is_relative_to(root.resolve()) else str(resolved_state_path),
         "summary": summary(candidates, shown),
         "candidates": [asdict(item) for item in shown],
         "findings": [asdict(item) for item in findings],
@@ -476,12 +567,25 @@ def append_review_record(root: Path, args: argparse.Namespace) -> dict[str, obje
         "source_ref": candidate["source_ref"],
         "recommended_artifact": candidate["recommended_artifact"],
     }
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    with runtime_file_lock(root, path):
+        existing = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        payload = existing + line
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_path, path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
     return {
         "schema_version": "decision-review-mark.v1",
         "mode": "apply",
-        "review_state_path": rel(path, root) if path.is_relative_to(root) else str(path),
+        "review_state_path": rel(path, root) if path.resolve().is_relative_to(root.resolve()) else str(path),
         "record": record,
     }
 
@@ -508,7 +612,10 @@ def render_markdown(report: dict[str, object], verbose: bool) -> str:
         "## Findings",
         markdown_table(["severity", "code", "message"], ([item["severity"], item["code"], item["message"]] for item in findings)) if findings else "_No findings._",
     ]
-    return "\n".join(lines if verbose else lines[:DEFAULT_MARKDOWN_LINE_CAP])
+    rendered = "\n".join(lines)
+    if verbose:
+        return rendered
+    return "\n".join(rendered.splitlines()[:DEFAULT_MARKDOWN_LINE_CAP])
 
 
 def main() -> None:
@@ -516,15 +623,16 @@ def main() -> None:
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument("--md", action="store_true")
     fmt.add_argument("--json", action="store_true")
+    default_agent = os.environ.get("OBSIDIAN_AGENT_ID") or "agent"
     ap.add_argument("--root", "--vault", dest="root", default=str(vault_root()))
-    ap.add_argument("--agent", default="agent")
+    ap.add_argument("--agent", default=default_agent)
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--include-reviewed", action="store_true", help="include accepted/skipped/duplicate candidates in output")
     ap.add_argument("--review-state-path", default=None, help="override review-state JSONL path")
     ap.add_argument("--mark", help="append a review-state record for the candidate id")
     ap.add_argument("--status", choices=sorted(REVIEW_STATUSES))
     ap.add_argument("--note", default="")
-    ap.add_argument("--reviewer", default="agent")
+    ap.add_argument("--reviewer", default=default_agent)
     args = ap.parse_args()
 
     try:

@@ -8,36 +8,85 @@ import hashlib
 import json
 import os
 import re
+import sys
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-from _operator_utils import approval_packet, markdown_table, read_text, rel, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    approval_packet,
+    markdown_table,
+    read_text,
+    rel,
+    resolve_private_root,
+    runtime_file_lock,
+    strip_frontmatter,
+    vault_root,
+)
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 
-AGENT_ID = os.environ.get("OBSIDIAN_AGENT_ID", "codex")
-PRIVATE_ROOT = Path(os.environ.get("OBSIDIAN_PRIVATE_ROOT", f"12-{AGENT_ID}"))
-EVAL_DIR = PRIVATE_ROOT / "retrieval-eval"
-MISS_LOG = EVAL_DIR / "missed-retrievals.jsonl"
-SKIP_LOG = EVAL_DIR / "skipped-candidates.jsonl"
-BASELINE_DIR = EVAL_DIR / "baselines"
-REPLAY_DIR = EVAL_DIR / "replay-reports"
 TOKEN_RE = re.compile(r"(?:[A-Za-zА-Яа-я0-9_+-]{3,}|[가-힣]{2,})")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$", re.MULTILINE)
-FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---", re.DOTALL)
-SEARCH_ROOTS = (
-    f"{PRIVATE_ROOT.as_posix()}/lessons",
-    f"{PRIVATE_ROOT.as_posix()}/memory_active.md",
-    f"{PRIVATE_ROOT.as_posix()}/memory_corrections.md",
-    f"{PRIVATE_ROOT.as_posix()}/memory_in_progress.md",
-    f"{PRIVATE_ROOT.as_posix()}/memory_improvements_backlog.md",
-    "12-shared/memory_decisions.md",
-    "12-shared/memory_ops.md",
-    "wiki/concepts",
-    "wiki/synthesis",
-    "wiki/domains",
-)
+EXCLUDED_STATUSES = {"draft", "archived", "superseded", "stale", "locked", "pending", "review"}
+
+
+def _resolve_agent_context(
+    root: Path | None = None,
+    agent: str | None = None,
+    private_root: str | Path | None = None,
+) -> tuple[str, Path]:
+    eff_agent = (agent or "").strip() or os.environ.get("OBSIDIAN_AGENT_ID", "").strip() or "codex"
+    base_root = root.expanduser().resolve() if root is not None else vault_root()
+    priv_arg = str(private_root).strip() if private_root is not None and str(private_root).strip() else None
+    resolved = resolve_private_root(base_root, eff_agent, private_root=priv_arg)
+    priv_rel = Path(resolved.relative_to(base_root))
+    return eff_agent, priv_rel
+
+
+def _search_roots(priv_rel: Path) -> tuple[str, ...]:
+    priv = priv_rel.as_posix().rstrip("/")
+    return (
+        f"{priv}/lessons",
+        f"{priv}/memory_active.md",
+        f"{priv}/memory_corrections.md",
+        f"{priv}/memory_improvements_backlog.md",
+        "12-shared/memory_decisions.md",
+        "wiki/concepts",
+        "wiki/synthesis",
+        "wiki/domains",
+        "wiki/summaries",
+        "wiki/entities",
+        "wiki/wings",
+    )
+
+
+_DYNAMIC_ATTRS = {"AGENT_ID", "PRIVATE_ROOT", "EVAL_DIR", "MISS_LOG", "SKIP_LOG", "BASELINE_DIR", "REPLAY_DIR", "SEARCH_ROOTS"}
+
+
+def __getattr__(name: str):
+    if name not in _DYNAMIC_ATTRS:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    agent_id, priv_rel = _resolve_agent_context()
+    eval_dir = priv_rel / "retrieval-eval"
+    mapping = {
+        "AGENT_ID": agent_id,
+        "PRIVATE_ROOT": priv_rel,
+        "EVAL_DIR": eval_dir,
+        "MISS_LOG": eval_dir / "missed-retrievals.jsonl",
+        "SKIP_LOG": eval_dir / "skipped-candidates.jsonl",
+        "BASELINE_DIR": eval_dir / "baselines",
+        "REPLAY_DIR": eval_dir / "replay-reports",
+        "SEARCH_ROOTS": _search_roots(priv_rel),
+    }
+    return mapping[name]
 STOPWORDS = {
     "and",
     "the",
@@ -86,27 +135,93 @@ def tokens(text: str) -> list[str]:
     return out
 
 
-def candidate_files(root: Path) -> list[Path]:
+def _parse_frontmatter(text: str) -> dict[str, str]:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}
+    out: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        if line.startswith((" ", "\t")) or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _is_safe_vault_file(path: Path, anchor_resolved: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    return resolved == anchor_resolved or anchor_resolved in resolved.parents
+
+
+def _eligible_file(path: Path, root: Path, priv_rel: Path, text: str) -> bool:
+    relative = rel(path, root)
+    priv_prefix = priv_rel.as_posix().rstrip("/") + "/"
+    if relative.startswith(f"{priv_prefix}lessons/"):
+        if path.name.lower() == "readme.md":
+            return False
+        fm = _parse_frontmatter(text)
+        status = fm.get("status", "").lower()
+        reviewed = fm.get("human_reviewed", "").lower() == "true"
+        return status == "active" and reviewed
+    if relative.startswith("wiki/"):
+        if relative.startswith("wiki/drawers/"):
+            return False
+        fm = _parse_frontmatter(text)
+        if fm.get("type", "").lower() == "drawer":
+            return False
+        status = fm.get("status", "").lower()
+        if status and status in EXCLUDED_STATUSES:
+            return False
+    return True
+
+
+def _filter_candidate_text(relative: str, text: str) -> str:
+    if relative == "12-shared/memory_decisions.md":
+        kept: list[str] = []
+        for line in strip_frontmatter(text).splitlines():
+            if re.search(r"(?:^|\|\s*)Status:\s*(?:review|superseded|archived)\b", line, flags=re.IGNORECASE):
+                continue
+            kept.append(line)
+        return "\n".join(kept)
+    return text
+
+
+def candidate_files(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[Path]:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    root_resolved = root.expanduser().resolve()
+    priv_resolved = (root_resolved / priv_rel).resolve()
+    priv_prefix = priv_rel.as_posix().rstrip("/")
     files: list[Path] = []
-    for item in SEARCH_ROOTS:
+    for item in _search_roots(priv_rel):
         path = root / item
-        if path.is_file():
+        if path.is_symlink():
+            continue
+        anchor = priv_resolved if (item == priv_prefix or item.startswith(f"{priv_prefix}/")) else root_resolved
+        if path.is_file() and _is_safe_vault_file(path, anchor):
             files.append(path)
-        elif path.is_dir():
-            files.extend(sorted(path.rglob("*.md")))
+        elif path.is_dir() and _is_safe_vault_file(path, anchor):
+            for md in sorted(path.rglob("*.md")):
+                if md.is_file() and _is_safe_vault_file(md, anchor):
+                    files.append(md)
     return sorted(set(files))
 
 
-def parse_kind(path: Path, root: Path, text: str) -> str:
+def parse_kind(path: Path, root: Path, text: str, *, agent: str | None = None, private_root: str | Path | None = None) -> str:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
     relative = rel(path, root)
-    private_rel = PRIVATE_ROOT.as_posix().rstrip("/") + "/"
+    private_rel = priv_rel.as_posix().rstrip("/") + "/"
     if relative.startswith(f"{private_rel}lessons/"):
         match = re.search(r"^type:\s*\"?([^\"\n]+)\"?", text, re.MULTILINE)
         return f"lesson:{match.group(1).strip()}" if match else "lesson"
     if relative == f"{private_rel}memory_corrections.md":
         return "correction"
     if relative.startswith(private_rel):
-        return "codex-memory"
+        return "agent-memory"
     if relative.startswith("12-shared/"):
         return "shared-memory"
     if relative.startswith("wiki/"):
@@ -120,10 +235,11 @@ def first_heading(text: str) -> str:
 
 
 def snippet_for(text: str, terms: list[str], max_len: int = 220) -> str:
-    lower = text.lower()
+    body = strip_frontmatter(text).lstrip() or text
+    lower = body.lower()
     positions = [lower.find(term) for term in terms if lower.find(term) >= 0]
     start = max(0, min(positions) - 80) if positions else 0
-    snippet = re.sub(r"\s+", " ", text[start : start + max_len]).strip()
+    snippet = re.sub(r"\s+", " ", body[start : start + max_len]).strip()
     return snippet
 
 
@@ -154,28 +270,33 @@ def confidence_for(score: int, matched_count: int, query_count: int) -> str:
     return "low"
 
 
-def query(root: Path, query_text: str, limit: int) -> list[Candidate]:
+def query(root: Path, query_text: str, limit: int, *, agent: str | None = None, private_root: str | Path | None = None) -> list[Candidate]:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
     query_terms = tokens(query_text)
     candidates: list[Candidate] = []
     if not query_terms:
         return candidates
-    for path in candidate_files(root):
-        text = read_text(path)
-        score, matched = score_text(text, query_terms)
+    for path in candidate_files(root, agent=agent, private_root=private_root):
+        raw_text = read_text(path)
+        if not _eligible_file(path, root, priv_rel, raw_text):
+            continue
+        relative = rel(path, root)
+        filtered = _filter_candidate_text(relative, raw_text)
+        score, matched = score_text(filtered, query_terms)
         if score <= 0:
             continue
-        kind = parse_kind(path, root, text)
+        kind = parse_kind(path, root, raw_text, agent=agent, private_root=private_root)
         confidence = confidence_for(score, len(matched), len(query_terms))
         candidates.append(
             Candidate(
-                path=rel(path, root),
+                path=relative,
                 kind=kind,
                 confidence=confidence,
                 score=score,
                 reason=f"matched {len(matched)}/{len(query_terms)} query terms in {kind}",
                 matched_terms=matched,
-                heading=first_heading(text),
-                snippet=snippet_for(text, matched),
+                heading=first_heading(filtered),
+                snippet=snippet_for(filtered, matched),
             )
         )
     return sorted(candidates, key=lambda item: (-item.score, item.path))[:limit]
@@ -201,21 +322,77 @@ def event_id(prefix: str, payload: dict[str, object]) -> str:
     return f"{prefix}-{digest}"
 
 
+def _validate_write_target(
+    target: Path,
+    root: Path | None = None,
+    allowed_roots: Iterable[Path] | None = None,
+) -> Path:
+    if target.is_symlink():
+        raise ValueError(f"refusing symlink output target: {target}")
+    anchors: list[Path] = []
+    if allowed_roots is not None:
+        anchors = [a.expanduser().resolve() for a in allowed_roots]
+    elif root is not None:
+        anchors = [root.expanduser().resolve()]
+    parent_res = target.parent.resolve()
+    resolved = target.resolve() if target.exists() else (parent_res / target.name)
+    if anchors:
+        matched = next((anchor for anchor in anchors if resolved == anchor or anchor in resolved.parents), None)
+        if matched is None:
+            raise ValueError(f"output path is outside permitted directories: {target}")
+        cursor = matched
+        for part in resolved.relative_to(matched).parts:
+            cursor = cursor / part
+            if cursor.is_symlink():
+                raise ValueError(f"output path contains a symlink: {target}")
+    if root is not None:
+        root_resolved = root.expanduser().resolve()
+        try:
+            rel_parts = target.relative_to(root_resolved).parts
+        except ValueError:
+            rel_parts = ()
+        if rel_parts:
+            cursor = root_resolved
+            for part in rel_parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ValueError(f"output path contains a symlink: {target}")
+    return target
+
+
+def _atomic_write_text(target: Path, payload: str) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        os.replace(tmp_path, target)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def append_event(root: Path, relative_log: Path, payload: dict[str, object], apply: bool) -> int:
     target = root / relative_log
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     event = {"created": now, **payload}
     event["id"] = event_id(str(payload.get("kind", "retrieval")), event)
-    print(json.dumps(event, ensure_ascii=False, indent=2))
     if not apply:
+        print(json.dumps(event, ensure_ascii=False, indent=2))
         print("\nDry-run only. Add --apply with MEMORY_OPERATOR_APPROVED=1 to append this event.")
         return 0
     if not approval_present():
-        print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", flush=True)
+        print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", file=sys.stderr)
         return 1
+    _validate_write_target(target, root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    with runtime_file_lock(root, target):
+        existing = target.read_text(encoding="utf-8", errors="ignore") if target.exists() else ""
+        if existing and not existing.endswith("\n"):
+            existing += "\n"
+        _atomic_write_text(target, existing + json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
+    print(json.dumps(event, ensure_ascii=False, indent=2))
     print(f"\nappended: {target}")
     return 0
 
@@ -256,11 +433,11 @@ def jaccard(left: Iterable[str], right: Iterable[str]) -> float:
     return len(left_set & right_set) / len(left_set | right_set)
 
 
-def baseline_rows(root: Path, queries: list[str], limit: int) -> list[dict[str, object]]:
+def baseline_rows(root: Path, queries: list[str], limit: int, *, agent: str | None = None, private_root: str | Path | None = None) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
     for idx, query_text in enumerate(queries, start=1):
         started = time.perf_counter()
-        candidates = query(root, query_text, limit)
+        candidates = query(root, query_text, limit, agent=agent, private_root=private_root)
         latency_ms = int((time.perf_counter() - started) * 1000)
         rows.append(
             {
@@ -278,7 +455,7 @@ def baseline_rows(root: Path, queries: list[str], limit: int) -> list[dict[str, 
 
 def read_queries(path: Path) -> list[str]:
     queries: list[str] = []
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="strict").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -286,33 +463,40 @@ def read_queries(path: Path) -> list[str]:
     return queries
 
 
-def write_jsonl(path: Path, rows: Iterable[dict[str, object]], apply: bool) -> int:
+def write_jsonl(
+    path: Path,
+    rows: Iterable[dict[str, object]],
+    apply: bool,
+    *,
+    root: Path | None = None,
+    allowed_roots: Iterable[Path] | None = None,
+) -> int:
+    rows_list = list(rows)
     if not apply:
-        for row in rows:
+        for row in rows_list:
             print(json.dumps(row, ensure_ascii=False, sort_keys=True))
         print("\nDry-run only. Add --apply with MEMORY_OPERATOR_APPROVED=1 to write the baseline/report.")
         return 0
     if not approval_present():
-        print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", flush=True)
+        print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", file=sys.stderr)
         return 1
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    _validate_write_target(path, root, allowed_roots=allowed_roots)
+    payload = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows_list)
+    _atomic_write_text(path, payload)
     print(f"wrote: {path}")
     return 0
 
 
 def load_baseline(path: Path) -> list[dict[str, object]]:
     rows: list[dict[str, object]] = []
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in path.read_text(encoding="utf-8", errors="strict").splitlines():
         if not line.strip():
             continue
         rows.append(json.loads(line))
     return rows
 
 
-def replay_rows(root: Path, baseline: list[dict[str, object]]) -> dict[str, object]:
+def replay_rows(root: Path, baseline: list[dict[str, object]], *, agent: str | None = None, private_root: str | Path | None = None) -> dict[str, object]:
     results: list[dict[str, object]] = []
     skipped = 0
     errored = 0
@@ -324,7 +508,7 @@ def replay_rows(root: Path, baseline: list[dict[str, object]]) -> dict[str, obje
         limit = int(row.get("limit", 8) or 8)
         try:
             started = time.perf_counter()
-            current = query(root, query_text, limit)
+            current = query(root, query_text, limit, agent=agent, private_root=private_root)
             latency_ms = int((time.perf_counter() - started) * 1000)
             captured_paths = [str(item) for item in row.get("retrieved_paths", []) if item]
             current_paths = candidate_paths(current)
@@ -366,9 +550,15 @@ def replay_rows(root: Path, baseline: list[dict[str, object]]) -> dict[str, obje
     }
 
 
-def render_report(root: Path) -> str:
-    misses = read_jsonl(root / MISS_LOG)
-    skips = read_jsonl(root / SKIP_LOG)
+def render_report(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> str:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    eval_dir = priv_rel / "retrieval-eval"
+    miss_log = eval_dir / "missed-retrievals.jsonl"
+    skip_log = eval_dir / "skipped-candidates.jsonl"
+    baseline_dir = eval_dir / "baselines"
+    replay_dir = eval_dir / "replay-reports"
+    misses = read_jsonl(root / miss_log)
+    skips = read_jsonl(root / skip_log)
     active_misses = [item for item in misses if item.get("status", "active") != "resolved"]
     skipped_by_path: dict[str, int] = {}
     for item in skips:
@@ -387,9 +577,9 @@ def render_report(root: Path) -> str:
                 ["missed_retrieval_records", len(misses)],
                 ["active_missed_retrievals", len(active_misses)],
                 ["skipped_candidate_records", len(skips)],
-                ["baseline_files", len(list((root / BASELINE_DIR).glob("*.jsonl"))) if (root / BASELINE_DIR).exists() else 0],
-                ["replay_reports", len(list((root / REPLAY_DIR).glob("*.json"))) if (root / REPLAY_DIR).exists() else 0],
-                ["search_files", len(candidate_files(root))],
+                ["baseline_files", len(list((root / baseline_dir).glob("*.jsonl"))) if (root / baseline_dir).exists() else 0],
+                ["replay_reports", len(list((root / replay_dir).glob("*.json"))) if (root / replay_dir).exists() else 0],
+                ["search_files", len(candidate_files(root, agent=agent, private_root=private_root))],
             ],
         ),
         "",
@@ -416,18 +606,18 @@ def render_report(root: Path) -> str:
         "",
         approval_packet(
             "RETRIEVAL_EVAL",
-            [*SEARCH_ROOTS, str(MISS_LOG), str(SKIP_LOG)],
-            files_to_write=[str(MISS_LOG), str(SKIP_LOG)],
+            [*_search_roots(priv_rel), str(miss_log), str(skip_log)],
+            files_to_write=[str(miss_log), str(skip_log)],
             risks=[
                 "keyword candidates can miss semantic matches",
                 "false positives must be recorded as skipped rather than hidden",
                 "semantic index remains deferred until missed retrieval evidence exists",
             ],
             verification=[
-                "python3 assets/operator/retrieval_eval.py report",
-                "python3 assets/operator/retrieval_eval.py export-baseline --queries-file /path/to/queries.txt",
-                f"python3 assets/operator/retrieval_eval.py replay --against {EVAL_DIR.as_posix()}/baselines/example.jsonl",
-                "python3 assets/operator/retrieval_eval.py query --query \"commit staging leak\"",
+                "python3 12-shared/scripts/retrieval_eval.py report",
+                "python3 12-shared/scripts/retrieval_eval.py export-baseline --queries-file /path/to/queries.txt",
+                f"python3 12-shared/scripts/retrieval_eval.py replay --against {eval_dir.as_posix()}/baselines/example.jsonl",
+                "python3 12-shared/scripts/retrieval_eval.py query --query \"commit staging leak\"",
                 "run your local release gate after reviewing findings",
             ],
         ),
@@ -437,6 +627,9 @@ def render_report(root: Path) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Read-only retrieval evaluation before semantic index activation")
+    ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
+    ap.add_argument("--agent", "--agent-id", dest="agent", default=None)
+    ap.add_argument("--private-root", default=None)
     sub = ap.add_subparsers(dest="mode", required=True)
     q = sub.add_parser("query", help="Show candidate memory hits for a query")
     q.add_argument("--query", required=True)
@@ -445,12 +638,12 @@ def main() -> None:
     sub.add_parser("report", help="Show Phase 4 retrieval evaluation report")
     export = sub.add_parser("export-baseline", help="Dry-run or write a retrieval baseline from a query file")
     export.add_argument("--queries-file", required=True)
-    export.add_argument("--output", default=str(BASELINE_DIR / "baseline.jsonl"))
+    export.add_argument("--output", default="")
     export.add_argument("--limit", type=int, default=8)
     export.add_argument("--apply", action="store_true")
     replay = sub.add_parser("replay", help="Replay current retrieval against a baseline")
     replay.add_argument("--against", required=True)
-    replay.add_argument("--output", default=str(REPLAY_DIR / "replay-report.json"))
+    replay.add_argument("--output", default="")
     replay.add_argument("--json", action="store_true")
     replay.add_argument("--apply", action="store_true")
     miss = sub.add_parser("record-miss", help="Dry-run or append a missed retrieval case")
@@ -465,70 +658,85 @@ def main() -> None:
     skip.add_argument("--reason", required=True)
     skip.add_argument("--apply", action="store_true")
     args = ap.parse_args()
-    root = vault_root()
-    if args.mode == "query":
-        candidates = query(root, args.query, args.limit)
-        if args.json:
-            print(json.dumps({"mode": "dry-run", "query": args.query, "candidates": [asdict(item) for item in candidates]}, ensure_ascii=False, indent=2))
-        else:
-            print("# RETRIEVAL_EVAL query")
-            print("")
-            print("Nothing changed. Candidate lessons/context are advisory only.")
-            print("")
-            print(f"query: `{args.query}`")
-            print("")
-            print(render_candidates(candidates))
-        return
-    if args.mode == "report":
-        print(render_report(root))
-        return
-    if args.mode == "export-baseline":
-        rows = baseline_rows(root, read_queries(Path(args.queries_file)), args.limit)
-        raise SystemExit(write_jsonl(root / args.output, rows, args.apply))
-    if args.mode == "replay":
-        report = replay_rows(root, load_baseline(root / args.against if not Path(args.against).is_absolute() else Path(args.against)))
-        if args.json or not args.apply:
-            print(json.dumps(report, ensure_ascii=False, indent=2))
-        if not args.apply:
-            print("\nDry-run only. Add --apply with MEMORY_OPERATOR_APPROVED=1 to write the replay report.")
+    root = Path(args.vault).expanduser().resolve()
+    try:
+        _, priv_rel = _resolve_agent_context(root, agent=args.agent, private_root=args.private_root)
+        eval_dir = priv_rel / "retrieval-eval"
+        allowed_outputs = [(root / priv_rel).resolve(), (root / "output" / "memory-operator").resolve()]
+        if args.mode == "query":
+            candidates = query(root, args.query, args.limit, agent=args.agent, private_root=args.private_root)
+            if args.json:
+                print(json.dumps({"mode": "dry-run", "query": args.query, "candidates": [asdict(item) for item in candidates]}, ensure_ascii=False, indent=2))
+            else:
+                print("# RETRIEVAL_EVAL query")
+                print("")
+                print("Nothing changed. Candidate lessons/context are advisory only.")
+                print("")
+                print(f"query: `{args.query}`")
+                print("")
+                print(render_candidates(candidates))
             return
-        if not approval_present():
-            print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", flush=True)
-            raise SystemExit(1)
-        target = root / args.output
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        print(f"wrote: {target}")
-        return
-    if args.mode == "record-miss":
-        raise SystemExit(
-            append_event(
-                root,
-                MISS_LOG,
-                {
-                    "kind": "missed-retrieval",
-                    "query": args.query,
-                    "expected_path": args.expected_path,
-                    "reason": args.reason,
-                    "status": args.status,
-                },
-                args.apply,
+        if args.mode == "report":
+            print(render_report(root, agent=args.agent, private_root=args.private_root))
+            return
+        if args.mode == "export-baseline":
+            rows = baseline_rows(root, read_queries(Path(args.queries_file)), args.limit, agent=args.agent, private_root=args.private_root)
+            out_rel = Path(args.output).expanduser() if args.output else (eval_dir / "baselines" / "baseline.jsonl")
+            out_path = out_rel if out_rel.is_absolute() else (root / out_rel)
+            _validate_write_target(out_path, root, allowed_roots=allowed_outputs)
+            raise SystemExit(write_jsonl(out_path, rows, args.apply, root=root, allowed_roots=allowed_outputs))
+        if args.mode == "replay":
+            if args.apply and not approval_present():
+                print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", file=sys.stderr)
+                raise SystemExit(1)
+            against = Path(args.against)
+            baseline_path = against if against.is_absolute() else (root / against)
+            out_rel = Path(args.output).expanduser() if args.output else (eval_dir / "replay-reports" / "replay-report.json")
+            target = out_rel if out_rel.is_absolute() else (root / out_rel)
+            _validate_write_target(target, root, allowed_roots=allowed_outputs)
+            report = replay_rows(root, load_baseline(baseline_path), agent=args.agent, private_root=args.private_root)
+            if args.apply:
+                _validate_write_target(target, root, allowed_roots=allowed_outputs)
+                _atomic_write_text(target, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+            if args.json or not args.apply:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            if not args.apply:
+                print("\nDry-run only. Add --apply with MEMORY_OPERATOR_APPROVED=1 to write the replay report.")
+                return
+            print(f"wrote: {target}")
+            return
+        if args.mode == "record-miss":
+            raise SystemExit(
+                append_event(
+                    root,
+                    eval_dir / "missed-retrievals.jsonl",
+                    {
+                        "kind": "missed-retrieval",
+                        "query": args.query,
+                        "expected_path": args.expected_path,
+                        "reason": args.reason,
+                        "status": args.status,
+                    },
+                    args.apply,
+                )
             )
-        )
-    if args.mode == "record-skip":
-        raise SystemExit(
-            append_event(
-                root,
-                SKIP_LOG,
-                {
-                    "kind": "skipped-candidate",
-                    "query": args.query,
-                    "candidate_path": args.candidate_path,
-                    "reason": args.reason,
-                },
-                args.apply,
+        if args.mode == "record-skip":
+            raise SystemExit(
+                append_event(
+                    root,
+                    eval_dir / "skipped-candidates.jsonl",
+                    {
+                        "kind": "skipped-candidate",
+                        "query": args.query,
+                        "candidate_path": args.candidate_path,
+                        "reason": args.reason,
+                    },
+                    args.apply,
+                )
             )
-        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

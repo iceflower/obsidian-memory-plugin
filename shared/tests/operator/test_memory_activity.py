@@ -98,10 +98,10 @@ def test_event_contract_rejects_invalid_values_and_tampered_ids() -> None:
 def test_secret_material_and_raw_payloads_are_rejected_before_any_write() -> None:
     activity = load_module()
     secrets = [
-        "password=hunter2",
-        "token: abcdef123456",
-        "-----BEGIN PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
-        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "password=" + "hunter2",
+        "token: " + "abcdef123456",
+        "-----BEGIN " + "PRIVATE KEY-----\nsecret\n-----END " + "PRIVATE KEY-----",
+        "sk-" + "abcdefghijklmnopqrstuvwxyz123456",
     ]
     for secret in secrets:
         with tempfile.TemporaryDirectory() as tmp:

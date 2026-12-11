@@ -5,12 +5,15 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
 import sys
 from pathlib import Path, PurePosixPath
 
 import promotion
+import wiki_promote
 import wiki_review
+from _operator_utils import FRONTMATTER_RE, vault_root
 
 
 ALLOWED_TARGETS = {"entities", "concepts", "synthesis", "wings"}
@@ -36,17 +39,27 @@ def _target(vault_root: Path, relative: str) -> Path:
 
 
 def _bump_updated(text: str, today: str) -> str:
-    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
-        return re.sub(r"^updated:\s*.*$", f"updated: {today}", text, count=1, flags=re.MULTILINE)
-    if not text.startswith("---\n"):
+    match = FRONTMATTER_RE.match(text)
+    if not match:
         raise promotion.ProposalError("target frontmatter is missing")
-    return text.replace("---\n", f"---\nupdated: {today}\n", 1)
+    block = match.group(1)
+    nl = "\r\n" if "\r\n" in block or text.startswith("---\r\n") else "\n"
+    if re.search(r"(?m)^updated:[ \t]*.*$", block):
+        updated_block = re.sub(r"(?m)^updated:[ \t]*.*$", f"updated: {today}", block, count=1)
+    else:
+        stripped = block.rstrip("\r\n")
+        updated_block = (f"{stripped}{nl}" if stripped else "") + f"updated: {today}{nl}"
+    return text[: match.start(1)] + updated_block + text[match.end(1) :]
 
 
 def _update_index(text: str, stem: str, today: str) -> str:
-    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
-        text = re.sub(r"^updated:\s*.*$", f'updated: "{today}T00:00"', text, count=1, flags=re.MULTILINE)
-    pattern = re.compile(rf"^(\| \[\[{re.escape(stem)}\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
+    fm_match = FRONTMATTER_RE.match(text)
+    if fm_match:
+        block = fm_match.group(1)
+        if re.search(r"(?m)^updated:[ \t]*.*$", block):
+            updated_block = re.sub(r"(?m)^updated:[ \t]*.*$", f'updated: "{today}T00:00"', block, count=1)
+            text = text[: fm_match.start(1)] + updated_block + text[fm_match.end(1) :]
+    pattern = re.compile(rf"^(\| \[\[{re.escape(stem)}(?:\\?\|[^\]]*)?\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
     updated, count = pattern.subn(rf"\g<1>{today} |", text, count=1)
     if count != 1:
         raise promotion.ProposalError(f"index row not found for [[{stem}]]")
@@ -117,7 +130,10 @@ def build_proposal(
     if not index_path.is_file() or not log_path.is_file():
         raise promotion.ProposalError("wiki/index.md and wiki/log.md are required")
     index_text = _update_index(index_path.read_text(encoding="utf-8"), target.stem, today)
-    log_text = _log_entry(target_path, classification, summary_path, evidence, today) + log_path.read_text(encoding="utf-8")
+    log_text = wiki_promote._insert_log_entry(
+        log_path.read_text(encoding="utf-8"),
+        _log_entry(target_path, classification, summary_path, evidence, today),
+    )
     proposal = promotion.create_proposal(
         vault_root=vault_root,
         runtime_root=runtime_root,
@@ -136,7 +152,7 @@ def build_proposal(
 
 
 def _parse_evidence(value: str) -> tuple[str, int, str]:
-    match = re.match(r"^(.*):(\d+):(.*)$", value)
+    match = re.match(r"^([^:]+):(\d+):(.*)$", value)
     if not match or not match.group(1) or not match.group(3):
         raise ValueError("evidence must be <vault-relative-path>:<line>:<verbatim quote>")
     return match.group(1), int(match.group(2)), match.group(3)
@@ -146,28 +162,34 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     candidates = sub.add_parser("candidates")
-    candidates.add_argument("--vault", required=True, type=Path)
+    candidates.add_argument("--vault", "--root", dest="vault", type=Path, default=vault_root())
     candidates.add_argument("--recent-days", type=int, default=30)
     candidates.add_argument("--min-links", type=int, default=2)
+    candidates.add_argument("--json", action="store_true")
     propose = sub.add_parser("propose")
-    propose.add_argument("--vault", required=True, type=Path)
-    propose.add_argument("--runtime-root", required=True, type=Path)
-    propose.add_argument("--agent-id", required=True)
+    propose.add_argument("--vault", "--root", dest="vault", type=Path, default=vault_root())
+    propose.add_argument("--runtime-root", type=Path, default=None)
+    propose.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", ""))
     propose.add_argument("--target", required=True)
     propose.add_argument("--replacement", type=Path)
     propose.add_argument("--classification", required=True, choices=["support", "conflict", "newer_evidence", "supersede"])
     propose.add_argument("--summary")
     propose.add_argument("--today", default=dt.date.today().isoformat())
     propose.add_argument("--evidence", action="append", required=True)
+    propose.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
         if args.command == "candidates":
-            result = find_candidates(args.vault, recent_days=args.recent_days, min_links=args.min_links)
+            result = find_candidates(args.vault.expanduser().resolve(), recent_days=args.recent_days, min_links=args.min_links)
         else:
+            if not str(args.agent_id or "").strip():
+                raise ValueError("--agent-id (or OBSIDIAN_AGENT_ID) is required")
+            vroot = args.vault.expanduser().resolve()
+            rroot = args.runtime_root.expanduser().resolve() if args.runtime_root else promotion.default_runtime_root(vroot)
             replacement = args.replacement.read_text(encoding="utf-8") if args.replacement else ""
             result = build_proposal(
-                vault_root=args.vault,
-                runtime_root=args.runtime_root,
+                vault_root=vroot,
+                runtime_root=rroot,
                 agent_id=args.agent_id,
                 target_path=args.target,
                 replacement_text=replacement,

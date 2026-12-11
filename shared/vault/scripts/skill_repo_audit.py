@@ -31,11 +31,16 @@ TEXT_SUFFIXES = {
     ".md",
     ".txt",
     ".json",
+    ".jsonc",
     ".yaml",
     ".yml",
     ".toml",
     ".js",
+    ".mjs",
+    ".cjs",
     ".ts",
+    ".tsx",
+    ".jsx",
     ".py",
     ".sh",
     ".env",
@@ -43,9 +48,11 @@ TEXT_SUFFIXES = {
 SECRET_PATTERNS = [
     ("openai_key", re.compile(r"(?i)\bOPENAI_API_KEY\s*=\s*['\"]?([^'\"\s]+)")),
     ("generic_sk_key", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}")),
-    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{20,}")),
+    ("github_token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})")),
     ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{20,}")),
-    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("aws_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{20,}")),
+    ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----")),
 ]
 
 
@@ -69,14 +76,20 @@ class RepoAudit:
     resolver_summary: dict[str, int]
 
 
-TRIGGER_RE = re.compile(r"(?i)(description:|use when|trigger|triggers|when to use|когда использовать|используй)")
+TRIGGER_RE = re.compile(r"(?i)(description:|use when|trigger|triggers|when to use|트리거|когда использовать|используй)")
 TRIGGER_STOP_TERMS = {
     "about",
     "after",
+    "all",
     "almost",
+    "also",
     "analysis",
+    "and",
+    "any",
+    "are",
     "before",
     "being",
+    "can",
     "changes",
     "clearly",
     "coding",
@@ -89,37 +102,85 @@ TRIGGER_STOP_TERMS = {
     "default",
     "description",
     "direction",
+    "does",
     "especially",
     "existing",
     "explicit",
     "explicitly",
     "files",
+    "for",
+    "from",
     "generate",
     "handling",
+    "has",
+    "have",
+    "how",
     "include",
     "including",
     "implementation",
+    "into",
+    "its",
     "local",
     "mentions",
+    "more",
     "needs",
+    "new",
+    "not",
+    "now",
+    "one",
+    "only",
     "other",
+    "our",
+    "out",
+    "over",
     "prefer",
     "project",
     "quality",
     "report",
     "requests",
     "reviewing",
+    "run",
+    "see",
+    "set",
+    "should",
     "skill",
+    "some",
+    "such",
     "tasks",
     "terms",
+    "than",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "there",
+    "these",
+    "they",
+    "this",
+    "use",
+    "used",
+    "uses",
     "using",
+    "via",
     "visual",
     "wants",
+    "was",
+    "what",
+    "when",
     "whenever",
+    "where",
+    "which",
+    "who",
+    "will",
+    "with",
+    "without",
     "workflow",
     "workflows",
     "working",
     "write",
+    "you",
+    "your",
     "использовать",
     "используй",
     "запускай",
@@ -198,7 +259,7 @@ def secret_scan(path: Path, limit: int = 50) -> list[str]:
             break
         if not item.is_file() or any(part in SKIP_DIRS for part in item.parts):
             continue
-        if item.suffix not in TEXT_SUFFIXES and item.name != ".env":
+        if item.suffix not in TEXT_SUFFIXES and not item.name.startswith(".env"):
             continue
         try:
             if item.stat().st_size > 1_000_000:
@@ -223,9 +284,24 @@ def secret_scan(path: Path, limit: int = 50) -> list[str]:
 def is_placeholder_secret(label: str, match: re.Match) -> bool:
     if label == "openai_key":
         value = match.group(1).strip().strip('"').strip("'")
-        return value in {"...", "sk-...", "<key>", "<your-key>", "YOUR_OPENAI_API_KEY"} or "your" in value.lower()
+        lower = value.lower()
+        return (
+            value in {"...", "sk-...", "<key>", "<your-key>", "YOUR_OPENAI_API_KEY"}
+            or "..." in value
+            or "<your" in lower
+            or "{your" in lower
+            or "your_" in lower
+            or any(tag in lower for tag in ("placeholder", "example", "changeme", "dummy", "fake", "redacted", "xxxx"))
+        )
     value = match.group(0)
-    return "..." in value or "<" in value or "YOUR_" in value
+    lower = value.lower()
+    return (
+        "..." in value
+        or "<" in value
+        or "your_" in lower
+        or "{your" in lower
+        or any(tag in lower for tag in ("placeholder", "example", "redacted", "xxxx"))
+    )
 
 
 def read_skill(path: Path) -> str:
@@ -235,12 +311,35 @@ def read_skill(path: Path) -> str:
         return ""
 
 
+NEGATED_MUTATION_RE = re.compile(
+    r"\b(?:never|do\s+not|don't|does\s+not|cannot|can't|without|not)\s+(?:\w+\s+){0,2}"
+    r"(?:write|writes|edit|edits|update|updates|create|creates|delete|deletes|install|installs|"
+    r"deploy|deploys|commit|commits|push|pushes|modify|modifies|rewrite|rewrites)\b"
+)
+MUTATION_VERB_RE = re.compile(
+    r"\b(?:write|writes|writing|edit|edits|editing|create|creates|creating|update|updates|updating|"
+    r"delete|deletes|deleting|install|installs|installing|deploy|deploys|deploying|commit|commits|"
+    r"committing|push|pushes|pushing|modify|modifies|modifying|rewrite|rewrites|rewriting)\b"
+)
+
+
 def trigger_terms(text: str) -> set[str]:
     terms: set[str] = set()
-    for line in text.splitlines():
-        if not TRIGGER_RE.search(line):
+    lines = text.splitlines()
+    in_description_block = False
+    for line in lines:
+        stripped = line.strip()
+        is_trigger_line = bool(TRIGGER_RE.search(line))
+        if re.match(r"^\s*description\s*:\s*(?:[|>][-+]?)?\s*$", line, re.IGNORECASE):
+            in_description_block = True
+        elif in_description_block:
+            if line.startswith((" ", "\t")) and stripped:
+                is_trigger_line = True
+            elif stripped == "---" or (stripped and not line.startswith((" ", "\t"))):
+                in_description_block = False
+        if not is_trigger_line:
             continue
-        for term in re.findall(r"[A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9_-]{4,}", line.lower()):
+        for term in re.findall(r"(?:[A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9_-]{2,}|[가-힣]{2,})", line.lower()):
             if term not in TRIGGER_STOP_TERMS and term not in {"trigger", "triggers"}:
                 terms.add(term)
     return terms
@@ -256,12 +355,13 @@ def resolver_health(skills_dir: Path) -> list[dict[str, str]]:
         name = skill_path.parent.name
         text = read_skill(skill_path)
         lower = text.lower()
-        mutating = any(term in lower for term in ("write", "edit", "create", "update", "delete", "install", "deploy", "commit", "push", "modify", "rewrite"))
+        unnegated = NEGATED_MUTATION_RE.sub(" ", lower)
+        mutating = bool(MUTATION_VERB_RE.search(unnegated))
         if mutating and "verification" not in lower and "verify" not in lower and "test" not in lower:
             findings.append({"severity": "info", "skill": name, "issue": "missing verification section", "action": "add explicit verification expectations when the skill mutates files or external state"})
-        if "owner" not in lower and "owns:" not in lower and "role" not in lower:
+        if not re.search(r"\b(?:owner|owns|role)\b", lower):
             findings.append({"severity": "info", "skill": name, "issue": "unclear ownership", "action": "state what this skill owns and does not own"})
-        if "always" in lower and "do not auto" not in lower and "explicit" not in lower and "mandatory" not in lower:
+        if re.search(r"\balways\b", lower) and "do not auto" not in lower and "explicit" not in lower and "mandatory" not in lower and "dry-run" not in lower and "read-only" not in lower:
             findings.append({"severity": "warn", "skill": name, "issue": "possible auto-trigger risk", "action": "confirm whether always-on language is intentional and bounded"})
         terms = trigger_terms(text)
         if not terms:
@@ -314,7 +414,7 @@ def audit_one(name: str, spec: dict) -> RepoAudit:
         name=name,
         repo=str(repo),
         installed=str(installed),
-        status=audit_status(repo.exists(), remote == spec["remote"], len(secret_findings), resolver_summary),
+        status=audit_status(repo.exists(), remote_ok, len(secret_findings), resolver_summary),
         git_status=status,
         remote_ok=remote_ok,
         repo_skill_count=len(repo_skills),
@@ -349,7 +449,7 @@ def render_markdown(audits: list[RepoAudit]) -> str:
     lines = [
         "# SKILL_REPO_AUDIT dry-run",
         "",
-        "Ничего не скопировано, не изменено, не закоммичено и не запушено.",
+        "Nothing copied, modified, committed, or pushed.",
         "",
         markdown_table(["repo", "status", "repo_skills", "installed_skills", "missing_skill_md", "missing", "extra", "remote_ok", "secret_hits", "resolver_findings"], rows),
         "",
@@ -404,13 +504,15 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.repo_path:
+        default_installed = Path(args.repo_path) / args.skills_dir
+        installed = args.installed or (str(default_installed) if default_installed.is_dir() else args.repo_path)
         audits = [
             audit_one(
                 "custom",
                 {
                     "repo": args.repo_path,
                     "skills_dir": args.skills_dir,
-                    "installed": args.installed or args.repo_path,
+                    "installed": installed,
                     "remote": args.remote,
                 },
             )
@@ -422,6 +524,8 @@ def main() -> None:
         print(json.dumps({"mode": "dry-run", "audits": [asdict(a) for a in audits]}, ensure_ascii=False, indent=2))
     else:
         print(render_markdown(audits))
+    if any(a.status == "error" or a.secret_findings for a in audits):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -169,6 +169,29 @@ def test_summary_must_be_a_safe_vault_summary_path() -> None:
                 raise AssertionError("summary path escape must be rejected")
 
 
+def test_reconcile_inserts_log_after_yaml_frontmatter() -> None:
+    reconcile = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vault, target, source, summary, index, log = fixture(root)
+        log.write_text("---\ntitle: Wiki Log\n---\n\n## 2026-11-10 — OLD\n- old\n", encoding="utf-8")
+        result = reconcile.build_proposal(
+            vault_root=vault,
+            runtime_root=root / "runtime",
+            agent_id="hermes-test",
+            target_path="wiki/entities/Project.md",
+            replacement_text="---\ntitle: Project\ntype: entity\n---\n\nnew fact\n",
+            classification="newer_evidence",
+            evidence=[("raw-sources/converted/project-v2.md", 5, "new fact")],
+            summary_path="wiki/summaries/summary-project-v2.md",
+            today="2026-11-12",
+        )
+        log_change = next(c for c in result["proposal"]["changes"] if c["target_path"] == "wiki/log.md")
+        new_log = log_change["new_text"]
+        assert new_log.startswith("---\ntitle: Wiki Log\n---\n"), new_log
+        assert new_log.index("## 2026-11-12 — RECONCILE") < new_log.index("## 2026-11-10 — OLD")
+
+
 if __name__ == "__main__":
     test_newer_evidence_proposal_is_atomic_and_non_mutating()
     test_support_and_conflict_do_not_create_canonical_proposals()
@@ -176,4 +199,5 @@ if __name__ == "__main__":
     test_find_candidates_reuses_newer_evidence_review()
     test_cli_candidates_and_propose_emit_json()
     test_summary_must_be_a_safe_vault_summary_path()
+    test_reconcile_inserts_log_after_yaml_frontmatter()
     print("wiki_reconcile tests passed")

@@ -3,13 +3,19 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+for _k in list(os.environ):
+    if _k.startswith("OBSIDIAN_") and _k != "OBSIDIAN_MEMORY_PLUGIN_REPO":
+        os.environ.pop(_k, None)
 
-ROOT = Path(__file__).resolve().parents[1]
+
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
 SCRIPT = ROOT / "lesson_review_board.py"
 SCRIPTS_DIR = SCRIPT.parent
 

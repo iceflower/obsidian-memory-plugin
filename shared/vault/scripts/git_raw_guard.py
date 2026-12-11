@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
-from _operator_utils import markdown_table, vault_root
+from _operator_utils import _safe_private_rel, load_json, markdown_table, resolve_private_root, validate_agent_id, vault_root
 
 RAW_BINARY_EXT = {
     ".pdf", ".docx", ".doc", ".odt", ".zip", ".epub", ".mobi", ".pptx", ".ppt", ".xlsx", ".xls",
@@ -48,15 +48,52 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
 
 
-def _private_root(agent_id: str | None) -> str:
-    explicit = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "")
-    if explicit:
-        return explicit
-    agent = agent_id if agent_id is not None else os.environ.get("OBSIDIAN_AGENT_ID", "")
-    return f"12-{agent}" if agent else ""
+def _private_root(root: Path, agent_id: str | None) -> str:
+    explicit = agent_id.strip() if agent_id is not None else ""
+    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
+    if agent_id is None and env_priv:
+        try:
+            return _safe_private_rel(env_priv)
+        except ValueError:
+            return ""
+    agent = explicit if agent_id is not None else env_agent
+    if not agent:
+        return ""
+    try:
+        validate_agent_id(agent)
+        resolved_priv = resolve_private_root(root, agent)
+        return resolved_priv.relative_to(root.expanduser().resolve()).as_posix().rstrip("/")
+    except ValueError:
+        return ""
 
 
-def classify(path: str, size: int | None, max_bytes: int, own_root: str) -> tuple[list[str], list[str]]:
+def _other_private_roots(root: Path, own_root: str) -> list[str]:
+    out: list[str] = []
+    routing = load_json(root / "12-shared/memory_routing.json")
+    agents = routing.get("agents") if isinstance(routing, dict) else None
+    if isinstance(agents, dict):
+        for info in agents.values():
+            if not isinstance(info, dict):
+                continue
+            raw = str(info.get("vault_private_root") or "").strip()
+            if not raw:
+                continue
+            try:
+                norm = _safe_private_rel(raw)
+            except ValueError:
+                continue
+            if norm != own_root and norm not in out:
+                out.append(norm)
+    return out
+
+
+def _matches_prefix(rel_path: str, prefix: str) -> bool:
+    clean = prefix.strip("/")
+    return bool(clean) and (rel_path == clean or rel_path.startswith(clean + "/"))
+
+
+def classify(path: str, size: int | None, max_bytes: int, own_root: str, other_roots: tuple[str, ...] = ()) -> tuple[list[str], list[str]]:
     parts = PurePosixPath(path).parts
     suffix = PurePosixPath(path).suffix.lower()
     blockers: list[str] = []
@@ -69,9 +106,23 @@ def classify(path: str, size: int | None, max_bytes: int, own_root: str) -> tupl
         blockers.append(f"file larger than {max_bytes // (1024 * 1024)} MB ({size // (1024 * 1024)} MB)")
     if GENERATED_DIRS.intersection(parts) or (parts and parts[-1] in GENERATED_NAMES) or suffix in GENERATED_EXT:
         blockers.append("generated runtime/cache artifact")
-    if own_root and parts and parts[0].startswith("12-") and parts[0] not in ("12-shared", own_root) and len(parts) > 1:
-        warnings.append(f"another agent's private root: {parts[0]}/")
+    if own_root and not _matches_prefix(path, own_root):
+        matched_other = next((pref for pref in other_roots if _matches_prefix(path, pref)), "")
+        if matched_other and path != matched_other:
+            warnings.append(f"another agent's private root: {matched_other}/")
+        elif parts and parts[0].startswith("12-") and parts[0] != "12-shared" and len(parts) > 1:
+            warnings.append(f"another agent's private root: {parts[0]}/")
     return blockers, warnings
+
+
+def _staged_blob_size(root: Path, git_rel: str) -> int | None:
+    res = _git(root, "cat-file", "-s", f":{git_rel}")
+    if res.returncode == 0:
+        try:
+            return int(res.stdout.decode().strip())
+        except ValueError:
+            return None
+    return None
 
 
 def run(root: Path, tracked: bool = False, max_mb: float = 20, agent_id: str | None = None) -> dict:
@@ -80,25 +131,33 @@ def run(root: Path, tracked: bool = False, max_mb: float = 20, agent_id: str | N
     if top.returncode != 0:
         return {"mode": "read-only", "vault": str(root), "skipped": True, "reason": "vault is not a Git repository", "checked": 0, "blockers": [], "warnings": []}
     git_top = Path(top.stdout.decode().strip()).resolve()
-    args = ["ls-files", "-z"] if tracked else ["diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR"]
+    args = ["ls-files", "--full-name", "-z"] if tracked else ["diff", "--cached", "--no-relative", "--name-only", "-z", "--diff-filter=ACMR"]
     listed = _git(root, *args)
     if listed.returncode != 0:
         return {"mode": "read-only", "vault": str(root), "skipped": True, "reason": listed.stderr.decode().strip(), "checked": 0, "blockers": [], "warnings": []}
     names = [n for n in listed.stdout.decode("utf-8", "surrogateescape").split("\0") if n]
-    own_root = _private_root(agent_id)
+    own_root = _private_root(root, agent_id)
+    other_roots = tuple(_other_private_roots(root, own_root)) if own_root else ()
     max_bytes = int(max_mb * 1024 * 1024)
     blockers: list[dict] = []
     warnings: list[dict] = []
     checked = 0
     for name in names:
-        full = git_top / name
+        full = (git_top / name).resolve() if (git_top / name).exists() else git_top / name
         try:
             vault_rel = full.relative_to(root).as_posix()
         except ValueError:
-            continue  # outside the vault
+            try:
+                vault_rel = (git_top / name).relative_to(root).as_posix()
+            except ValueError:
+                continue  # outside the vault
         checked += 1
         size = full.stat().st_size if full.is_file() and not full.is_symlink() else None
-        b, w = classify(vault_rel, size, max_bytes, own_root)
+        if not tracked:
+            staged_size = _staged_blob_size(root, name)
+            if staged_size is not None:
+                size = staged_size
+        b, w = classify(vault_rel, size, max_bytes, own_root, other_roots)
         blockers.extend({"path": vault_rel, "issue": issue} for issue in b)
         warnings.extend({"path": vault_rel, "issue": issue} for issue in w)
     return {

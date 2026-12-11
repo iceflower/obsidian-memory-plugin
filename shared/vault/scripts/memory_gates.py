@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Callable
 
-from _operator_utils import markdown_table, vault_root
+from _operator_utils import markdown_table, resolve_private_root, vault_root
 
 BLOCKING = ["git_raw_guard", "raw_provenance", "lesson_lint", "operation_registry", "git_diff_check"]
 ADVISORY = ["wiki_lint", "pdf_conversion_plan", "bridge_health", "operator_readiness", "session_registry", "script_auditor"]
@@ -69,25 +69,75 @@ def _g_raw_provenance(root: Path, agent: str, opts: dict) -> dict:
     return _gate("raw_provenance", r.get("blockers", []), r.get("warnings", []), summary, "python3 12-shared/scripts/raw_provenance.py" + (" --no-hash" if opts.get("no_hash") else ""))
 
 
+def _lesson_agent_scan(root: Path, agent: str) -> tuple[list[str], list[str]]:
+    resolved = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
+    if resolved:
+        return [resolved], []
+    candidates: list[str] = []
+    routing_errors: list[str] = []
+    routing_path = root / "12-shared/memory_routing.json"
+    if routing_path.is_file():
+        try:
+            routing = json.loads(routing_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(routing, dict) and isinstance(routing.get("agents"), dict):
+                candidates.extend(str(k).strip() for k in routing["agents"] if str(k).strip())
+        except (OSError, json.JSONDecodeError) as exc:
+            routing_errors.append(f"12-shared/memory_routing.json: invalid JSON ({exc})")
+    for item in sorted(root.glob("12-*")):
+        if item.is_dir() and item.name != "12-shared" and (item / "lessons").is_dir():
+            name = item.name[3:]
+            if name and name not in candidates:
+                candidates.append(name)
+    seen: list[str] = []
+    for name in candidates:
+        try:
+            priv = resolve_private_root(root, name)
+        except ValueError as exc:
+            routing_errors.append(f"12-shared/memory_routing.json ({name}): {exc}")
+            continue
+        if (priv / "lessons").is_dir() and name not in seen:
+            seen.append(name)
+    return seen, routing_errors
+
+
+def _lesson_agents(root: Path, agent: str) -> list[str]:
+    agents, _errors = _lesson_agent_scan(root, agent)
+    return agents
+
+
 def _g_lesson_lint(root: Path, agent: str, opts: dict) -> dict:
     import lesson_lint
-    findings = lesson_lint.lint(root, agent or "agent")
-    blockers = [f"{f.file}: {f.issue}" for f in findings if f.severity == "blocker"]
+    agents, routing_errors = _lesson_agent_scan(root, agent)
+    findings = []
+    if not agents:
+        # Empty/unconfigured vault: run single default check only if caller named an agent.
+        findings = []
+    else:
+        for name in agents:
+            findings.extend(lesson_lint.lint(root, name))
+    blockers = [*routing_errors, *(f"{f.file}: {f.issue}" for f in findings if f.severity == "blocker")]
     warnings = [f"{f.file}: {f.issue}" for f in findings if f.severity != "blocker"]
-    return _gate("lesson_lint", blockers, warnings, f"{len(findings)} finding(s)", f"python3 12-shared/scripts/lesson_lint.py --agent {agent or '<agent>'}")
+    return _gate("lesson_lint", blockers, warnings, f"{len(findings) + len(routing_errors)} finding(s)", f"python3 12-shared/scripts/lesson_lint.py --agent {agent or '<agent>'}")
 
 
 def _g_operation_registry(root: Path, agent: str, opts: dict) -> dict:
     import operation_registry
-    issues = operation_registry.validate_registry()
+    scripts_dir = (root / "12-shared/scripts") if (root / "12-shared/scripts").is_dir() else None
+    issues = operation_registry.validate_registry(scripts_dir=scripts_dir)
     return _gate("operation_registry", issues, [], f"{len(operation_registry.OPERATIONS)} operation(s)", "python3 12-shared/scripts/operation_registry.py")
 
 
 def _g_git_diff_check(root: Path, agent: str, opts: dict) -> dict:
-    probe = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    try:
+        probe = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return _gate("git_diff_check", [], [], "skipped (git executable not found)", "git diff --cached --check")
     if probe.returncode != 0:
         return _gate("git_diff_check", [], [], "skipped (vault is not a Git repo)", "git diff --cached --check")
-    out = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--check"], capture_output=True, text=True)
+    try:
+        out = subprocess.run(["git", "-C", str(root), "diff", "--cached", "--check"], capture_output=True, text=True)
+    except FileNotFoundError:
+        return _gate("git_diff_check", [], [], "skipped (git executable not found)", "git diff --cached --check")
     problems = [line for line in out.stdout.splitlines() if line.strip()]
     return _gate("git_diff_check", problems, [], "staged whitespace/conflict-marker check", "git diff --cached --check")
 
@@ -159,6 +209,7 @@ RUNNERS: dict[str, Callable[[Path, str, dict], dict]] = {
 
 
 def run_gates(root: Path, agent: str, *, only: list[str] | None = None, no_hash: bool = False, no_graph: bool = False, stale_days: int = 180) -> dict:
+    agent = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
     opts = {"no_hash": no_hash, "no_graph": no_graph, "stale_days": stale_days}
     gates = []
     for name in GATES:
@@ -169,13 +220,15 @@ def run_gates(root: Path, agent: str, *, only: list[str] | None = None, no_hash:
         except Exception as exc:  # a crashing gate must be visible, never silently pass
             gates.append({"gate": name, "kind": "blocking" if name in BLOCKING else "advisory", "status": "error", "blockers": 1, "warnings": 0, "summary": f"{type(exc).__name__}: {exc}", "examples": [], "command": ""})
     failing = [g for g in gates if g["kind"] == "blocking" and g["status"] in {"fail", "error"}]
+    advisory_errors = [g for g in gates if g["kind"] == "advisory" and g["status"] == "error"]
     return {
         "vault": str(root),
         "agent": agent,
         "gates": gates,
         "blocking_failures": len(failing),
+        "advisory_errors": len(advisory_errors),
         "blockers": sum(g["blockers"] for g in gates if g["kind"] == "blocking"),
-        "warnings": sum(g["warnings"] for g in gates),
+        "warnings": sum(g["warnings"] + (g["blockers"] if g["kind"] == "advisory" else 0) for g in gates),
         "passed": not failing,
     }
 

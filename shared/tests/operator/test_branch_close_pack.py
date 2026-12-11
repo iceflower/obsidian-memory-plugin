@@ -2,13 +2,19 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+for _k in list(os.environ):
+    if _k.startswith("OBSIDIAN_") and _k != "OBSIDIAN_MEMORY_PLUGIN_REPO":
+        os.environ.pop(_k, None)
 
-ROOT = Path(__file__).resolve().parents[1]
+
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
 SCRIPT = ROOT / "branch_close_pack.py"
 
 
@@ -47,7 +53,8 @@ def init_repo(root: Path) -> None:
 
 
 def cli(root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run([sys.executable, str(SCRIPT), "--root", str(root), *extra], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OBSIDIAN_") or k == "OBSIDIAN_MEMORY_PLUGIN_REPO"}
+    return subprocess.run([sys.executable, str(SCRIPT), "--root", str(root), *extra], env=env, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
 def test_clean_fixture_returns_zero_and_json_contract() -> None:

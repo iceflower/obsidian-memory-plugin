@@ -18,7 +18,8 @@ const { core, out, patchPaths, readStdinJson } = require("./_runtime");
 const mode = process.argv[2] || "";
 
 function logFile(sessionId) {
-  const dir = process.env.PLUGIN_DATA || process.env.CLAUDE_PLUGIN_DATA || path.join(os.tmpdir(), "obsidian-memory-codex");
+  const uid = typeof process.getuid === "function" ? process.getuid() : "local";
+  const dir = process.env.PLUGIN_DATA || process.env.CLAUDE_PLUGIN_DATA || path.join(os.tmpdir(), `obsidian-memory-codex-${uid}`);
   return path.join(dir, "sessions", `${String(sessionId || "unknown").replace(/[^\w-]/g, "")}.json`);
 }
 
@@ -31,16 +32,26 @@ function load(file) {
 }
 
 function save(file, log) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(log), "utf8");
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, `.${path.basename(file)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(log), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
 }
 
-function writeDraft(S, input, log, trigger) {
+function writeDraft(S, input, log, trigger, { requireThreshold = true, skipAutoApply = false } = {}) {
   const { MIN_PROMPTS_FOR_SESSION_END, saveDraft } = core("autosave.js");
   // Same threshold as Claude's SessionEnd: skip trivial sessions unless files were touched.
-  if (log.prompts.length < MIN_PROMPTS_FOR_SESSION_END && !log.files.length) return;
+  if (requireThreshold && log.prompts.length < MIN_PROMPTS_FOR_SESSION_END && !log.files.length) return;
   const t = { prompts: log.prompts, files: new Set(log.files), commands: log.commands, lastAssistant: log.lastAssistant, cwd: log.cwd, branch: "" };
-  saveDraft(S, { sessionId: input.session_id, trigger, cwd: input.cwd, transcript: input.transcript_path || "" }, t);
+  saveDraft(S, { sessionId: input.session_id, trigger, cwd: input.cwd, transcript: input.transcript_path || "" }, t, { skipAutoApply });
 }
 
 function main() {
@@ -83,11 +94,11 @@ function main() {
     return;
   }
   if (mode === "precompact") {
-    writeDraft(S, input, log, `precompact (${input.trigger || "auto"})`);
+    writeDraft(S, input, log, `precompact (${input.trigger || "auto"})`, { requireThreshold: false, skipAutoApply: false });
     return;
   }
   if (mode === "end") {
-    writeDraft(S, input, log, `session-end (${input.reason || "other"})`);
+    writeDraft(S, input, log, `session-end (${input.reason || "other"})`, { requireThreshold: true, skipAutoApply: true });
     fs.rmSync(file, { force: true });
   }
 }

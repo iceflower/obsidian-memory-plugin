@@ -31,9 +31,12 @@ vault/
 │   ├── entities/
 │   ├── concepts/
 │   ├── synthesis/
-│   └── domains/
+│   ├── domains/
+│   ├── wings/
+│   └── drawers/
 ├── 12-shared/
-│   └── scripts/
+│   ├── scripts/
+│   └── graph/
 ├── 12-<agentId>/   (one per agent, e.g. 12-claude-<device>/)
 ├── raw-sources/
 │   ├── converted/
@@ -50,20 +53,23 @@ If you use different agent names, create `12-{agent}/` folders instead.
 
 ## Step 3: Drop-In Files
 
-Copy from this skill:
+Copy from `shared/vault/` (or run `CLI setup --apply` / `node install.mjs --setup-vault`):
 
 | From | To | Purpose |
 |------|----|---------|
-| `assets/vault-CLAUDE.md` | `wiki/CLAUDE.md` or adapt into `AGENTS.md` | Vault schema and operator rules |
-| `assets/vault-index.md` | `wiki/index.md` | Catalog |
-| `assets/vault-log.md` | `wiki/log.md` | Operation log |
-| `assets/templates/wiki-summary.md` | `templates/wiki-summary.md` | Summary template |
-| `assets/templates/wiki-entity.md` | `templates/wiki-entity.md` | Entity template |
-| `assets/templates/wiki-concept.md` | `templates/wiki-concept.md` | Concept template |
-| `assets/templates/wiki-synthesis.md` | `templates/wiki-synthesis.md` | Synthesis template |
-| `assets/templates/wiki-domain.md` | `templates/wiki-domain.md` | Domain MOC template |
-| `assets/codex/hooks/` | `~/.codex/hooks/` | Optional Codex lifecycle hooks |
-| `assets/codex/env.example` | shell/Codex launch environment | Optional hook configuration |
+| `shared/vault/wiki/AGENTS.md` | `wiki/AGENTS.md` | Vault schema and operator rules |
+| `shared/vault/wiki/index.md` | `wiki/index.md` | Catalog |
+| `shared/vault/wiki/log.md` | `wiki/log.md` | Operation log |
+| `shared/vault/templates/wiki-summary.md` | `templates/wiki-summary.md` | Summary template |
+| `shared/vault/templates/wiki-entity.md` | `templates/wiki-entity.md` | Entity template |
+| `shared/vault/templates/wiki-concept.md` | `templates/wiki-concept.md` | Concept template |
+| `shared/vault/templates/wiki-synthesis.md` | `templates/wiki-synthesis.md` | Synthesis template |
+| `shared/vault/templates/wiki-domain.md` | `templates/wiki-domain.md` | Domain MOC template |
+| `shared/vault/templates/drawer.md` | `templates/drawer.md` | Session/evidence drawer template |
+| `shared/vault/templates/wing-project.md` | `templates/wing-project.md` | Project wing template |
+| `shared/vault/templates/wing-person.md` | `templates/wing-person.md` | Person wing template |
+| `shared/vault/scripts/*.py` | `12-shared/scripts/*.py` | Shared Python operator & release-gate tools |
+| `shared/vault/graph/*.py` | `12-shared/graph/*.py` | Derived graph extraction & retrieval scripts |
 
 ---
 
@@ -98,15 +104,22 @@ See `references/memory-schema.md` for templates and routing guidance.
 Recommended `.gitignore`:
 
 ```gitignore
-# Local RAW cache
-raw-sources/pdfs/**/*.pdf
+# Local RAW cache (see shared/vault/gitignore)
+raw-sources/pdfs/**
 raw-sources/00 RAW INBOX/**/*.pdf
 raw-sources/00 RAW INBOX/**/*.docx
+raw-sources/00 RAW INBOX/**/*.odt
 raw-sources/00 RAW INBOX/**/*.zip
+raw-sources/00 RAW INBOX/**/*.{png,jpg,jpeg,gif,webp,mp3,wav,m4a,flac,ogg,aac}
 raw-sources/quarantine/**
 
-# Local operator output
+# Local operator & derived outputs
+12-shared/graph/graphify-out/**
 output/memory-operator/**
+**/__pycache__/
+**/*.pyc
+**/*.tmp
+**/*.lock
 
 # Keep these tracked
 !raw-sources/converted/**
@@ -161,25 +174,18 @@ Use this manifest even when RAW files are local-only. It gives Git-tracked markd
 
 ## Step 7: Optional Runtime Checks
 
-Before configuring any external runtime, verify the local scripts directly:
+Before configuring any external runtime, verify the plugin and repository scripts directly:
 
 ```bash
-node --check assets/codex/hooks/codex-session-start.js
-node --check assets/codex/hooks/codex-post-tool-use.js
-node --check assets/codex/hooks/precompact-autosave.js
-node assets/codex/hooks/tests/test_precompact_autosave.js
-python3 -m py_compile assets/graph/*.py assets/graph/tests/test_graphify_beads.py
-python3 assets/graph/tests/test_graphify_beads.py
-python3 -m py_compile assets/operator/*.py
-python3 assets/operator/tests/test_branch_close_pack.py
-python3 assets/operator/tests/test_decision_review_board.py
-python3 assets/operator/tests/test_lesson_lint.py
-python3 assets/operator/tests/test_lesson_review_board.py
-python3 assets/operator/tests/test_release_status.py
-python3 assets/operator/tests/test_release_surface_check.py
+node --check install.mjs
+node --check claude/scripts/guard.js
+node --check claude/scripts/memory.js
+node --check claude/scripts/autosave.js
+PYTHONDONTWRITEBYTECODE=1 python3 -B shared/tests/run_all.py
+python3 shared/vault/scripts/script_auditor.py --path shared/vault/scripts --path shared/vault/graph --json
 ```
 
-The bundled graph scripts run without required third-party packages. `assets/graph/requirements.txt` is optional and only for external graph inspection tooling.
+The bundled graph and operator scripts run with Python 3 standard library only and require no external packages.
 
 The bundled Control Tower scripts are optional, read-only by default, and tested with synthetic fixtures. Real private lessons and decision-review state belong under `12-{agent}/` in the user's vault, not in this public skill repository.
 

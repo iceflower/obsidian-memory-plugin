@@ -52,7 +52,7 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("lesson_lint", "Validate private agent lesson schema without activating lessons.", "read_only", False, ["12-{agent}/lessons"], "release_gate", ["lint lesson files before surfacing lesson candidates"], "lesson_lint.py"),
     Operation("memory_gates", "Run advisory memory-core release gates.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "release_gate", [S + "memory_gates.py check-all"], "memory_gates.py"),
     Operation("session_registry", "Report session diagnostics and draft continuity state.", "read_only", False, ["12-{agent}/session-drafts"], "advisory_report", [S + "session_registry.py --json"], "session_registry.py"),
-    Operation("retrieval_eval", "Measure retrieval candidates, misses, baselines, and replay stability.", "read_only", False, ["12-{agent}/retrieval-eval", "wiki", "12-shared"], "derived_reports", [S + "retrieval_eval.py report"], "retrieval_eval.py"),
+    Operation("retrieval_eval", "Measure retrieval candidates, misses, baselines, and replay stability.", "mutating", True, ["12-{agent}/retrieval-eval", "wiki", "12-shared"], "derived_reports", [S + "retrieval_eval.py report", "export-baseline/replay/record-miss/record-skip --apply require MEMORY_OPERATOR_APPROVED=1"], "retrieval_eval.py"),
     Operation("bridge_health", "Report practical bridges between RAW, wiki, graph, lessons, and sessions.", "read_only", False, ["raw-sources", "wiki", "12-shared/graph", "12-{agent}"], "advisory_report", [S + "bridge_health.py --json"], "bridge_health.py"),
     Operation("next-best-tests", "Suggest next safety checks for the memory system.", "read_only", False, ["12-shared/scripts"], "advisory_report", [S + "next_best_tests.py"], "next_best_tests.py"),
     Operation("script_auditor", "Audit memory scripts for maintenance risks.", "read_only", False, ["12-shared/scripts"], "advisory_report", [S + "script_auditor.py"], "script_auditor.py"),
@@ -65,16 +65,20 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("decision-review", "Render a read-only board of decisions that may need durable routing into memory, wiki, lessons, runbooks, or public surfaces.", "read_only", False, ["git", "12-{agent}", "12-shared", "wiki"], "advisory_report", [S + "decision_review_board.py --md"], "decision_review_board.py"),
     Operation("decision-review-mark", "Append an approved decision-review lifecycle record for a candidate id.", "mutating", True, ["12-{agent}/decision-review"], "review_state", ["MEMORY_OPERATOR_APPROVED=1 " + S + "decision_review_board.py --mark <id> --status skipped --note '<reason>'"], "decision_review_board.py --mark"),
     Operation("session-start", "Render local memory context fallback.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "advisory_report", ["node <plugin>/scripts/memory.js context"], "cli:context"),
-    Operation("session-end", "Write a non-canonical session draft (runtime hooks: PreCompact/SessionEnd/Stop).", "mutating", True, ["12-{agent}/session-drafts"], "derived_reports", ["node <plugin>/scripts/memory.js drafts"], "cli:autosave"),
+    Operation("session-end", "Write a non-canonical session draft (runtime hooks: PreCompact/SessionEnd/Stop).", "mutating", True, ["12-{agent}/session-drafts"], "derived_reports", ["node <plugin>/scripts/autosave.js"], "hook:autosave.js"),
     Operation("check-all", "Run release gates without mutating canonical memory.", "read_only", False, ["12-{agent}", "12-shared", "wiki", "raw-sources"], "release_gate", [S + "memory_gates.py check-all"], "memory_gates.py check-all"),
 )
 
 
-CLI_BACKENDS = {"context", "autosave", "drafts", "lint", "intake", "record", "graph", "recall", "promote"}
+CLI_BACKENDS = {
+    "status", "init", "done", "focus", "decision", "correction", "backlog", "search",
+    "context", "drafts", "retrieve", "promote", "consolidate", "lint", "gates", "auto-apply", "setup", "op",
+}
+HOOK_BACKENDS = {"autosave.js"}
 
 
 def backend_issues(scripts_dir: Path | None = None) -> list[str]:
-    """Every operation must name an implementation that exists (sibling script or plugin CLI command)."""
+    """Every operation must name an implementation that exists (sibling script, hook, or plugin CLI command)."""
     scripts_dir = scripts_dir or Path(__file__).resolve().parent
     issues = []
     for operation in OPERATIONS:
@@ -85,6 +89,17 @@ def backend_issues(scripts_dir: Path | None = None) -> list[str]:
         if backend.startswith("cli:"):
             if backend[4:] not in CLI_BACKENDS:
                 issues.append(f"{operation.name}: unknown CLI backend {backend}")
+            continue
+        if backend.startswith("hook:"):
+            hook_name = backend[5:]
+            if hook_name not in HOOK_BACKENDS:
+                issues.append(f"{operation.name}: unknown hook backend {backend}")
+            else:
+                resolved_self = Path(__file__).resolve()
+                if len(resolved_self.parents) > 3 and (resolved_self.parents[3] / "claude" / ".claude-plugin" / "plugin.json").is_file():
+                    repo_scripts = resolved_self.parents[3] / "claude/scripts"
+                    if repo_scripts.is_dir() and not (repo_scripts / hook_name).is_file():
+                        issues.append(f"{operation.name}: hook script not found: {hook_name}")
             continue
         script = backend.split()[0]
         if not (scripts_dir / script).is_file() and not (scripts_dir.parent / script).is_file():
@@ -105,7 +120,7 @@ def registry_summary() -> dict[str, int]:
     return summary
 
 
-def validate_registry() -> list[str]:
+def validate_registry(scripts_dir: Path | None = None) -> list[str]:
     issues: list[str] = []
     seen: set[str] = set()
     for operation in OPERATIONS:
@@ -120,13 +135,13 @@ def validate_registry() -> list[str]:
             issues.append(f"{operation.name}: read-only operation should not require approval")
         if not operation.verification:
             issues.append(f"{operation.name}: missing verification")
-    issues.extend(backend_issues())
+    issues.extend(backend_issues(scripts_dir))
     return issues
 
 
-def render_markdown() -> str:
+def render_markdown(scripts_dir: Path | None = None) -> str:
     summary = registry_summary()
-    issues = validate_registry()
+    issues = validate_registry(scripts_dir)
     rows = [
         [
             operation.name,
@@ -159,19 +174,22 @@ def render_markdown() -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Render the memory operation registry")
+    ap.add_argument("--vault", "--root", dest="vault")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
+    root = Path(args.vault).expanduser().resolve() if args.vault else vault_root()
+    scripts_dir = (root / "12-shared/scripts") if args.vault else None
     data = {
         "mode": "dry-run",
-        "root": str(vault_root()),
+        "root": str(root),
         "summary": registry_summary(),
-        "issues": validate_registry(),
+        "issues": validate_registry(scripts_dir),
         "operations": [asdict(operation) for operation in OPERATIONS],
     }
     if args.json:
         print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        print(render_markdown())
+        print(render_markdown(scripts_dir))
     raise SystemExit(1 if data["issues"] else 0)
 
 

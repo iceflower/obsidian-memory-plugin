@@ -1,9 +1,10 @@
 """
 Standalone fixture checks for Beads-inspired graphify behavior.
 
-Run from 12-shared/graph:
-    python tests/test_graphify_beads.py
+Run in-place or from 12-shared/graph:
+    python3 shared/tests/graph/test_graphify_beads.py
 """
+from __future__ import annotations
 
 import json
 import os
@@ -14,8 +15,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "tests" / "fixtures" / "minimal-vault"
+TEST_DIR = Path(__file__).resolve().parent
+FIXTURE = TEST_DIR / "fixtures" / "minimal-vault"
+ROOT = next(c for c in (TEST_DIR.parent, TEST_DIR.parents[1] / "vault/graph") if (c / "extract_vault.py").is_file())
 EXTRACT = ROOT / "extract_vault.py"
 SUGGEST = ROOT / "suggest_wikilinks.py"
 HYBRID = ROOT / "hybrid_retrieval.py"
@@ -26,6 +28,7 @@ def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=No
     env = os.environ.copy()
     env["GRAPHIFY_VAULT"] = str(vault)
     env["GRAPHIFY_OUT"] = str(out_dir)
+    env["GRAPHIFY_GRAPH"] = str(out_dir / "graph.json")
     env["GRAPHIFY_REVIEW_STATE"] = str(review_state)
     if history_limit is not None:
         env["GRAPHIFY_HISTORY_LIMIT"] = str(history_limit)

@@ -6,11 +6,14 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path, PurePosixPath
 
 import promotion
+import wiki_promote
+from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter, validate_agent_id, vault_root
 
 
 class ConsolidationError(RuntimeError):
@@ -18,12 +21,12 @@ class ConsolidationError(RuntimeError):
 
 
 def parse_frontmatter(text: str) -> dict[str, str]:
-    match = re.match(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     if not match:
         return {}
     fields: dict[str, str] = {}
     for line in match.group(1).splitlines():
-        if line.startswith((" ", "\t")) or ":" not in line:
+        if line.startswith((" ", "\t", "-")) or ":" not in line:
             continue
         key, value = line.split(":", 1)
         fields[key.strip()] = value.strip().strip('"').strip("'")
@@ -31,16 +34,18 @@ def parse_frontmatter(text: str) -> dict[str, str]:
 
 
 def replace_frontmatter_field(text: str, key: str, value: str) -> str:
-    match = re.match(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     if not match:
         raise ConsolidationError("source is missing YAML frontmatter")
     block = match.group(1)
+    nl = "\r\n" if "\r\n" in block or text.startswith("---\r\n") else "\n"
     pattern = re.compile(rf"(?m)^{re.escape(key)}:.*(?:\n[ \t]+.*)*$")
     replacement = f"{key}: {value}"
     if pattern.search(block):
         block = pattern.sub(replacement, block, count=1)
     else:
-        block += f"\n{replacement}"
+        stripped = block.rstrip("\r\n")
+        block = (f"{stripped}{nl}" if stripped else "") + f"{replacement}{nl}"
     return text[: match.start(1)] + block + text[match.end(1) :]
 
 
@@ -52,13 +57,25 @@ def reject_symlink_components(vault_root: Path, relative: str) -> None:
             raise ConsolidationError(f"path contains a symlink component and escapes the current agent/canonical boundary: {relative}")
 
 
-def source_path(vault_root: Path, source: str, agent_id: str) -> tuple[str, Path]:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent_id):
-        raise ConsolidationError("agent_id must be a simple identifier")
+def _private_rel(vault_root: Path, agent_id: str, private_root: str | None = None) -> str:
+    root = vault_root.expanduser().resolve()
+    try:
+        resolved = resolve_private_root(root, agent_id, private_root)
+        return resolved.relative_to(root).as_posix().rstrip("/")
+    except ValueError as exc:
+        raise ConsolidationError(str(exc)) from exc
+
+
+def source_path(vault_root: Path, source: str, agent_id: str, private_root: str | None = None) -> tuple[str, Path]:
+    try:
+        agent_id = validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise ConsolidationError(str(exc)) from exc
     pure = PurePosixPath(source)
     if pure.is_absolute() or ".." in pure.parts:
         raise ConsolidationError("source must be a safe vault-relative path")
-    session_prefix = PurePosixPath(f"12-{agent_id}/session-drafts")
+    priv_rel = _private_rel(vault_root, agent_id, private_root)
+    session_prefix = PurePosixPath(priv_rel) / "session-drafts"
     drawer_prefix = PurePosixPath("wiki/drawers")
     if session_prefix in pure.parents:
         prefix = session_prefix
@@ -85,7 +102,7 @@ def render_drawer(source_rel: str, source_text: str, fields: dict[str, str], ste
         raise ConsolidationError("session draft requires session_date or created frontmatter")
     drawer_stem = stem.removeprefix("draft-")
     title = f"Drawer — {drawer_stem}"
-    body = source_text[source_text.find("---", 3) + 3 :].lstrip("\n") if source_text.startswith("---") else source_text
+    body = strip_frontmatter(source_text).lstrip("\n")
     return f"""---
 title: \"{title}\"
 type: drawer
@@ -147,10 +164,13 @@ def ensure_target_contained(vault_root: Path, target: str, allowed_prefix: str, 
 def wing_target(fields: dict[str, str], source_path_value: Path) -> str:
     target = fields.get("wing_target", "").strip()
     if not target:
-        slug = re.sub(r"[^a-z0-9가-힣]+", "-", fields.get("title", source_path_value.stem).casefold()).strip("-")
+        raw_title = fields.get("title", "") or source_path_value.stem
+        slug = re.sub(r"[\W_]+", "-", raw_title.casefold(), flags=re.UNICODE).strip("-")
+        if not slug:
+            slug = re.sub(r"[\W_]+", "-", source_path_value.stem.casefold(), flags=re.UNICODE).strip("-") or "drawer-wing"
         target = f"wiki/wings/{slug}.md"
     pure = PurePosixPath(target)
-    if pure.is_absolute() or ".." in pure.parts or pure.parts[:2] != ("wiki", "wings") or pure.suffix != ".md":
+    if pure.is_absolute() or ".." in pure.parts or pure.parts[:2] != ("wiki", "wings") or pure.suffix != ".md" or not pure.stem:
         raise ConsolidationError("wing_target must be a safe markdown path under wiki/wings")
     return pure.as_posix()
 
@@ -210,7 +230,7 @@ def render_decisions(old_text: str, items: list[tuple[str, int]], source_rel: st
     return replace_frontmatter_field(text, "updated", date) if text.startswith("---") else text
 
 
-def render_lesson(value: str, line_number: int, source_rel: str, agent_id: str, date: str) -> tuple[str, str]:
+def render_lesson(value: str, line_number: int, source_rel: str, agent_id: str, date: str, private_rel: str | None = None) -> tuple[str, str]:
     value = re.sub(r"^(?:lesson|correction|교훈|실수)\s*:\s*", "", value, flags=re.IGNORECASE)
     digest = hashlib.sha1(f"{source_rel}:{line_number}:{value}".encode("utf-8")).hexdigest()[:12]
     lesson_id = f"case-{digest}"
@@ -252,7 +272,8 @@ evidence:
 
 Status: draft. Human review is required before activation.
 """
-    return f"12-{agent_id}/lessons/{lesson_id}.md", text
+    root_rel = (private_rel or f"12-{agent_id}").rstrip("/")
+    return f"{root_rel}/lessons/{lesson_id}.md", text
 
 
 def verify_expected_targets(vault_root: Path, changes: list[promotion.ChangeSpec], expected_sha256: dict[str, str | None] | None) -> None:
@@ -292,7 +313,27 @@ def merged_wings_updated(source_text: str, fields: dict[str, str], target: str) 
     return json.dumps(existing, ensure_ascii=False)
 
 
-def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, path: Path, source_text: str, fields: dict[str, str], agent_id: str, expected_sha256: dict[str, str | None] | None = None) -> dict:
+def _existing_decision_index(old_decisions: str) -> tuple[set[str], set[str]]:
+    bodies: set[str] = set()
+    sources: set[str] = set()
+    for line in strip_frontmatter(old_decisions).splitlines():
+        if not line.strip().startswith("- "):
+            continue
+        status_m = re.search(r"\bStatus:\s*([A-Za-z_-]+)", line, flags=re.IGNORECASE)
+        if status_m and status_m.group(1).casefold() in {"superseded", "archived"}:
+            continue
+        src_m = re.search(r"\bSource:\s*([^\s.]+:\d+)", line, flags=re.IGNORECASE)
+        if src_m:
+            sources.add(src_m.group(1).casefold())
+        rest = re.sub(r"^\s*-\s*(?:\d{4}-\d{2}-\d{2}:\s*)?", "", line)
+        body = re.sub(r"(?:^|\.\s+|\s+)(?:Attribution|Status|Source|Superseded-by):.*$", "", rest).strip()
+        norm = " ".join(body.rstrip(".").casefold().split())
+        if norm:
+            bodies.add(norm)
+    return bodies, sources
+
+
+def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, path: Path, source_text: str, fields: dict[str, str], agent_id: str, expected_sha256: dict[str, str | None] | None = None, private_root: str | None = None) -> dict:
     if fields.get("compiled", "false").casefold() == "true":
         raise ConsolidationError("drawer is already compiled")
     if fields.get("agent_id") not in {"", agent_id}:
@@ -308,9 +349,9 @@ def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, pa
         if f"[[{path.stem}]]" in old_wing or source_rel in old_wing:
             raise ConsolidationError(f"duplicate wing promotion for {source_rel}: {target}")
         addition = render_wing(source_rel, source_text, fields, target)
-        addition_body = addition.split("---", 2)[2].lstrip("\n")
+        addition_body = strip_frontmatter(addition).lstrip("\n")
         wing_text = old_wing.rstrip("\n") + f"\n\n## Consolidated Session {date}\n\n" + addition_body
-        if old_wing.startswith("---"):
+        if FRONTMATTER_RE.match(old_wing):
             wing_text = replace_frontmatter_field(wing_text, "updated", date)
     else:
         wing_text = render_wing(source_rel, source_text, fields, target)
@@ -323,16 +364,17 @@ def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, pa
         decision_path = vault_root / "12-shared/memory_decisions.md"
         ensure_target_contained(vault_root, "12-shared/memory_decisions.md", "12-shared", "decision target")
         old_decisions = decision_path.read_text(encoding="utf-8") if decision_path.exists() else ""
-        normalized_decisions = " ".join(old_decisions.casefold().split())
+        existing_bodies, existing_sources = _existing_decision_index(old_decisions)
         for value, line_number in decisions:
             normalized_value = " ".join(value.rstrip(".").casefold().split())
-            source_reference = f"Source: {source_rel}:{line_number}.".casefold()
-            if normalized_value in normalized_decisions or source_reference in normalized_decisions:
+            source_reference = f"{source_rel}:{line_number}".casefold()
+            if normalized_value in existing_bodies or source_reference in existing_sources:
                 raise ConsolidationError(f"duplicate decision candidate from {source_rel}:{line_number}")
         changes.append(promotion.ChangeSpec("12-shared/memory_decisions.md", render_decisions(old_decisions, decisions, source_rel, agent_id, date), "add durable decision review candidates"))
+    priv_rel = _private_rel(vault_root, agent_id, private_root)
     for value, line_number in lessons:
-        lesson_path, lesson_text = render_lesson(value, line_number, source_rel, agent_id, date)
-        ensure_target_contained(vault_root, lesson_path, f"12-{agent_id}/lessons", "lesson target")
+        lesson_path, lesson_text = render_lesson(value, line_number, source_rel, agent_id, date, priv_rel)
+        ensure_target_contained(vault_root, lesson_path, f"{priv_rel}/lessons", "lesson target")
         if (vault_root / lesson_path).exists():
             raise ConsolidationError(f"duplicate lesson candidate: {lesson_path}")
         changes.append(promotion.ChangeSpec(lesson_path, lesson_text, "add an unapproved draft lesson candidate"))
@@ -340,6 +382,16 @@ def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, pa
     drawer_text = replace_frontmatter_field(drawer_text, "wings_updated", merged_wings_updated(source_text, fields, target))
     drawer_text = replace_frontmatter_field(drawer_text, "updated", date)
     changes.append(promotion.ChangeSpec(source_rel, drawer_text, "mark drawer compiled and record its wing"))
+    index_path = vault_root / "wiki/index.md"
+    log_path = vault_root / "wiki/log.md"
+    if index_path.is_file() and log_path.is_file():
+        wing_fm = parse_frontmatter(wing_text)
+        next_index = wiki_promote._update_index(index_path.read_text(encoding="utf-8"), [(target, "wings", wing_fm)], date)
+        changes.append(promotion.ChangeSpec("wiki/index.md", next_index, "update wiki index for compiled wing"))
+        wing_stem = PurePosixPath(target).stem
+        log_entry = "\n".join([f"## {date} — CONSOLIDATE | {wing_stem}", "", f"- Drawer: [[{path.stem}]]", f"- Wing: [[{wing_stem}]]", ""])
+        next_log = wiki_promote._insert_log_entry(log_path.read_text(encoding="utf-8"), log_entry)
+        changes.append(promotion.ChangeSpec("wiki/log.md", next_log, "record drawer consolidation in wiki log"))
     if not evidence:
         evidence = [evidence_for(source_rel, source_text, 1)]
     verify_expected_targets(vault_root, changes, expected_sha256)
@@ -355,7 +407,7 @@ def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, pa
     )
 
 
-def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str) -> None:
+def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str, *, check_all_agents: bool = False) -> None:
     proposals = runtime_root / "proposals"
     if not proposals.exists():
         return
@@ -364,14 +416,21 @@ def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str
             proposal = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ConsolidationError(f"cannot validate existing proposal {path.name}: {exc}") from exc
-        if proposal.get("kind") != "memory_consolidate" or proposal.get("agent_id") != agent_id:
+        if proposal.get("kind") != "memory_consolidate" or (not check_all_agents and proposal.get("agent_id") != agent_id):
             continue
         if source_rel not in {item.get("source_path") for item in proposal.get("evidence", [])}:
             continue
         records_path = runtime_root / "promotion-records" / f"{path.stem}.jsonl"
         status = proposal.get("status", "pending")
         if records_path.exists():
-            records = [json.loads(line) for line in records_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            records = []
+            for line in records_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
             if records:
                 status = records[-1].get("status", status)
         if status in {"pending", "approved"}:
@@ -385,13 +444,14 @@ def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str
             raise ConsolidationError(f"duplicate consolidation for {source_rel}: {path.stem} is {status}")
 
 
-def consolidate(*, vault_root: Path, runtime_root: Path, source: str, agent_id: str, expected_sha256: dict[str, str | None] | None = None) -> dict:
-    source_rel, path = source_path(vault_root, source, agent_id)
-    reject_duplicate_proposal(runtime_root, source_rel, agent_id)
+def consolidate(*, vault_root: Path, runtime_root: Path, source: str, agent_id: str, expected_sha256: dict[str, str | None] | None = None, private_root: str | None = None) -> dict:
+    source_rel, path = source_path(vault_root, source, agent_id, private_root)
     source_text = path.read_text(encoding="utf-8")
     fields = parse_frontmatter(source_text)
+    unowned_drawer = fields.get("type") == "drawer" and fields.get("agent_id", "") == ""
+    reject_duplicate_proposal(runtime_root, source_rel, agent_id, check_all_agents=unowned_drawer)
     if fields.get("type") == "drawer":
-        return consolidate_drawer(vault_root, runtime_root, source_rel, path, source_text, fields, agent_id, expected_sha256)
+        return consolidate_drawer(vault_root, runtime_root, source_rel, path, source_text, fields, agent_id, expected_sha256, private_root)
     if fields.get("type") != "session-draft":
         raise ConsolidationError("source must have type: session-draft or drawer")
     if fields.get("status") != "draft":
@@ -430,18 +490,25 @@ def consolidate(*, vault_root: Path, runtime_root: Path, source: str, agent_id: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Create an approval-gated memory consolidation proposal")
-    parser.add_argument("--vault", required=True, help="vault root")
-    parser.add_argument("--runtime", required=True, help="proposal runtime root")
-    parser.add_argument("--agent-id", required=True)
+    parser.add_argument("--vault", "--root", dest="vault", default=str(vault_root()), help="vault root")
+    parser.add_argument("--runtime", "--runtime-root", dest="runtime", default="", help="proposal runtime root")
+    parser.add_argument("--agent-id", "--agent", dest="agent_id", default=os.environ.get("OBSIDIAN_AGENT_ID", ""), help="agent identifier")
+    parser.add_argument("--private-root", help="optional relative private root override")
     parser.add_argument("--source", required=True, help="vault-relative session draft or drawer")
     parser.add_argument("--json", action="store_true", help="print the dry-run proposal as JSON")
     args = parser.parse_args(argv)
+    if not args.agent_id:
+        print("memory_consolidate: --agent-id (or OBSIDIAN_AGENT_ID) is required", file=sys.stderr)
+        return 2
+    vroot = Path(args.vault).expanduser().resolve()
+    rroot = Path(args.runtime).expanduser().resolve() if args.runtime else promotion.default_runtime_root(vroot)
     try:
         proposal = consolidate(
-            vault_root=Path(args.vault),
-            runtime_root=Path(args.runtime),
+            vault_root=vroot,
+            runtime_root=rroot,
             source=args.source,
             agent_id=args.agent_id,
+            private_root=args.private_root,
         )
     except (ConsolidationError, promotion.ProposalError, OSError, UnicodeError) as exc:
         print(f"memory_consolidate: {exc}", file=sys.stderr)

@@ -32,8 +32,8 @@ from _operator_utils import markdown_table, rel, vault_root
 DRAWERS = Path("wiki/drawers")
 
 
-def _proposal_index(runtime_root: Path, agent_id: str) -> dict[str, list[dict]]:
-    """source_path -> [{proposal_id, status}] for live memory_consolidate proposals."""
+def _proposal_index(runtime_root: Path, agent_id: str = "") -> dict[str, list[dict]]:
+    """source_path -> [{proposal_id, status, agent_id}] for live memory_consolidate proposals."""
     index: dict[str, list[dict]] = {}
     proposals = runtime_root / "proposals"
     if not proposals.is_dir():
@@ -46,8 +46,7 @@ def _proposal_index(runtime_root: Path, agent_id: str) -> dict[str, list[dict]]:
             continue
         if proposal.get("kind") != "memory_consolidate":
             continue
-        if agent_id and proposal.get("agent_id") != agent_id:
-            continue
+        prop_agent = str(proposal.get("agent_id") or "")
         status = promotion.proposal_status(runtime_root, path.stem)
         if status in {"pending", "approved"}:
             try:
@@ -59,7 +58,7 @@ def _proposal_index(runtime_root: Path, agent_id: str) -> dict[str, list[dict]]:
         for item in proposal.get("evidence", []):
             source = item.get("source_path")
             if source:
-                index.setdefault(source, []).append({"proposal_id": path.stem, "status": status})
+                index.setdefault(source, []).append({"proposal_id": path.stem, "status": status, "agent_id": prop_agent})
     return index
 
 
@@ -91,7 +90,12 @@ def list_candidates(vault_root: Path, runtime_root: Path, agent_id: str) -> dict
             target = ""
             issues.append({"drawer": source_rel, "issue": str(exc)})
         date = fields.get("session_date") or fields.get("created") or fields.get("updated") or ""
-        live = [p for p in index.get(source_rel, []) if p["status"] in {"pending", "approved"}]
+        matching_proposals = [
+            {"proposal_id": p["proposal_id"], "status": p["status"]}
+            for p in index.get(source_rel, [])
+            if owner == "" or not agent_id or p.get("agent_id") == agent_id
+        ]
+        live = [p for p in matching_proposals if p["status"] in {"pending", "approved"}]
         eligible = owner in {"", agent_id} and bool(target) and bool(date) and not live
         reason = ""
         if owner not in {"", agent_id}:
@@ -108,7 +112,7 @@ def list_candidates(vault_root: Path, runtime_root: Path, agent_id: str) -> dict
             "session_date": date,
             "wing_target": target,
             "wing_exists": bool(target) and (root / target).exists(),
-            "proposals": index.get(source_rel, []),
+            "proposals": matching_proposals,
             "eligible": eligible,
             "reason": reason,
         })
@@ -129,10 +133,11 @@ def propose(vault_root: Path, runtime_root: Path, source: str, agent_id: str) ->
     promotion.ensure_runtime_root(root, runtime_root)
     if not source.startswith(DRAWERS.as_posix() + "/"):
         raise memory_consolidate.ConsolidationError("compile_drawers only accepts sources under wiki/drawers/")
-    fields = memory_consolidate.parse_frontmatter((root / source).read_text(encoding="utf-8")) if (root / source).is_file() else {}
-    if fields and fields.get("type") != "drawer":
+    source_rel, resolved_source = memory_consolidate.source_path(root, source, agent_id)
+    fields = memory_consolidate.parse_frontmatter(resolved_source.read_text(encoding="utf-8"))
+    if not fields or fields.get("type") != "drawer":
         raise memory_consolidate.ConsolidationError("source is not type: drawer")
-    return memory_consolidate.consolidate(vault_root=root, runtime_root=runtime_root, source=source, agent_id=agent_id)
+    return memory_consolidate.consolidate(vault_root=root, runtime_root=runtime_root, source=source_rel, agent_id=agent_id)
 
 
 def render_md(report: dict) -> str:
@@ -162,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Review drawer-to-wing compile candidates")
     parser.add_argument("command", nargs="?", choices=["list", "propose"], default="list")
     parser.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
-    parser.add_argument("--runtime-root", type=Path)
+    parser.add_argument("--runtime-root", "--runtime", dest="runtime_root", type=Path)
     parser.add_argument("--agent-id", "--agent", dest="agent_id", default=os.environ.get("OBSIDIAN_AGENT_ID", ""))
     parser.add_argument("--source", help="vault-relative drawer path for propose")
     parser.add_argument("--json", action="store_true")

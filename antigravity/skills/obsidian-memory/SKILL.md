@@ -44,10 +44,10 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-promote`, `wiki-lin
 
 | Event | Action |
 |---|---|
-| SessionStart | Inject (as a system message) `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools |
+| SessionStart | Inject (as a system message) `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active `lessons` rules (`human_reviewed: true` or `auto_activated: true`) → repo-relevant sections of projects/repos/tools |
 | Stop (end of every turn) | Refresh a **draft** in `12-<agentId>/session-drafts/` from the transcript — user prompts, edited files, commands (not canonical; skipped for trivial sessions) |
 | PostToolUse(`run_command` = `git push`) → next PreInvocation | Inject a one-turn memory-update reminder |
-| PreToolUse(file write tools, `run_command`) | Force a confirmation prompt before touching another agent's private folder, `memory_decisions.md`, RAW originals or shared tool scripts |
+| PreToolUse(file write tools, `apply_patch`, `run_command`) | Force a confirmation prompt before touching another agent's private folder, direct edits of `memory_decisions.md`, RAW originals, `12-shared/locks/`, shared tool scripts, `wiki_promote_state.jsonl`, or `obsidian-memory.json` |
 
 ## Writing — use the CLI (handles format, date, attribution)
 
@@ -101,7 +101,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-promote`, `wiki-lin
 
 ## Session drafts
 
-Files in `session-drafts/` with `status: draft` are non-canonical. Review them with `the `session-summary` skill`, promote to canonical files, and mark the draft `status: reviewed`.
+Files in `session-drafts/` with `status: draft` are non-canonical. Review them with the `session-summary` skill, promote to canonical files, and mark the draft `status: reviewed`.
 
 ## References (upstream)
 

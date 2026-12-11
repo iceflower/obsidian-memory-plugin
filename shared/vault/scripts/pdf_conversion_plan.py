@@ -43,8 +43,8 @@ def page_count(pdfinfo: str | None, path: Path) -> int | None:
     if not pdfinfo:
         return None
     try:
-        done = subprocess.run([pdfinfo, str(path)], capture_output=True, text=True, timeout=15)
-    except (OSError, subprocess.TimeoutExpired):
+        done = subprocess.run([pdfinfo, str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
+    except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return None
     m = re.search(r"^Pages:\s+(\d+)", done.stdout, re.M)
     return int(m.group(1)) if m else None
@@ -57,7 +57,12 @@ def run(root: Path, pdftotext: str | None = None, pdfinfo: str | None = None, ha
     manifest = raw_intake.load_manifest(root)
     by_name: dict[str, dict] = {}
     for row in manifest.values():
-        by_name[row.get("source_filename", "")] = row
+        sname = row.get("source_filename", "")
+        if sname:
+            by_name[sname] = row
+        digest = row.get("sha256", "")
+        if digest and sname:
+            by_name[f"{digest}-{sname}"] = row
     files = _pdf_files(root)
     scanned: dict[str, dict] = {}
     if hash_files and files:

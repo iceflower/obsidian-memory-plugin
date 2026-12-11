@@ -12,6 +12,14 @@ const { argValue, core, out, readStdinJson } = require("./_runtime");
 
 const PATH_KEY = /^(path|targetfile|absolutepath|filepath|file_path|file|target|destination|destinationpath|source|sourcepath|notebookpath)$/i;
 
+function patchPaths(patch) {
+  const paths = [];
+  for (const m of String(patch || "").matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gm)) {
+    if (m[1]) paths.push(m[1].trim());
+  }
+  return paths;
+}
+
 function check(input) {
   const { loadSettings } = core("lib.js");
   const { decide } = core("guard.js");
@@ -26,12 +34,19 @@ function check(input) {
     const command = args.CommandLine || args.command || "";
     return decide({ tool_name: "Bash", tool_input: { command }, cwd: args.Cwd || workspace }, S);
   }
+  if (call.name === "apply_patch") {
+    const patchBody = args.patch || args.patchText || args.input || args.Patch || "";
+    for (const p of patchPaths(patchBody)) {
+      const reason = decide({ tool_name: "Write", tool_input: { file_path: p }, cwd: workspace }, S);
+      if (reason) return reason;
+    }
+  }
   for (const [k, v] of Object.entries(args)) {
     if (!PATH_KEY.test(k) || typeof v !== "string" || !v.trim()) continue;
     const reason = decide({ tool_name: "Write", tool_input: { file_path: v }, cwd: workspace }, S);
     if (reason) return reason;
   }
-  return null;
+  return decide({ tool_name: call.name || "Write", tool_input: args, cwd: workspace }, S);
 }
 
 let reason = null;

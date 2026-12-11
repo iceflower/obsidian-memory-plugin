@@ -21,18 +21,19 @@ import subprocess
 import sys
 from pathlib import Path
 
-from _operator_utils import load_json, vault_root
+from _operator_utils import load_json, resolve_private_root, vault_root
 
 # Mirrors claude/scripts/setup.js DIRS.
 SETUP_DIRS = [
     "wiki/summaries", "wiki/entities", "wiki/concepts", "wiki/synthesis", "wiki/domains",
+    "wiki/wings", "wiki/drawers",
     "raw-sources/converted", "raw-sources/provenance", "raw-sources/pdfs", "raw-sources/00 RAW INBOX",
     "raw-sources/quarantine", "templates", "12-shared/scripts", "12-shared/graph",
 ]
 REQUIRED_SCRIPTS = [
     "_operator_utils.py", "promotion.py", "raw_intake.py", "wiki_lint.py", "wiki_review.py", "wiki_reconcile.py",
-    "memory_recall.py", "memory_consolidate.py", "memory_activity.py", "multimodal_ingest.py",
-    "lesson_lint.py", "bridge_health.py", "operation_registry.py",
+    "wiki_promote.py", "memory_recall.py", "memory_consolidate.py", "memory_activity.py", "multimodal_ingest.py",
+    "lesson_lint.py", "bridge_health.py", "operation_registry.py", "memory_gates.py", "vault_lock.py", "auto_apply.py",
 ]
 REQUIRED_GRAPH = ["_graph_utils.py", "extract_vault.py", "suggest_wikilinks.py", "hybrid_retrieval.py"]
 PRIVATE_FILES = ["memory_active.md", "memory_corrections.md", "memory_improvements_backlog.md"]
@@ -51,6 +52,7 @@ def _runtime_default(root: Path) -> Path:
 
 def readiness_report(vault_root: Path, agent: str, runtime_root: Path | None = None) -> dict:
     root = vault_root.expanduser().resolve()
+    agent = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
     blockers: list[str] = []
     warnings: list[str] = []
     info: list[str] = []
@@ -80,25 +82,39 @@ def readiness_report(vault_root: Path, agent: str, runtime_root: Path | None = N
     if not agent:
         check("agent id", False, "blocker", "pass --agent or set OBSIDIAN_AGENT_ID")
     else:
-        private = os.environ.get("OBSIDIAN_PRIVATE_ROOT") if os.environ.get("OBSIDIAN_AGENT_ID") == agent else ""
-        private_root = root / (private or f"12-{agent}")
-        check("private root", private_root.is_dir(), "blocker", private_root.name)
-        missing_private = [f for f in PRIVATE_FILES if not (private_root / f).is_file()]
-        check("private memory files", not missing_private, "warn", "missing: " + ", ".join(missing_private) if missing_private else "ok")
-        routing_path = root / "12-shared/memory_routing.json"
         try:
-            routing = load_json(routing_path)
-        except (json.JSONDecodeError, OSError) as exc:
-            routing = {}
-            check("routing json", False, "blocker", f"invalid {routing_path.name}: {exc}")
-        check("routing registration", agent in (routing.get("agents") or {}), "warn", f"{agent} in 12-shared/memory_routing.json")
+            private_root = resolve_private_root(root, agent)
+        except ValueError as exc:
+            check("agent id", False, "blocker", str(exc))
+            private_root = None
+        routing_path = root / "12-shared/memory_routing.json"
+        agents_map: dict = {}
+        if routing_path.is_file():
+            try:
+                routing = json.loads(routing_path.read_text(encoding="utf-8"))
+                if not isinstance(routing, dict):
+                    check("routing json", False, "blocker", f"invalid {routing_path.name}: top-level must be an object")
+                elif routing.get("agents") is not None and not isinstance(routing.get("agents"), dict):
+                    check("routing json", False, "blocker", f"invalid {routing_path.name}: 'agents' must be an object")
+                else:
+                    agents_map = routing.get("agents") or {}
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                check("routing json", False, "blocker", f"invalid {routing_path.name}: {exc}")
+        if private_root is not None:
+            check("private root", private_root.is_dir(), "blocker", private_root.name)
+            missing_private = [f for f in PRIVATE_FILES if not (private_root / f).is_file()]
+            check("private memory files", not missing_private, "warn", "missing: " + ", ".join(missing_private) if missing_private else "ok")
+        check("routing registration", agent in agents_map, "warn", f"{agent} in 12-shared/memory_routing.json")
         check("decisions log", (root / "12-shared/memory_decisions.md").is_file(), "warn", "12-shared/memory_decisions.md")
 
     runtime = (runtime_root or _runtime_default(root)).expanduser().resolve()
     inside = runtime == root or root in runtime.parents
     check("runtime root outside vault", not inside, "blocker", str(runtime))
     if runtime.exists():
-        check("runtime root writable", os.access(runtime, os.W_OK), "blocker", str(runtime))
+        if not runtime.is_dir():
+            check("runtime root directory", False, "blocker", f"not a directory: {runtime}")
+        else:
+            check("runtime root writable", os.access(runtime, os.W_OK), "blocker", str(runtime))
     else:
         info.append(f"runtime root not created yet: {runtime} (created on first proposal)")
 

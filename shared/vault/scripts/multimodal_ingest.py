@@ -107,7 +107,9 @@ def _convert_docx(path: Path) -> str:
 
 def _run_external(command: list[str], label: str) -> str:
     try:
-        completed = subprocess.run(command, capture_output=True, text=True)
+        completed = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=60)
+    except subprocess.TimeoutExpired as exc:
+        raise ConversionError(f"{label} timed out after 60s") from exc
     except OSError as exc:
         raise ConversionError(f"{label} could not be executed: {exc}") from exc
     if completed.returncode != 0:
@@ -144,12 +146,19 @@ def _convert_source(
         with zipfile.ZipFile(path) as archive:
             root = ET.fromstring(archive.read("content.xml"))
         namespace = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}"
+        block_tags = {namespace + "h", namespace + "p"}
         paragraphs = []
-        for tag in (namespace + "h", namespace + "p"):
-            for paragraph in root.iter(tag):
-                text = "".join(paragraph.itertext()).strip()
+
+        def _walk_odt(node: ET.Element) -> None:
+            if node.tag in block_tags:
+                text = "".join(node.itertext()).strip()
                 if text:
                     paragraphs.append(text)
+                return
+            for child in node:
+                _walk_odt(child)
+
+        _walk_odt(root)
         return "\n\n".join(paragraphs), "odt-xml"
     return path.read_text(encoding="utf-8"), "text"
 
@@ -199,10 +208,16 @@ def ingest(
     manifest_target = _destination(vault, raw_intake.MANIFEST.as_posix())
     results = []
     manifest_rows = []
-    pending_writes: list[tuple[Path, bytes, Path, str]] = []
+    pending_writes: list[tuple[Path | None, bytes, Path, str]] = []
+    manifest_updates: list[tuple[str, str, str]] = []
     planned_names: dict[str, str] = {}
     planned_hashes: dict[str, dict[str, str]] = {}
     planned_converted: dict[str, str] = {}
+    planned_known_shas: set[str] = set()
+    existing_manifest = raw_intake.load_manifest(vault)
+    for row in existing_manifest.values():
+        if row.get("converted_path") and row.get("sha256"):
+            planned_converted.setdefault(row["converted_path"], row["sha256"])
     for source in sources:
         original = Path(source).expanduser().absolute()
         resolved = original.resolve(strict=True)
@@ -281,13 +296,60 @@ def ingest(
                 manifest_rows.append(row)
             continue
         existing = raw_intake.load_manifest(vault).get(scanned["source_id"], {})
+        known_conv_rel = existing.get("converted_path") or scanned["converted_path"]
+        known_conv_target = _destination(vault, known_conv_rel)
+        if not known_conv_target.is_file() and scanned["sha256"] not in planned_known_shas:
+            collision = planned_converted.get(known_conv_rel)
+            if collision is not None and collision != scanned["sha256"]:
+                raise ConflictError(f"converted path collision: {known_conv_rel}")
+            source_bytes = resolved.read_bytes()
+            if hashlib.sha256(source_bytes).hexdigest() != scanned["sha256"]:
+                raise ConflictError(f"source changed during ingest: {resolved.name}")
+            with tempfile.TemporaryDirectory(prefix="obsidian-ingest-") as staging:
+                staged = Path(staging) / resolved.name
+                staged.write_bytes(source_bytes)
+                body, converter = _convert_source(
+                    staged,
+                    pdftotext=pdftotext,
+                    tesseract=tesseract,
+                    audio_converter=audio_converter,
+                )
+            row = dict(existing)
+            row.setdefault("source_id", scanned["source_id"])
+            row.setdefault("source_filename", resolved.name)
+            row.setdefault("sha256", scanned["sha256"])
+            row.setdefault("size_bytes", scanned["size_bytes"])
+            row.setdefault("local_cache_path", existing.get("local_cache_path", raw_path))
+            row.update({
+                "source_type": SOURCE_TYPES[resolved.suffix.lower()],
+                "source_original_path": existing.get("source_original_path") or str(original),
+                "source_collected_at": _now(),
+                "source_converter": converter,
+                "converted_path": known_conv_rel,
+            })
+            converted = _converted_markdown(row, body)
+            public = dict(row)
+            public.update({
+                "status": "known",
+                "source_sha256": scanned["sha256"],
+                "raw_path": row["local_cache_path"],
+                "converted_path": known_conv_rel,
+                "conversion_preview": converted,
+            })
+            results.append(public)
+            planned_converted[known_conv_rel] = scanned["sha256"]
+            planned_known_shas.add(scanned["sha256"])
+            if apply:
+                pending_writes.append((None, source_bytes, known_conv_target, converted))
+                manifest_updates.append((scanned["sha256"], known_conv_rel, row.get("wiki_summary_path") or scanned["wiki_summary_path"]))
+            continue
         public = {key: value for key, value in scanned.items() if key != "status"}
         public.update({
             "status": "known",
             "source_type": SOURCE_TYPES[resolved.suffix.lower()],
             "source_sha256": scanned["sha256"],
             "raw_path": existing.get("local_cache_path", raw_path),
-            "converted_path": existing.get("converted_path", scanned["converted_path"]),
+            "converted_path": known_conv_rel,
             "conversion_preview": "",
         })
         results.append(public)
@@ -297,17 +359,21 @@ def ingest(
         manifest_before = manifest_path.read_bytes() if manifest_path.exists() else None
         try:
             for raw_target, source_bytes, converted_target, converted in pending_writes:
-                raw_target.parent.mkdir(parents=True, exist_ok=True)
-                handle = raw_target.open("xb")
-                created.append(raw_target)
-                with handle:
-                    handle.write(source_bytes)
+                if raw_target is not None:
+                    raw_target.parent.mkdir(parents=True, exist_ok=True)
+                    handle = raw_target.open("xb")
+                    created.append(raw_target)
+                    with handle:
+                        handle.write(source_bytes)
                 converted_target.parent.mkdir(parents=True, exist_ok=True)
                 converted_handle = converted_target.open("x", encoding="utf-8")
                 created.append(converted_target)
                 with converted_handle:
                     converted_handle.write(converted)
-            raw_intake.append_rows(vault, manifest_rows)
+            if manifest_rows:
+                raw_intake.append_rows(vault, manifest_rows)
+            for sha, conv_rel, sum_rel in manifest_updates:
+                raw_intake.record(vault, sha, conv_rel, sum_rel, None)
         except Exception:
             for path in reversed(created):
                 path.unlink(missing_ok=True)
@@ -316,7 +382,7 @@ def ingest(
             else:
                 manifest_path.write_bytes(manifest_before)
             raise
-    return {"mode": "apply" if apply else "dry-run", "results": results, "applied": len(manifest_rows)}
+    return {"mode": "apply" if apply else "dry-run", "results": results, "applied": len(manifest_rows) + len(manifest_updates)}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

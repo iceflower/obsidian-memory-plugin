@@ -20,37 +20,41 @@ function assetsDir() {
   return candidates.find((p) => p && fs.existsSync(path.join(p, "wiki", "AGENTS.md"))) || "";
 }
 
-const DIRS = [
-  "wiki/summaries",
-  "wiki/entities",
-  "wiki/concepts",
-  "wiki/synthesis",
-  "wiki/domains",
-  "wiki/wings",
-  "wiki/drawers",
-  "raw-sources/converted",
-  "raw-sources/provenance",
-  "raw-sources/pdfs",
-  "raw-sources/00 RAW INBOX",
-  "raw-sources/quarantine",
-  "templates",
-  "12-shared/scripts",
-  "12-shared/graph",
-];
+function setupDirs(S) {
+  const shared = S.sharedName || "12-shared";
+  return [
+    "wiki/summaries",
+    "wiki/entities",
+    "wiki/concepts",
+    "wiki/synthesis",
+    "wiki/domains",
+    "wiki/wings",
+    "wiki/drawers",
+    "raw-sources/converted",
+    "raw-sources/provenance",
+    "raw-sources/pdfs",
+    "raw-sources/00 RAW INBOX",
+    "raw-sources/quarantine",
+    "templates",
+    `${shared}/scripts`,
+    `${shared}/graph`,
+  ];
+}
 
 function plan(S, assets) {
+  const shared = S.sharedName || "12-shared";
   const items = []; // { src, dest, kind: note|tool|state, render }
   const add = (src, dest, kind, render = false) => items.push({ src: path.join(assets, src), dest: path.join(S.vaultPath, dest), kind, render });
   add("wiki/AGENTS.md", "wiki/AGENTS.md", "note", true);
   add("wiki/index.md", "wiki/index.md", "note", true);
   add("wiki/log.md", "wiki/log.md", "note", true);
   for (const f of fs.readdirSync(path.join(assets, "templates"))) if (f.endsWith(".md")) add(`templates/${f}`, `templates/${f}`, "note");
-  for (const f of fs.readdirSync(path.join(assets, "scripts"))) if (f.endsWith(".py")) add(`scripts/${f}`, `12-shared/scripts/${f}`, "tool");
+  for (const f of fs.readdirSync(path.join(assets, "scripts"))) if (f.endsWith(".py")) add(`scripts/${f}`, `${shared}/scripts/${f}`, "tool");
   for (const f of fs.readdirSync(path.join(assets, "graph"))) {
-    if (f.endsWith(".py") || f === "requirements.txt") add(`graph/${f}`, `12-shared/graph/${f}`, "tool");
+    if (f.endsWith(".py") || f === "requirements.txt") add(`graph/${f}`, `${shared}/graph/${f}`, "tool");
   }
-  add("graph/review-state.jsonl", "12-shared/graph/review-state.jsonl", "state");
-  add("memory_routing.json", "12-shared/memory_routing.json", "note");
+  add("graph/review-state.jsonl", `${shared}/graph/review-state.jsonl`, "state");
+  add("memory_routing.json", `${shared}/memory_routing.json`, "note");
   add("gitignore", ".gitignore", "note");
   return items;
 }
@@ -89,7 +93,7 @@ function runSetup(S, { apply = false, updateTools = false } = {}) {
   if (!assets) throw new Error("vault assets not found (expected <plugin>/assets/vault; set OBSIDIAN_ASSETS_DIR to override)");
   const rel = (p) => path.relative(S.vaultPath, p);
   const lines = [];
-  for (const d of DIRS) {
+  for (const d of setupDirs(S)) {
     const full = path.join(S.vaultPath, d);
     if (!fs.existsSync(full)) {
       lines.push(`mkdir   ${d}/`);

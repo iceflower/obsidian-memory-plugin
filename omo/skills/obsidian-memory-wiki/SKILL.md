@@ -57,7 +57,7 @@ Use the `obsidian-memory-wiki-promote` skill (`$obsidian-memory-wiki-promote`) o
 
 ## Safety rules
 
-- Never overwrite RAW files (`raw-sources/pdfs`, `00 RAW INBOX`) — the guard hook blocks it.
+- Never overwrite RAW files (`raw-sources/pdfs`, `00 RAW INBOX`) — the guard hook asks for confirmation (or blocks in headless mode).
 - Synthesis pages and bulk changes only after user approval.
 - Do not create a wiki in any other vault or notes folder. Use only the configured vault.
 - Details: `../obsidian-memory/references/wiki-schema.md`, `graphify.md`, `setup.md`.

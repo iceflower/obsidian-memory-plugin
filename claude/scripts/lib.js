@@ -116,6 +116,40 @@ function readSafe(filePath, maxChars = Infinity) {
   }
 }
 
+function readExisting(filePath) {
+  if (!filePath) return "";
+  try {
+    return fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
+  } catch (err) {
+    if (err && err.code === "ENOENT") return "";
+    throw err;
+  }
+}
+
+function writeAtomic(filePath, content) {
+  let mode;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) throw new Error(`refusing atomic write to symlink: ${filePath}`);
+    mode = st.mode;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.${path.basename(filePath)}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+  try {
+    fs.writeFileSync(tmp, content, "utf8");
+    if (mode !== undefined) fs.chmodSync(tmp, mode);
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
 // Priority: env (OBSIDIAN_*) > plugin userConfig (CLAUDE_PLUGIN_OPTION_*) > config file > defaults.
 // Every machine-specific value lives here, never in skills/docs.
 function loadSettings() {
@@ -181,6 +215,7 @@ function toolEnv(S) {
     ...process.env,
     OBSIDIAN_AGENT_ID: S.agentId,
     OBSIDIAN_PRIVATE_ROOT: S.privateName,
+    OBSIDIAN_SHARED_ROOT: S.sharedName || "12-shared",
     OBSIDIAN_DEVICE_ID: S.deviceId,
     OBSIDIAN_AUTO_APPLY: JSON.stringify(S.autoApply || {}),
     PYTHONDONTWRITEBYTECODE: "1",
@@ -229,10 +264,21 @@ function isInside(target, dir) {
 }
 
 function ensureFile(filePath, initial) {
-  if (fs.existsSync(filePath)) return false;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) throw new Error(`refusing to initialize symlink: ${filePath}`);
+    return false;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, initial, "utf8");
-  return true;
+  try {
+    fs.writeFileSync(filePath, initial, { encoding: "utf8", flag: "wx" });
+    return true;
+  } catch (err) {
+    if (err && err.code === "EEXIST") return false;
+    throw err;
+  }
 }
 
 module.exports = {
@@ -247,10 +293,12 @@ module.exports = {
   isInside,
   loadSettings,
   parseJson,
+  readExisting,
   readSafe,
   readStdin,
   repoInfo,
   runtimeRoot,
   shortHash,
   today,
+  writeAtomic,
 };

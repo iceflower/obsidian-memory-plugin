@@ -1,14 +1,49 @@
 # obsidian-memory: RAW binaries stay local (see wiki/AGENTS.md)
-raw-sources/pdfs/**/*.pdf
+raw-sources/pdfs/**
 raw-sources/00 RAW INBOX/**/*.pdf
 raw-sources/00 RAW INBOX/**/*.docx
+raw-sources/00 RAW INBOX/**/*.doc
+raw-sources/00 RAW INBOX/**/*.odt
 raw-sources/00 RAW INBOX/**/*.zip
+raw-sources/00 RAW INBOX/**/*.epub
+raw-sources/00 RAW INBOX/**/*.mobi
+raw-sources/00 RAW INBOX/**/*.pptx
+raw-sources/00 RAW INBOX/**/*.ppt
+raw-sources/00 RAW INBOX/**/*.xlsx
+raw-sources/00 RAW INBOX/**/*.xls
+raw-sources/00 RAW INBOX/**/*.mp4
+raw-sources/00 RAW INBOX/**/*.mov
+raw-sources/00 RAW INBOX/**/*.mkv
+raw-sources/00 RAW INBOX/**/*.webm
+raw-sources/00 RAW INBOX/**/*.mp3
+raw-sources/00 RAW INBOX/**/*.wav
+raw-sources/00 RAW INBOX/**/*.m4a
+raw-sources/00 RAW INBOX/**/*.flac
+raw-sources/00 RAW INBOX/**/*.ogg
+raw-sources/00 RAW INBOX/**/*.aac
+raw-sources/00 RAW INBOX/**/*.png
+raw-sources/00 RAW INBOX/**/*.jpg
+raw-sources/00 RAW INBOX/**/*.jpeg
+raw-sources/00 RAW INBOX/**/*.gif
+raw-sources/00 RAW INBOX/**/*.tif
+raw-sources/00 RAW INBOX/**/*.tiff
+raw-sources/00 RAW INBOX/**/*.bmp
+raw-sources/00 RAW INBOX/**/*.webp
+raw-sources/00 RAW INBOX/**/*.heic
+raw-sources/00 RAW INBOX/**/*.7z
+raw-sources/00 RAW INBOX/**/*.rar
+raw-sources/00 RAW INBOX/**/*.tar
+raw-sources/00 RAW INBOX/**/*.gz
+raw-sources/00 RAW INBOX/**/*.tgz
 raw-sources/quarantine/**
 
-# derived / local operator output
+# derived / local operator / temp artifacts
 12-shared/graph/graphify-out/**
 output/memory-operator/**
 **/__pycache__/
+**/*.pyc
+**/*.tmp
+**/*.lock
 .DS_Store
 .obsidian/workspace*.json
 

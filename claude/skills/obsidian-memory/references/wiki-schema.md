@@ -29,12 +29,12 @@ Every wiki page:
 ```yaml
 ---
 title: "Page Title"
-type: summary | entity | concept | synthesis | domain
+type: summary | entity | concept | synthesis | domain | wing | drawer
 created: YYYY-MM-DD
 updated: YYYY-MM-DDTHH:MM
 domain:
   - ai
-status: active | draft | stale
+status: active | draft | stale | locked
 confidence: high | medium | low
 tags:
   - wiki
@@ -64,14 +64,14 @@ Converted markdown in `raw-sources/converted/` should also carry source fields:
 ```yaml
 ---
 title: "Converted Source Title"
-type: converted-source
+type: "converted"
 source_id: "sha256:<hash>"
 source_sha256: "<hash>"
 source_size_bytes: 12345
 source_local_cache: "raw-sources/pdfs/source.pdf"
 source_availability: local_<deviceId> | missing | optional_external
 source_archive_status: local_verified | local_missing | blocked_zero_byte | optional_external_uploaded
-converted_at: YYYY-MM-DDTHH:MM
+source_collected_at: YYYY-MM-DDTHH:MM
 ---
 ```
 
@@ -124,7 +124,8 @@ Structural tags:
 - `wiki/entity`
 - `wiki/concept`
 - `wiki/synthesis`
-- `wiki/domain`
+- `wiki/wing`
+- `wiki/drawer`
 
 Domain tags are user-defined:
 
@@ -230,8 +231,6 @@ After LINT, log findings if they are useful for future operators.
 ## `index.md` Structure
 
 ```markdown
-# Wiki Index
-
 ## Domains
 
 | File | Description | Pages |
@@ -261,6 +260,18 @@ After LINT, log findings if they are useful for future operators.
 | File | Theme | Domain | Date |
 |------|-------|--------|------|
 | [[synthesis-topic]] | Topic | ai | YYYY-MM-DD |
+
+## Wings (MemPalace)
+
+| File | Scope | Domain | Date |
+|------|-------|--------|------|
+| [[example-service]] | Service / project context | infra | YYYY-MM-DD |
+
+## Drawers (Session Logs)
+
+| File | Agent | Compiled | Date |
+|------|-------|----------|------|
+| [[drawer-YYYY-MM-DD-example]] | agentId | true | YYYY-MM-DD |
 ```
 
 ---
@@ -270,8 +281,6 @@ After LINT, log findings if they are useful for future operators.
 Newest entries first.
 
 ```markdown
-# Wiki Log
-
 ## YYYY-MM-DDTHH:MM — INGEST | Source Name
 
 - Source: description

@@ -27,6 +27,7 @@ from _graph_utils import (
     god_nodes,
     node_link_data,
     score_communities,
+    strip_code,
     suggest_questions,
     surprising_connections,
     validate_extraction,
@@ -43,11 +44,11 @@ OUT = Path(os.environ.get("GRAPHIFY_OUT", GRAPH_DIR / "graphify-out")).resolve()
 OUT.mkdir(parents=True, exist_ok=True)
 REVIEW_STATE = Path(os.environ.get("GRAPHIFY_REVIEW_STATE", GRAPH_DIR / "review-state.jsonl")).resolve()
 
-WIKILINK_RE = re.compile(r"\[\[([^\]\|#]+)(?:#[^\]\|]+)?(?:\|[^\]]+)?\]\]")
+WIKILINK_RE = re.compile(r"\[\[([^\]\|#\\]+)(?:#[^\]\|\\]+)?(?:\\?\|[^\]]+)?\]\]")
 H1_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
 TAG_RE = re.compile(r"(?:^|\s)#([^\W\d_][\w/-]+)", re.IGNORECASE)
-FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*", re.DOTALL)
-EVIDENCE_LINK_RE = re.compile(r"(?:←\s*)?\[\[([^\]\|#]+)(?:#[^\]\|]+)?(?:\|[^\]]+)?\]\]")
+FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(|.*?\r?\n)---(?=[ \t]*(?:\r?\n|\Z))", re.DOTALL)
+EVIDENCE_LINK_RE = re.compile(r"(?:←\s*)?\[\[([^\]\|#\\]+)(?:#[^\]\|\\]+)?(?:\\?\|[^\]]+)?\]\]")
 
 FOLDER_TYPE = {
     "entities": "document",
@@ -84,21 +85,55 @@ def slugify(name: str) -> str:
     return re.sub(r"[\W_]+", "-", name.lower()).strip("-")
 
 
+def _is_safe_vault_md(path: Path, root: Path, vault_resolved: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    resolved = path.resolve()
+    if resolved != vault_resolved and vault_resolved not in resolved.parents:
+        return False
+    try:
+        vrel = resolved.relative_to(vault_resolved).parts
+    except ValueError:
+        return False
+    if len(vrel) >= 2 and vrel[0] == "raw-sources" and vrel[1] == "quarantine":
+        return False
+    return True
+
+
 def collect_md(roots: list[Path]) -> list[Path]:
     files = []
+    vault_res = VAULT.resolve()
     for root in roots:
-        if not root.exists():
+        if not root.exists() or root.is_symlink():
             continue
         for f in sorted(root.rglob("*.md")):
             if f.name in SKIP_FILES:
+                continue
+            if not _is_safe_vault_md(f, root, vault_res):
                 continue
             files.append(f)
     return files
 
 
-def label_of(f: Path, text: str) -> str:
-    m = H1_RE.search(text)
+def label_of(f: Path, text: str, fm: dict[str, str] | None = None) -> str:
+    if fm and fm.get("title"):
+        return fm["title"].strip()
+    fm_match = FRONTMATTER_RE.match(text)
+    body = text[fm_match.end():] if fm_match else text
+    m = H1_RE.search(strip_code(body))
     return m.group(1).strip() if m else f.stem
+
+
+EMPTY_YAML_SCALARS = {"[]", "null", "~", "none"}
 
 
 def parse_frontmatter(text: str) -> dict[str, str]:
@@ -107,10 +142,13 @@ def parse_frontmatter(text: str) -> dict[str, str]:
         return {}
     values: dict[str, str] = {}
     for raw_line in match.group(1).splitlines():
-        if ":" not in raw_line or raw_line.startswith(" "):
+        if ":" not in raw_line or raw_line.startswith((" ", "\t", "-")):
             continue
         key, value = raw_line.split(":", 1)
-        values[key.strip()] = value.strip().strip('"').strip("'")
+        cleaned = value.strip().strip('"').strip("'")
+        if cleaned.lower() in EMPTY_YAML_SCALARS:
+            cleaned = ""
+        values[key.strip()] = cleaned
     return values
 
 
@@ -204,10 +242,15 @@ for f in files:
     fm = parse_frontmatter(text)
     total_words += len(text.split())
     folder = f.parent.name
-    node_id = slugify(f.stem)
-    lbl = label_of(f, text)
-    ftype = FOLDER_TYPE.get(folder, "document")
     source_path = rel(f)
+    base_id = slugify(f.stem) or slugify(source_path) or stable_id("n", source_path)
+    if base_id not in nodes:
+        node_id = base_id
+    else:
+        rel_id = slugify(str(f.relative_to(VAULT).with_suffix("")))
+        node_id = rel_id if rel_id and rel_id not in nodes else f"{base_id}-{stable_id('c', source_path, length=6)}"
+    lbl = label_of(f, text, fm)
+    ftype = FOLDER_TYPE.get(folder, "document")
     node = {
         "id": node_id,
         "label": lbl,
@@ -229,6 +272,8 @@ for f in files:
             fm.get("source")
             or fm.get("source_file")
             or "## Source Evidence" in text
+            or "## Used Evidence" in text
+            or "## Sources" in text
             or "## Evidence" in text
             or "← [[" in text
             or "raw-sources/" in text
@@ -236,24 +281,17 @@ for f in files:
         ),
     }
     nodes[node_id] = node
-    stem_to_id[f.stem.lower()] = node_id
+    stem_to_id.setdefault(f.stem.lower(), node_id)
     stem_to_id[str(f.relative_to(VAULT).with_suffix("")).replace("\\", "/").lower()] = node_id
-    stem_to_id[lbl.lower()] = node_id
+    stem_to_id.setdefault(lbl.lower(), node_id)
     id_to_text[node_id] = text
 
 edges: list[dict] = []
 tag_to_nodes: dict[str, set] = {}
 
-CODE_FENCE_RE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
-INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 HEX_COLOR_RE = re.compile(r"^[0-9a-f]{3}(?:[0-9a-f]{3})?$")
 # 너무 많은 페이지가 공유하는 태그는 관계가 아니라 분류다 — 모든 쌍을 잇지 않는다
 MAX_TAG_NODES = int(os.environ.get("GRAPHIFY_MAX_TAG_NODES", "25"))
-
-
-def strip_code(text: str) -> str:
-    """코드 블록·인라인 코드 안의 `[[…]]`, `#include` 같은 문자열은 링크·태그가 아니다."""
-    return INLINE_CODE_RE.sub(" ", CODE_FENCE_RE.sub(" ", text))
 
 
 for node_id, raw_text in id_to_text.items():
@@ -317,11 +355,15 @@ for tag, ids in tag_to_nodes.items():
 for node_id, node in list(nodes.items()):
     supersedes = node.get("supersedes", "")
     if supersedes:
-        target_name = supersedes.strip("[]")
-        target_id = stem_to_id.get(target_name.lower()) or slugify(target_name)
-        if target_id not in nodes:
-            ensure_derived_node(target_id, target_name, "missing", node.get("source_file", ""))
-        edges.append(make_edge(node_id, target_id, "supersedes", "EXTRACTED", node.get("source_file", ""), review_state))
+        target_name = re.split(r"\\?\|", supersedes.strip().strip("[]"), maxsplit=1)[0].split("#", 1)[0].strip()
+        if not target_name or target_name.lower() in EMPTY_YAML_SCALARS:
+            target_id = ""
+        else:
+            target_id = stem_to_id.get(target_name.lower()) or slugify(target_name)
+        if target_id:
+            if target_id not in nodes:
+                ensure_derived_node(target_id, target_name, "missing", node.get("source_file", ""))
+            edges.append(make_edge(node_id, target_id, "supersedes", "EXTRACTED", node.get("source_file", ""), review_state))
 
     valid_from = node.get("valid_from", "")
     valid_to = node.get("valid_to", "")

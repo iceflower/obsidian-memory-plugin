@@ -12,7 +12,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, rel, vault_root
+from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, _safe_private_rel, rel, strip_markdown_code, validate_agent_id, vault_root
 
 
 CORE_FOLDERS = {"entities", "concepts", "synthesis"}
@@ -59,8 +59,9 @@ MEMORY_ONLY_RE = re.compile(
     re.IGNORECASE,
 )
 PROJECT_SIGNAL_RE = re.compile(
-    r"(?:\bupsight\b|\bk3s\b|\bpinpoint\b|\brustfs\b|\bkafka\b|\bprometheus\b|\bomniroute\b|\bdario\b|\btailscale\b|"
-    r"\bfdc-\d+\b|\binf-\d+\b|\bpr\s*#\d+\b|사내|클러스터|인프라|배포|운영\s*환경|보류\s*결정|변경한다)",
+    r"(?:\bk8s\b|\bkubernetes\b|\bk3s\b|\bkafka\b|\bprometheus\b|\btailscale\b|\bterraform\b|\bhelm\b|\bnginx\b|"
+    r"\bdeploy(?:ed|ment)?\b|\bstaging\b|\bproduction\b|\bcluster\b|\bpr\s*#\d+\b|"
+    r"사내|클러스터|인프라|배포|운영\s*환경|보류\s*결정|변경한다)",
     re.IGNORECASE,
 )
 CORE_SIGNAL_RE = re.compile(
@@ -93,16 +94,18 @@ def parse_frontmatter(text: str) -> dict[str, str]:
 
 
 def replace_frontmatter_field(text: str, key: str, value: str) -> str:
-    match = re.match(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     if not match:
         raise promotion.ProposalError("frontmatter is missing")
     block = match.group(1)
+    nl = "\r\n" if "\r\n" in block or text.startswith("---\r\n") else "\n"
     pattern = re.compile(rf"(?m)^{re.escape(key)}:[ \t]*.*$")
     replacement = f"{key}: {value}"
     if pattern.search(block):
         block = pattern.sub(replacement, block, count=1)
     else:
-        block = block.rstrip("\n") + f"\n{replacement}"
+        stripped = block.rstrip("\r\n")
+        block = (f"{stripped}{nl}" if stripped else "") + f"{replacement}{nl}"
     return text[: match.start(1)] + block + text[match.end(1) :]
 
 
@@ -115,9 +118,10 @@ def _reject_symlink_components(vault_root: Path, relative: str, label: str) -> N
 
 
 def _validate_agent_id(agent_id: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent_id or ""):
-        raise promotion.ProposalError("agent_id must be a simple identifier")
-    return agent_id
+    try:
+        return validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise promotion.ProposalError(str(exc)) from exc
 
 
 def _load_state(vault_root: Path) -> dict[str, dict]:
@@ -233,14 +237,10 @@ def matching_wiki_targets(wiki_index: list[tuple[str, str, str]], text: str) -> 
 
 
 def _validate_private_rel(private_rel: str) -> str:
-    pure = PurePosixPath(str(private_rel or "").strip())
-    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
-        raise promotion.ProposalError(f"unsafe private_root path: {private_rel}")
-    norm = pure.as_posix().rstrip("/")
-    top = pure.parts[0]
-    if not norm or top in {"12-shared", "wiki", "raw-sources", "templates"}:
-        raise promotion.ProposalError(f"private_root cannot point inside canonical folder: {private_rel}")
-    return norm
+    try:
+        return _safe_private_rel(private_rel)
+    except ValueError as exc:
+        raise promotion.ProposalError(str(exc)) from exc
 
 
 def _routing_private_roots(vault_root: Path) -> dict[str, str]:
@@ -269,16 +269,21 @@ def _routing_private_roots(vault_root: Path) -> dict[str, str]:
 
 
 def _resolve_private_rel(vault_root: Path, agent_id: str, private_root: str | None = None) -> str:
+    explicit_aid = _validate_agent_id(agent_id) if (agent_id or "").strip() else ""
     if private_root is not None and private_root.strip():
         return _validate_private_rel(private_root)
     env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
     env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
-    if env_priv and (not env_agent or env_agent == agent_id):
+    if env_priv and (not explicit_aid or (env_agent and env_agent == explicit_aid)):
         return _validate_private_rel(env_priv)
-    routed = _routing_private_roots(vault_root).get(agent_id)
+    aid = explicit_aid or env_agent
+    if not aid:
+        raise promotion.ProposalError("agent_id is required")
+    aid = _validate_agent_id(aid)
+    routed = _routing_private_roots(vault_root).get(aid)
     if routed:
         return routed
-    return f"12-{agent_id}"
+    return _validate_private_rel(f"12-{aid}")
 
 
 def _is_private_evidence_path(vault_root: Path, path_rel: str, own_private_rel: str) -> bool:
@@ -676,11 +681,7 @@ def discover_candidates(
 
 
 def _bump_updated(text: str, today: str) -> str:
-    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
-        return re.sub(r"^updated:\s*.*$", f"updated: {today}", text, count=1, flags=re.MULTILINE)
-    if not text.startswith("---\n"):
-        raise promotion.ProposalError("target frontmatter is missing")
-    return text.replace("---\n", f"---\nupdated: {today}\n", 1)
+    return replace_frontmatter_field(text, "updated", today)
 
 
 def _validate_target_page(vault_root: Path, relative: str, text: str) -> tuple[str, str, dict[str, str]]:
@@ -702,12 +703,17 @@ def _validate_target_page(vault_root: Path, relative: str, text: str) -> tuple[s
 
 
 def _linked_stems(text: str) -> set[str]:
-    cleaned = re.sub(r"```[\s\S]*?```|`[^`\n]*`", " ", text)
+    cleaned = strip_markdown_code(text)
     out: set[str] = set()
     for target in WIKILINK_RE.findall(cleaned):
         t = target.strip()
-        if t:
-            out.add(PurePosixPath(t).stem.casefold())
+        if not t:
+            continue
+        name = PurePosixPath(t).name
+        if name.casefold().endswith(".md"):
+            name = name[:-3]
+        if name:
+            out.add(name.casefold())
     return out
 
 
@@ -718,24 +724,29 @@ def _added_text(old_text: str, new_text: str) -> str:
     return "\n".join(line for line in new_text.splitlines() if line not in old_lines)
 
 
+def _esc_cell(value: str) -> str:
+    cleaned = " ".join(str(value or "").splitlines()).replace("|", "\\|").strip()
+    return cleaned or "-"
+
+
 def _default_index_row(folder: str, stem: str, fm: dict[str, str], today: str) -> str:
     domain = fm.get("domain", "")
     if domain in {"[]", ""}:
         domain = "-"
     if folder == "entities":
-        etype = fm.get("entity_type", "") or "tool"
-        return f"| [[{stem}]] | {etype} | {domain} | {today} |"
+        etype = _esc_cell(fm.get("entity_type", "") or "tool")
+        return f"| [[{stem}]] | {etype} | {_esc_cell(domain)} | {today} |"
     if folder == "concepts":
-        return f"| [[{stem}]] | {domain} | {today} |"
+        return f"| [[{stem}]] | {_esc_cell(domain)} | {today} |"
     if folder == "synthesis":
-        theme = fm.get("title", "") or stem
-        return f"| [[{stem}]] | {theme} | {domain} | {today} |"
+        theme = _esc_cell(fm.get("title", "") or stem)
+        return f"| [[{stem}]] | {theme} | {_esc_cell(domain)} | {today} |"
     wing_type = fm.get("wing_type", "project").casefold()
     if wing_type == "person":
-        rel_val = fm.get("relationship", "") or "-"
-        return f"| [[{stem}]] | {rel_val} | {domain} | {today} |"
-    client = fm.get("client", "") or "-"
-    status = fm.get("status", "active") or "active"
+        rel_val = _esc_cell(fm.get("relationship", "") or "-")
+        return f"| [[{stem}]] | {rel_val} | {_esc_cell(domain)} | {today} |"
+    client = _esc_cell(fm.get("client", "") or "-")
+    status = _esc_cell(fm.get("status", "active") or "active")
     return f"| [[{stem}]] | {client} | {status} | {today} |"
 
 
@@ -743,7 +754,9 @@ def _insert_row_in_section(index_text: str, heading: str, row: str, fallback_hea
     lines = index_text.splitlines()
     start = next((i for i, ln in enumerate(lines) if ln.strip().casefold() == heading.casefold()), -1)
     if start == -1:
-        insert_at = next((i for i, ln in enumerate(lines) if ln.strip() == "---" and i > 10), len(lines))
+        fm_match = FRONTMATTER_RE.match(index_text)
+        body_start = len(index_text[: fm_match.end()].splitlines()) if fm_match else 0
+        insert_at = next((i for i, ln in enumerate(lines) if i >= body_start and ln.strip() == "---"), len(lines))
         block = ["", heading, "", *fallback_header, row, ""]
         next_lines = [*lines[:insert_at], *block, *lines[insert_at:]]
         return "\n".join(next_lines).rstrip("\n") + "\n"
@@ -764,9 +777,7 @@ def _insert_row_in_section(index_text: str, heading: str, row: str, fallback_hea
 
 
 def _update_index(index_text: str, targets: list[tuple[str, str, dict[str, str]]], today: str) -> str:
-    text = index_text
-    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
-        text = re.sub(r"^updated:\s*.*$", f'updated: "{today}T00:00"', text, count=1, flags=re.MULTILINE)
+    text = replace_frontmatter_field(index_text, "updated", f'"{today}T00:00"') if FRONTMATTER_RE.match(index_text) else index_text
     section_headers = {
         "entities": ("## Entities", ["| File | Type | Domain | Date |", "|------|------|--------|------|"]),
         "concepts": ("## Concepts", ["| File | Domain | Date |", "|------|--------|------|"]),
@@ -776,8 +787,8 @@ def _update_index(index_text: str, targets: list[tuple[str, str, dict[str, str]]
     }
     for target_rel, folder, fm in targets:
         stem = PurePosixPath(target_rel).stem
-        if re.search(rf"\[\[{re.escape(stem)}(?:\||\]\])", text):
-            row_pat = re.compile(rf"^(\| \[\[{re.escape(stem)}\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
+        if re.search(rf"\[\[{re.escape(stem)}(?:\\?\||\]\])", text):
+            row_pat = re.compile(rf"^(\| \[\[{re.escape(stem)}(?:\\?\|[^\]]*)?\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
             text = row_pat.sub(rf"\g<1>{today} |", text, count=1)
             continue
         key = ("wings_person" if fm.get("wing_type", "").casefold() == "person" else "wings_project") if folder == "wings" else folder
@@ -806,10 +817,12 @@ def _render_auto_drawer(
     evidence: list[tuple[str, int, str]],
     agent_id: str,
     today: str,
+    wings_updated: list[str] | None = None,
 ) -> str:
-    ev_lines = "\n".join(f"- `{p}` (line {ln}): {q}" for p, ln, q in evidence)
+    ev_lines = "\n".join(f"- `{p}` (line {ln}): {' '.join(q.splitlines())}" for p, ln, q in evidence)
     origins = ", ".join(sorted({p for p, _, _ in evidence}))
-    summary_block = summary.strip() or "\n".join(f"- {q}" for _, _, q in evidence)
+    summary_block = summary.strip() or "\n".join(f"- {' '.join(q.splitlines())}" for _, _, q in evidence)
+    wings_json = json.dumps(wings_updated or [], ensure_ascii=False)
     return f"""---
 title: {json.dumps(title, ensure_ascii=False)}
 type: drawer
@@ -817,8 +830,8 @@ created: {today}
 updated: {today}
 session_date: {today}
 agent_id: {json.dumps(agent_id, ensure_ascii=False)}
-compiled: false
-wings_updated: []
+compiled: true
+wings_updated: {wings_json}
 domain: []
 tags:
   - wiki
@@ -856,21 +869,28 @@ def _supersede_decisions_text(
     old_line = lines[line_no - 1]
     if not old_line.strip().startswith("- "):
         raise promotion.ProposalError(f"line {line_no} in {DECISIONS_REL} is not a bullet decision entry")
-    if not re.search(r"\bStatus:\s*active\b", old_line, re.IGNORECASE):
-        raise promotion.ProposalError(f"line {line_no} in {DECISIONS_REL} does not have Status: active")
-    lines[line_no - 1] = re.sub(
-        r"\bStatus:\s*active\.?",
-        f"Status: superseded. Superseded-by: {today}.",
-        old_line,
-        count=1,
-        flags=re.IGNORECASE,
-    )
+    status_match = re.search(r"\bStatus:\s*([A-Za-z_-]+)", old_line, re.IGNORECASE)
+    current_status = status_match.group(1).casefold() if status_match else "active"
+    if current_status != "active":
+        raise promotion.ProposalError(f"line {line_no} in {DECISIONS_REL} does not have Status: active (got {current_status})")
+    if status_match:
+        lines[line_no - 1] = re.sub(
+            r"\bStatus:\s*active\.?",
+            f"Status: superseded. Superseded-by: {today}.",
+            old_line,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    else:
+        trimmed = old_line.rstrip()
+        sep = " " if trimmed.endswith(".") else ". "
+        lines[line_no - 1] = f"{trimmed}{sep}Status: superseded. Superseded-by: {today}."
     next_text = "\n".join(lines).rstrip("\n") + "\n"
     if new_decision and new_decision.strip():
         attr = by if by in {"user", "agent", "source"} else "agent"
         body = " ".join(new_decision.split()).rstrip(".")
         next_text += f"- {today}: {body}. Attribution: {attr} ({agent_id}). Status: active.\n"
-    if next_text.startswith("---"):
+    if FRONTMATTER_RE.match(next_text):
         next_text = _bump_updated(next_text, today)
     return next_text, old_line.strip()
 
@@ -926,14 +946,9 @@ def build_proposal(
 
     for target_rel, replacement in targets:
         norm_rel, folder, fm = _validate_target_page(root, target_rel, replacement)
-        check_secrets(replacement, norm_rel)
-        if folder in CORE_FOLDERS:
-            check_core_identifiers(replacement, norm_rel)
-            core_targets.append((norm_rel, replacement))
-        elif folder == "wings":
-            wing_targets.append((norm_rel, replacement))
-
         disk_path = root / norm_rel
+        if disk_path.exists() and not disk_path.is_file():
+            raise promotion.ProposalError(f"target exists and is not a file: {norm_rel}")
         old_text = disk_path.read_text(encoding="utf-8") if disk_path.is_file() else ""
         if not disk_path.is_file():
             any_new_target = True
@@ -944,6 +959,14 @@ def build_proposal(
                 raise promotion.ProposalError(f"replacement does not change target: {norm_rel}")
 
         added = _added_text(old_text, replacement)
+        check_target_text = replacement if (mode == "new_page" or not old_text) else added
+        check_secrets(check_target_text, norm_rel)
+        if folder in CORE_FOLDERS:
+            check_core_identifiers(check_target_text, norm_rel)
+            core_targets.append((norm_rel, replacement))
+        elif folder == "wings":
+            wing_targets.append((norm_rel, replacement))
+
         if not any(tag in added for tag in EPISTEMIC_TAGS):
             raise promotion.ProposalError(f"added content in {norm_rel} must include an epistemic tag ({'/'.join(EPISTEMIC_TAGS)})")
 
@@ -999,6 +1022,7 @@ def build_proposal(
                     evidence=evidence,
                     agent_id=agent_id,
                     today=today,
+                    wings_updated=[PurePosixPath(t).stem for t, _ in wing_targets],
                 )
             )
             check_secrets(rendered_drawer, drawer_rel)
@@ -1070,7 +1094,7 @@ def build_proposal(
     next_index = _update_index(index_path.read_text(encoding="utf-8"), index_targets, today)
     changes.append(promotion.ChangeSpec("wiki/index.md", next_index, "update wiki index for promoted pages"))
 
-    stems_csv = ", ".join(PurePosixPath(t).stem for t, _, _, _, _ in validated_targets)
+    stems_csv = ", ".join(" ".join(PurePosixPath(t).stem.splitlines()) for t, _, _, _, _ in validated_targets)
     log_lines = [
         f"## {today} — PROMOTE | {stems_csv}",
         "",
@@ -1082,7 +1106,9 @@ def build_proposal(
     for p, ln, _ in evidence:
         log_lines.append(f"- Evidence: `{p}:{ln}`")
     if note:
-        log_lines.append(f"- Note: {note}")
+        clean_note = " ".join(note.splitlines()).strip()
+        if clean_note:
+            log_lines.append(f"- Note: {clean_note}")
     log_lines.append("")
     next_log = _insert_log_entry(log_path.read_text(encoding="utf-8"), "\n".join(log_lines))
     changes.append(promotion.ChangeSpec("wiki/log.md", next_log, "record wiki promotion log entry"))

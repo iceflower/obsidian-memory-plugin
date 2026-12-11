@@ -103,8 +103,6 @@ type: memory-active
 agent: codex
 ---
 
-# Active Memory
-
 ## Current Focus
 - ...
 
@@ -155,7 +153,7 @@ At the start of explicit MEMORY work:
 2. Load `12-{agent}/memory_active.md`.
 3. Load `12-shared/memory_decisions.md`.
 4. Load recent relevant entries from `12-{agent}/memory_corrections.md`.
-   SessionStart also injects the `rule` of each `12-{agent}/lessons/*.md` with `status: active` and `human_reviewed: true` (highest impact first).
+   SessionStart also injects the `rule` of each `12-{agent}/lessons/*.md` with `status: active` and (`human_reviewed: true` or `auto_activated: true`) (highest impact first).
 5. Load route-specific shared/project files.
 6. Load at most two extra related files unless the user asked for a broad audit.
 

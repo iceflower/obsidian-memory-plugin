@@ -209,7 +209,7 @@ def test_tiered_identifier_sanitization_and_secret_blocking() -> None:
         write(vault / "12-shared/memory_decisions.md", "- 2026-12-10: Use node 192.168.1.101. Status: active.\n")
         ev = [("12-shared/memory_decisions.md", 1, "Use node 192.168.1.101")]
 
-        for bad in ("192.168.1.101", "node.taile20618.ts.net", "dev@example.com"):
+        for bad in ("192.168.1.101", "node.example-tailnet.ts.net", "dev@example.com"):
             try:
                 wp.build_proposal(
                     vault_root=vault,
@@ -236,9 +236,9 @@ def test_tiered_identifier_sanitization_and_secret_blocking() -> None:
             scope="project_wing",
             mode="new_page",
             targets=[(
-                "wiki/wings/upsight-server.md",
-                "---\ntitle: UpSight Server\ntype: wing\nwing_type: project\ncreated: 2026-12-10\nupdated: 2026-12-10\nstatus: active\n---\n\n"
-                "- [결정] 192.168.1.101 (`node.taile20618.ts.net`), contact dev@example.com.\n",
+                "wiki/wings/example-service.md",
+                "---\ntitle: Example Service\ntype: wing\nwing_type: project\ncreated: 2026-12-10\nupdated: 2026-12-10\nstatus: active\n---\n\n"
+                "- [결정] 192.168.1.101 (`node.example-tailnet.ts.net`), contact dev@example.com.\n",
             )],
             evidence=ev,
             today="2026-12-11",
@@ -246,7 +246,7 @@ def test_tiered_identifier_sanitization_and_secret_blocking() -> None:
         assert wing_ok["proposal"]["kind"] == "wiki_promote"
 
         # Secrets blocked everywhere (including wings and drawers)
-        for secret in ("ghp_0123456789abcdef012345", "password=supersecretpass"):
+        for secret in ("ghp_" + "0123456789abcdef012345", "password=" + "supersecretpass"):
             try:
                 wp.build_proposal(
                     vault_root=vault,
@@ -286,10 +286,10 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
         core_text = (
             "---\ntitle: Kotlin\ntype: entity\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\nconfidence: high\n---\n\n"
             "## 실전 검증 및 함정\n"
-            "- [함정] Kover 미지원 Kotlin 바이트코드로 브랜치 지표가 하락할 수 있음 (상세: [[upsight-server]] · 근거: [[drawer-2026-12-11-kotlin-kover]]).\n"
+            "- [함정] Kover 미지원 Kotlin 바이트코드로 브랜치 지표가 하락할 수 있음 (상세: [[example-service]] · 근거: [[drawer-2026-12-11-kotlin-kover]]).\n"
         )
         wing_text = (
-            "---\ntitle: UpSight Server\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\nconfidence: high\n---\n\n"
+            "---\ntitle: Example Service\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\nconfidence: high\n---\n\n"
             "## Decisions\n"
             "- [결정] [[Kotlin]] 버전 업그레이드는 Kover 지원 전까지 보류.\n\n"
             "## Source Evidence\n"
@@ -301,7 +301,7 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
             wp.build_proposal(
                 vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[cid],
                 scope="both", mode="new_page",
-                targets=[("wiki/entities/Kotlin.md", core_text), ("wiki/wings/upsight-server.md", wing_text)],
+                targets=[("wiki/entities/Kotlin.md", core_text), ("wiki/wings/example-service.md", wing_text)],
                 evidence=ev, today="2026-12-11",
             )
         except wp.promotion.ProposalError as exc:
@@ -315,8 +315,8 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
                 vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[cid],
                 scope="both", mode="new_page",
                 targets=[
-                    ("wiki/entities/Kotlin.md", core_text.replace("[[upsight-server]]", "project wing")),
-                    ("wiki/wings/upsight-server.md", wing_text),
+                    ("wiki/entities/Kotlin.md", core_text.replace("[[example-service]]", "project wing")),
+                    ("wiki/wings/example-service.md", wing_text),
                 ],
                 evidence=ev, today="2026-12-11", drawer_slug="kotlin-kover", auto_drawer=True,
             )
@@ -330,7 +330,7 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
             wp.build_proposal(
                 vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[cid],
                 scope="both", mode="new_page",
-                targets=[("wiki/entities/Kotlin.md", core_text.replace("[함정] ", "")), ("wiki/wings/upsight-server.md", wing_text)],
+                targets=[("wiki/entities/Kotlin.md", core_text.replace("[함정] ", "")), ("wiki/wings/example-service.md", wing_text)],
                 evidence=ev, today="2026-12-11", drawer_slug="kotlin-kover", auto_drawer=True,
             )
         except wp.promotion.ProposalError as exc:
@@ -345,7 +345,7 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
             candidate_ids=[cid],
             scope="both",
             mode="new_page",
-            targets=[("wiki/entities/Kotlin.md", core_text), ("wiki/wings/upsight-server.md", wing_text)],
+            targets=[("wiki/entities/Kotlin.md", core_text), ("wiki/wings/example-service.md", wing_text)],
             evidence=ev,
             today="2026-12-11",
             drawer_slug="kotlin-kover",
@@ -354,23 +354,23 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
         )
         prop_id = res["proposal"]["proposal_id"]
         assert not (vault / "wiki/entities/Kotlin.md").exists()
-        assert not (vault / "wiki/wings/upsight-server.md").exists()
+        assert not (vault / "wiki/wings/example-service.md").exists()
         assert not (vault / "wiki/drawers/drawer-2026-12-11-kotlin-kover.md").exists()
 
         wp.promotion.approve_proposal(runtime_root=runtime, proposal_id=prop_id, operator_approved=True, note="ok")
         wp.promotion.apply_proposal(vault_root=vault, runtime_root=runtime, proposal_id=prop_id, operator_approved=True)
 
         assert (vault / "wiki/entities/Kotlin.md").is_file()
-        assert (vault / "wiki/wings/upsight-server.md").is_file()
+        assert (vault / "wiki/wings/example-service.md").is_file()
         drawer_text = (vault / "wiki/drawers/drawer-2026-12-11-kotlin-kover.md").read_text(encoding="utf-8")
         assert "status: locked" in drawer_text and "type: drawer" in drawer_text
         index_text = (vault / "wiki/index.md").read_text(encoding="utf-8")
-        assert "| [[Kotlin]] |" in index_text and "| [[upsight-server]] |" in index_text
+        assert "| [[Kotlin]] |" in index_text and "| [[example-service]] |" in index_text
         entities_block = index_text.split("## Entities", 1)[1].split("## Concepts", 1)[0]
         projects_block = index_text.split("### Projects", 1)[1].split("### People", 1)[0]
         assert "| — |" not in entities_block and "| — |" not in projects_block
         log_text = (vault / "wiki/log.md").read_text(encoding="utf-8")
-        assert "## 2026-12-11 — PROMOTE | Kotlin, upsight-server" in log_text
+        assert "## 2026-12-11 — PROMOTE | Kotlin, example-service" in log_text
         assert "## 2026-01-01 — INIT" in log_text
 
         lint_report = lint.lint(vault, 100000, refresh_graph=False)
@@ -394,11 +394,11 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
             "- 2026-12-02: Prefer tabs for Makefiles. Attribution: user (agent-a). Status: active.\n",
         )
         write(
-            vault / "wiki/wings/upsight-infra.md",
-            "---\ntitle: UpSight Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n"
+            vault / "wiki/wings/example-infra.md",
+            "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n"
             "## Decisions\n- [결정] Pinpoint UI exposed on :8080.\n",
         )
-        idx = (vault / "wiki/index.md").read_text(encoding="utf-8").replace("| — | — | — | — |\n", "| [[upsight-infra]] | - | active | 2026-12-01 |\n", 1)
+        idx = (vault / "wiki/index.md").read_text(encoding="utf-8").replace("| — | — | — | — |\n", "| [[example-infra]] | - | active | 2026-12-01 |\n", 1)
         write(vault / "wiki/index.md", idx)
 
         ev = [("12-shared/memory_decisions.md", 4, "Use port 8080 for Pinpoint UI")]
@@ -407,7 +407,7 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
             wp.build_proposal(
                 vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[],
                 scope="project_wing", mode="supersede",
-                targets=[("wiki/wings/upsight-infra.md", "---\ntitle: UpSight Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n- [결정] Pinpoint UI moved to :20001.\n")],
+                targets=[("wiki/wings/example-infra.md", "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n- [결정] Pinpoint UI moved to :20001.\n")],
                 evidence=ev, today="2026-12-11", supersede_decision_line=4, new_decision="Move Pinpoint UI to :20001", by="user",
             )
         except wp.promotion.ProposalError as exc:
@@ -420,8 +420,8 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
             candidate_ids=[wp.make_candidate_id("decision", "12-shared", "Use port 8080 for Pinpoint UI")],
             scope="project_wing", mode="supersede",
             targets=[(
-                "wiki/wings/upsight-infra.md",
-                "---\ntitle: UpSight Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n"
+                "wiki/wings/example-infra.md",
+                "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n"
                 "## Decisions\n- [결정] Pinpoint UI exposed on :20001.\n\n"
                 "## History\n- 2026-12-01 ~ 2026-12-11: Formerly exposed on :8080.\n",
             )],
@@ -436,19 +436,19 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
         assert "Status: superseded. Superseded-by: 2026-12-11." in dec_text
         assert "Use port 8080 for Pinpoint UI" in dec_text
         assert "Move Pinpoint UI to :20001. Attribution: user (agent-a). Status: active." in dec_text
-        assert "| [[upsight-infra]] | - | active | 2026-12-11 |" in (vault / "wiki/index.md").read_text(encoding="utf-8")
+        assert "| [[example-infra]] | - | active | 2026-12-11 |" in (vault / "wiki/index.md").read_text(encoding="utf-8")
 
         # mark dry-run vs --apply requiring MEMORY_OPERATOR_APPROVED=1
         tabs_cid = wp.make_candidate_id("decision", "12-shared", "Prefer tabs for Makefiles")
-        dry = wp.mark_state(vault_root=vault, agent_id="agent-a", candidate_ids=[tabs_cid], status="skipped", scope="memory_only", note="style pref", apply=False, operator_approved=False)
+        dry = wp.mark_state(vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[tabs_cid], status="skipped", scope="memory_only", note="style pref", apply=False, operator_approved=False)
         assert dry["mode"] == "dry-run"
         try:
-            wp.mark_state(vault_root=vault, agent_id="agent-a", candidate_ids=[tabs_cid], status="skipped", scope="memory_only", note="style pref", apply=True, operator_approved=False)
+            wp.mark_state(vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[tabs_cid], status="skipped", scope="memory_only", note="style pref", apply=True, operator_approved=False)
         except wp.promotion.ProposalError:
             pass
         else:
             raise AssertionError("mark --apply must require operator approval")
-        applied = wp.mark_state(vault_root=vault, agent_id="agent-a", candidate_ids=[tabs_cid], status="skipped", scope="memory_only", note="style pref", apply=True, operator_approved=True)
+        applied = wp.mark_state(vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[tabs_cid], status="skipped", scope="memory_only", note="style pref", apply=True, operator_approved=True)
         assert applied["mode"] == "applied"
         after = wp.discover_candidates(vault, runtime_root=runtime, agent_id="agent-a")
         assert not any(c["candidate_id"] == tabs_cid for c in after["candidates"])
@@ -660,6 +660,41 @@ def test_concurrent_state_ledger_append_and_mark_lock() -> None:
             vlock.release(vault, "wiki-promote-state", agent_id="other-agent", device_id="other-dev", apply=True)
 
 
+def test_resolve_private_root_rejects_shared_and_cross_agent_env_hijack() -> None:
+    wp = load("wiki_promote")
+    utils = load("_operator_utils")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "vault"
+        vault.mkdir()
+        try:
+            utils.resolve_private_root(vault, "shared")
+        except ValueError as exc:
+            assert "shared" in str(exc)
+        else:
+            raise AssertionError("resolve_private_root('shared') must fail")
+
+        try:
+            wp._validate_agent_id("shared")
+        except wp.promotion.ProposalError as exc:
+            assert "shared" in str(exc)
+        else:
+            raise AssertionError("_validate_agent_id('shared') must fail")
+
+        old_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT")
+        old_aid = os.environ.pop("OBSIDIAN_AGENT_ID", None)
+        os.environ["OBSIDIAN_PRIVATE_ROOT"] = "12-alice"
+        try:
+            resolved = utils.resolve_private_root(vault, "bob")
+            assert resolved == (vault / "12-bob").resolve(), resolved
+        finally:
+            if old_priv is None:
+                os.environ.pop("OBSIDIAN_PRIVATE_ROOT", None)
+            else:
+                os.environ["OBSIDIAN_PRIVATE_ROOT"] = old_priv
+            if old_aid is not None:
+                os.environ["OBSIDIAN_AGENT_ID"] = old_aid
+
+
 if __name__ == "__main__":
     test_candidate_discovery_sources_and_all_agents()
     test_tiered_identifier_sanitization_and_secret_blocking()
@@ -668,4 +703,5 @@ if __name__ == "__main__":
     test_index_minimal_gfm_separator_not_overwritten()
     test_custom_private_root_discovery_and_drawer_enforcement()
     test_concurrent_state_ledger_append_and_mark_lock()
+    test_resolve_private_root_rejects_shared_and_cross_agent_env_hijack()
     print("wiki_promote tests passed")

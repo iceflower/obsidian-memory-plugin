@@ -2,9 +2,40 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from itertools import combinations
 from typing import Iterable
+
+
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_QUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)*")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+
+
+def strip_code(text: str) -> str:
+    """Strip CommonMark fenced code blocks and inline code spans line-by-line."""
+    kept: list[str] = []
+    fence = ""
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = _QUOTE_PREFIX_RE.sub("", line).lstrip()
+        fm = _FENCE_OPEN_RE.match(stripped)
+        if fm:
+            marker, info = fm.group(1), fm.group(2)
+            if not fence:
+                if marker[0] == "`" and "`" in info:
+                    pass
+                else:
+                    fence, fence_len = marker[0], len(marker)
+                    continue
+            elif marker[0] == fence and len(marker) >= fence_len and info.strip() == "":
+                fence, fence_len = "", 0
+                continue
+        if fence:
+            continue
+        kept.append(_INLINE_CODE_RE.sub(" ", line))
+    return "\n".join(kept)
 
 
 class NodeView:
@@ -19,6 +50,9 @@ class NodeView:
 
     def __getitem__(self, node_id: str) -> dict:
         return self._graph._nodes[node_id]
+
+    def get(self, node_id: str, default=None):
+        return self._graph._nodes.get(node_id, default)
 
     def __call__(self, data: bool = False):
         if data:
@@ -191,14 +225,41 @@ def surprising_connections(graph: SimpleGraph, communities: dict[int, list[str]]
         for node_id in members
     }
     items: list[dict] = []
+    seen_pairs: set[frozenset[str]] = set()
     for source, target, attrs in graph.edges(data=True):
         if community_by_node.get(source) == community_by_node.get(target):
             continue
+        pair = frozenset((source, target))
+        if pair in seen_pairs:
+            continue
+        seen_pairs.add(pair)
         items.append({
             "source": graph.nodes[source].get("label", source),
             "target": graph.nodes[target].get("label", target),
             "relation": attrs.get("relation", "links_to"),
         })
+    if len(items) < top_n:
+        candidates: list[tuple[int, dict]] = []
+        for source, target, attrs in graph.edges(data=True):
+            pair = frozenset((source, target))
+            if pair in seen_pairs:
+                continue
+            s_node = graph.nodes.get(source, {})
+            t_node = graph.nodes.get(target, {})
+            if s_node.get("folder", "").startswith("__") or t_node.get("folder", "").startswith("__"):
+                continue
+            if s_node.get("folder") == t_node.get("folder") and attrs.get("confidence") != "INFERRED":
+                continue
+            common = len(graph.neighbors(source) & graph.neighbors(target))
+            if common == 0 or attrs.get("confidence") == "INFERRED":
+                seen_pairs.add(pair)
+                candidates.append((common, {
+                    "source": s_node.get("label", source),
+                    "target": t_node.get("label", target),
+                    "relation": attrs.get("relation", "links_to"),
+                }))
+        candidates.sort(key=lambda item: (item[0], str(item[1]["source"]), str(item[1]["target"])))
+        items.extend(entry for _, entry in candidates[: top_n - len(items)])
     return items[:top_n]
 
 

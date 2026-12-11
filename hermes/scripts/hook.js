@@ -28,10 +28,13 @@ function draft(input, S) {
   const log = input.log || {};
   const prompts = log.prompts || [];
   const files = log.files || [];
+  const requireThreshold = input.require_threshold !== false;
   // Same threshold as Claude's SessionEnd: skip trivial sessions unless files were touched.
-  if (prompts.length < MIN_PROMPTS_FOR_SESSION_END && !files.length) return "";
+  if (requireThreshold && prompts.length < MIN_PROMPTS_FOR_SESSION_END && !files.length) return "";
   const t = { prompts, files: new Set(files), commands: log.commands || [], lastAssistant: log.lastAssistant || "", cwd: log.cwd || input.cwd || "", branch: "" };
-  return saveDraft(S, { sessionId: input.session_id, trigger: input.trigger || "turn end", cwd: input.cwd, transcript: "" }, t);
+  return saveDraft(S, { sessionId: input.session_id, trigger: input.trigger || "turn end", cwd: input.cwd, transcript: "" }, t, {
+    skipAutoApply: Boolean(input.skip_auto_apply),
+  });
 }
 
 function main() {

@@ -39,7 +39,7 @@ const VAULT_SUBCOMMANDS = [
 const FILE_TOOLS = new Set(["write", "edit", "Write", "Edit", "multiedit", "MultiEdit", "NotebookEdit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 const EVAL_WRITE_PATTERN =
-  /\b(?:write|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|Bun\.write)\s*\(|\bshutil\.(?:copy|copy2|copytree|move|rmtree)\b|\bos\.(?:remove|unlink|rename|replace)\b|\bfs\.(?:rmSync|unlinkSync|copyFileSync|renameSync|promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile))\b/;
+  /\b(?:write|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|Bun\.write)\s*\(|\btool\.(?:write|edit|multiedit|apply_patch)\s*\(|\bshutil\.(?:copy|copy2|copytree|move|rmtree)\b|\bos\.(?:remove|unlink|rename|replace)\b|\bfs\.(?:rmSync|unlinkSync|copyFileSync|renameSync|promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile))\b/;
 
 function isChildSession(pi, ctx) {
   if (pi?.sessionKind === "worker") return true;
@@ -113,31 +113,66 @@ function extractFileToolPaths(toolName, input, cwd) {
   return [...new Set(raw.map((p) => normalizePathArg(p, cwd)).filter(Boolean))];
 }
 
-function extractEvalStringCandidates(code, cwd) {
+function extractEvalStringCandidates(code, cwd, vaultPath) {
   const { expandHome } = core("lib.js");
   const { realish } = core("guard.js");
   const raw = [];
   for (const m of String(code || "").matchAll(/"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`/g)) {
     raw.push(m[1] || m[2] || m[3] || "");
   }
+  const bases = vaultPath ? [cwd, expandHome(vaultPath)] : [cwd];
   const out = new Set();
   for (const c of raw) {
     if (!c.includes("/") && !/^12-|memory_decisions\.md|wiki_promote_state\.jsonl|^raw-sources|obsidian-memory\.json$/.test(c)) continue;
     const expanded = expandHome(c.replace(/^@/, "").trim());
     if (!expanded) continue;
-    out.add(realish(resolve(cwd, expanded)));
+    if (expanded.startsWith("/") || /^[A-Za-z]:[\\/]/.test(expanded)) {
+      out.add(realish(expanded));
+    } else {
+      for (const b of bases) out.add(realish(resolve(b, expanded)));
+    }
   }
   return [...out];
+}
+
+function unquoteEvalLiteral(lit) {
+  if (!lit || lit.length < 2) return "";
+  const inner = lit.slice(1, -1);
+  return inner.replace(/\\([\\'"`nrt$])/g, (_, ch) => {
+    if (ch === "n") return "\n";
+    if (ch === "r") return "\r";
+    if (ch === "t") return "\t";
+    return ch;
+  });
+}
+
+function extractEmbeddedShellCommands(code) {
+  const cmds = [];
+  const patterns = [
+    /\btool\.(?:bash|powershell)\s*\(\s*\{[^}]*?\bcommand\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g,
+    /\b(?:exec|execSync|execFileSync|spawn|spawnSync)\s*\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g,
+  ];
+  for (const re of patterns) {
+    for (const m of String(code || "").matchAll(re)) {
+      const unquoted = unquoteEvalLiteral(m[1]);
+      if (unquoted.trim()) cmds.push(unquoted);
+    }
+  }
+  return cmds;
 }
 
 function evalGuardReason(code, cwd, S) {
   const text = String(code || "");
   if (!text.trim()) return null;
   const { decide, pathReason } = core("guard.js");
+  for (const innerCmd of extractEmbeddedShellCommands(text)) {
+    const innerReason = decide({ tool_name: "Bash", tool_input: { command: innerCmd }, cwd }, S);
+    if (innerReason) return `[eval] ${innerReason.replace(/^\[Bash\]\s*/, "")}`;
+  }
   const bashReason = decide({ tool_name: "Bash", tool_input: { command: text }, cwd }, S);
   if (bashReason) return `[eval] ${bashReason.replace(/^\[Bash\]\s*/, "")}`;
   if (!EVAL_WRITE_PATTERN.test(text)) return null;
-  for (const target of extractEvalStringCandidates(text, cwd)) {
+  for (const target of extractEvalStringCandidates(text, cwd, S.vaultPath)) {
     const reason = pathReason(target, S);
     if (reason) return `[eval] ${reason}`;
   }
@@ -155,14 +190,55 @@ function isEvalGitPush(code) {
 }
 
 function splitArgs(raw) {
+  const s = String(raw || "");
   const out = [];
-  const re = /"((?:\\.|[^"])*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(String(raw || "")))) {
-    if (m[1] !== undefined) out.push(m[1].replace(/\\(["\\])/g, "$1"));
-    else if (m[2] !== undefined) out.push(m[2]);
-    else out.push(m[3]);
+  let cur = "";
+  let inToken = false;
+  let quote = "";
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote === "'") {
+      if (ch === "'") quote = "";
+      else cur += ch;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        const next = s[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          cur += next;
+          i += 1;
+        } else {
+          cur += ch;
+        }
+      } else if (ch === '"') {
+        quote = "";
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+    } else if (ch === "\\" && i + 1 < s.length) {
+      cur += s[i + 1];
+      i += 1;
+      inToken = true;
+    } else {
+      cur += ch;
+      inToken = true;
+    }
   }
+  if (inToken) out.push(cur);
   return out;
 }
 
@@ -255,8 +331,10 @@ export default function obsidianMemoryOmo(pi) {
           for (const block of msg.content) {
             if (!block || block.type !== "toolCall") continue;
             const args = block.arguments || {};
-            if (SHELL_TOOLS.has(block.name) && args.command) recordCommand(state, args.command);
-            else if (FILE_TOOLS.has(block.name) || block.name === "apply_patch") {
+            if (SHELL_TOOLS.has(block.name) && args.command) {
+              const cmd = Array.isArray(args.command) ? args.command.join(" ") : String(args.command || "");
+              if (cmd) recordCommand(state, cmd);
+            } else if (FILE_TOOLS.has(block.name) || block.name === "apply_patch") {
               recordFiles(state, extractFileToolPaths(block.name, args, cwd));
             }
           }
@@ -444,6 +522,11 @@ export default function obsidianMemoryOmo(pi) {
     handler: async (args, ctx) => {
       const nodeBin = process.env.OBSIDIAN_NODE || "node";
       const parsed = splitArgs(args);
+      const cmdEnv = { ...process.env, OBSIDIAN_RUNTIME: "omo", OBSIDIAN_CLI: CLI };
+      if (parsed[0] === "MEMORY_OPERATOR_APPROVED=1") {
+        parsed.shift();
+        cmdEnv.MEMORY_OPERATOR_APPROVED = "1";
+      }
       const argv = parsed.length ? parsed : ["status"];
       const cwd = ctx?.cwd || pi?.cwd || process.cwd();
       let output = "";
@@ -454,7 +537,7 @@ export default function obsidianMemoryOmo(pi) {
           encoding: "utf8",
           timeout: 120000,
           maxBuffer: 8 * 1024 * 1024,
-          env: { ...process.env, OBSIDIAN_RUNTIME: "omo", OBSIDIAN_CLI: CLI },
+          env: cmdEnv,
         }).trimEnd();
       } catch (e) {
         ok = false;

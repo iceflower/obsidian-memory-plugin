@@ -22,10 +22,12 @@ Obsidian vault를 Claude Code의 영구 메모리 + LLM Wiki로 사용하는 플
 | `scripts/autosave.js` | transcript → `12-<agentId>/session-drafts/` 초안 |
 | `scripts/post-tool-use.js` | `git push` 후 메모리 갱신 리마인더 |
 | `scripts/guard.js` | 다른 에이전트 private / decisions 직접 수정 / RAW 원본 덮어쓰기 / 공용 도구 수정 → ask |
-| `scripts/memory.js` | CLI — memory: `status init done focus decision correction backlog search drafts context` · vault: `setup lint intake record graph retrieve recall promote op` |
+| `scripts/memory.js` | CLI — memory: `status init done focus decision correction backlog search drafts context` · vault: `setup lint intake record graph retrieve recall promote gates auto-apply op` |
 | `scripts/setup.js` | vault에 wiki/raw-sources/templates/12-shared 도구 설치 + routing 등록 (비파괴, 멱등) |
 | `assets/vault/` | (설치 시 `shared/vault`에서 복사) vault에 설치되는 원본 |
 | `skills/` | `obsidian-memory`(메모리 규칙) · `remember` · `session-summary` · `wiki` · `wiki-ingest` · `wiki-promote` · `wiki-lint` · `vault-ops` |
+
+설정에는 `autoApply` 정책 키도 포함되며 기본값은 비활성(`enabled: false`)이다. `CLI gates`와 `CLI auto-apply`로 게이트 검사 및 자동 적용 감사/계획을 실행한다.
 
 ## Upstream 대비 변경
 

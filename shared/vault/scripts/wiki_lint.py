@@ -25,9 +25,18 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, markdown_table, read_text, rel, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    WIKILINK_RE,
+    blank_inline_code,
+    markdown_table,
+    read_text,
+    rel,
+    strip_markdown_code,
+    vault_root,
+)
 
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules", "graphify-out"}
 PAGE_FOLDERS = {
@@ -63,9 +72,12 @@ def frontmatter(text: str) -> dict[str, str]:
     return out
 
 
+def _strip_md_ext(name: str) -> str:
+    return name[:-3] if name.casefold().endswith(".md") else name
+
+
 def strip_code(text: str) -> str:
-    text = re.sub(r"```[\s\S]*?```", "", text)
-    return re.sub(r"`[^`\n]*`", "", text)
+    return strip_markdown_code(text)
 
 
 INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
@@ -75,7 +87,7 @@ FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 
 def _blank_inline_code(line: str) -> str:
     """Replace inline code spans with equal-length spaces (keeps columns)."""
-    return INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), line)
+    return blank_inline_code(line)
 
 
 def _fence_content(line: str) -> str:
@@ -236,12 +248,13 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
     for path in iter_md(root):
         for target in WIKILINK_RE.findall(strip_code(read_text(path))):
             t = target.strip()
-            key = Path(t).stem.lower() if "/" not in t else re.sub(r"\.md$", "", t).lower().rsplit("/", 1)[-1]
+            leaf = PurePosixPath(t).name if "/" in t else t
+            key = _strip_md_ext(leaf).lower()
             if path.stem.lower() != key:
                 incoming[key] += 1
 
     index_text = read_text(wiki / "index.md")
-    index_links = {Path(t.strip()).stem.lower() for t in WIKILINK_RE.findall(index_text)}
+    index_links = {_strip_md_ext(PurePosixPath(t.strip()).name).lower() for t in WIKILINK_RE.findall(index_text)}
     today = dt.date.today()
     entities: dict[str, list[str]] = defaultdict(list)
     summaries: list[tuple[Path, dict]] = []
@@ -256,7 +269,12 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
 
         for target in WIKILINK_RE.findall(strip_code(text)):
             t = target.strip()
-            if t.lower() not in names and Path(t).name.lower() not in names and f"{t}.md".lower() not in names:
+            t_low = t.lower()
+            if "/" in t:
+                found = t_low in names or f"{t_low}.md" in names or f"wiki/{t_low}" in names or f"wiki/{t_low}.md" in names
+            else:
+                found = t_low in names or f"{t_low}.md" in names
+            if not found:
                 findings["broken_wikilinks"].append({"page": r, "target": t})
 
         if stem in SYSTEM_PAGES and folder == "":
@@ -275,7 +293,8 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
         elif folder == "drawers" and fm.get("type") and fm.get("type") != "drawer":
             findings["incomplete_frontmatter"].append({"page": r, "missing": f"type={fm.get('type')} (folder expects drawer)"})
 
-        if incoming.get(stem.lower(), 0) == 0:
+        is_uncompiled_drawer = folder == "drawers" and fm.get("compiled", "").casefold() == "false"
+        if not is_uncompiled_drawer and incoming.get(stem.lower(), 0) == 0:
             findings["orphans"].append({"page": r})
 
         updated = parse_date(fm.get("updated", ""))
@@ -296,21 +315,24 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
 
     # Provenance: converted <-> summary <-> manifest
     manifest = load_manifest(root)
+    manifest_shas = {str(row.get("sha256", "")).casefold() for row in manifest.values() if row.get("sha256")}
     summary_sources: set[str] = set()
     for path, fm in summaries:
         r = rel(path, root)
         src = fm.get("source_file", "")
         m = WIKILINK_RE.search(src)
         src_target = (m.group(1) if m else src).strip()
-        if src_target:
-            summary_sources.add(Path(src_target).stem.lower())
+        src_key = _strip_md_ext(PurePosixPath(src_target).name).lower() if src_target else ""
+        if src_key:
+            summary_sources.add(src_key)
         gaps = []
         if not src_target:
             gaps.append("source_file empty")
-        elif Path(src_target).stem.lower() not in names and src_target.lower() not in names:
+        elif ("/" in src_target and src_target.lower() not in names and f"{src_target.lower()}.md" not in names) or ("/" not in src_target and src_key not in names and src_target.lower() not in names):
             gaps.append(f"source_file not found: {src_target}")
-        sha = fm.get("source_sha256", "")
-        if sha and manifest and not any(row.get("sha256") == sha for row in manifest.values()):
+        sha = fm.get("source_sha256", "").strip().casefold()
+        is_prefix = 12 <= len(sha) < 64 and all(c in "0123456789abcdef" for c in sha) and any(m.startswith(sha) for m in manifest_shas)
+        if sha and manifest_shas and sha not in manifest_shas and not is_prefix:
             gaps.append("source_sha256 not in manifest")
         if gaps:
             findings["provenance_gaps"].append({"item": r, "gap": "; ".join(gaps)})

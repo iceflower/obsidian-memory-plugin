@@ -28,9 +28,9 @@ import json
 import re
 import sys
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, markdown_table, read_text, rel, vault_root
+from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, markdown_table, read_text, rel, strip_markdown_code, vault_root
 
 CONTENT_FOLDERS = {"summaries", "entities", "concepts", "synthesis"}
 REVIEWED_FOLDERS = {"entities", "concepts", "synthesis"}
@@ -39,7 +39,6 @@ LIMITS_HEADING_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 HEADING_RE = re.compile(r"^#{2,4}\s+(.+)$", re.MULTILINE)
-CODE_RE = re.compile(r"^(```|~~~).*?^\1|`[^`\n]+`", re.MULTILINE | re.DOTALL)
 SKIP_DIRS = {".obsidian", ".git", ".trash", "graphify-out"}
 
 
@@ -71,8 +70,13 @@ def parse_date(value: str) -> dt.date | None:
 
 
 def link_key(target: str) -> str:
-    t = target.split("|", 1)[0].split("#", 1)[0].strip()
-    return Path(t).stem.lower() if t else ""
+    t = re.split(r"\\?\|", target, 1)[0].split("#", 1)[0].strip()
+    if not t:
+        return ""
+    name = PurePosixPath(t).name
+    if name.casefold().endswith(".md"):
+        name = name[:-3]
+    return name.lower()
 
 
 def bullet_sections(text: str) -> list[tuple[str, int]]:
@@ -97,7 +101,7 @@ def review(root: Path, max_chars: int, max_bullets: int, recent_days: int, min_l
             continue
         text = read_text(path)
         fm = frontmatter(text)
-        links = {link_key(t) for t in WIKILINK_RE.findall(CODE_RE.sub(" ", text))} - {"", path.stem.lower()}
+        links = {link_key(t) for t in WIKILINK_RE.findall(strip_markdown_code(text))} - {"", path.stem.lower()}
         pages[path.stem.lower()] = {"path": path, "folder": parts[0], "text": text, "fm": fm, "links": links}
 
     linked_by_summary: dict[str, list[tuple[dt.date, str]]] = defaultdict(list)

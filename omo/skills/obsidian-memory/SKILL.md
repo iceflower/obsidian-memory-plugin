@@ -44,10 +44,10 @@ For wiki work use the `obsidian-memory-wiki` skill (`$obsidian-memory-wiki`, `$o
 
 | Event | Action |
 |---|---|
-| `session_start` / `before_agent_start` | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools (root sessions only; worker subagents skip injection) |
+| `session_start` / `before_agent_start` | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active `lessons` rules (`human_reviewed: true` or `auto_activated: true`) → repo-relevant sections of projects/repos/tools (root sessions only; worker subagents skip injection) |
 | `agent_end` / `session_before_compact` / `session_shutdown` | Record prompts, commands, touched files (`write`/`edit`/`apply_patch`/`eval`), and last assistant message into a **draft** in `12-<agentId>/session-drafts/` (not canonical; skipped for trivial sessions) |
 | `tool_result` (`git push` via `bash`/`powershell`/`eval`) | Append a memory-update reminder to the tool result |
-| `tool_call` (`write`/`edit`/`apply_patch`/`bash`/`powershell`/`eval`) | **Ask the user for confirmation** (or block in headless mode) before edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites, `12-shared/locks/`, shared tool scripts, or `obsidian-memory.json` |
+| `tool_call` (`write`/`edit`/`apply_patch`/`bash`/`powershell`/`eval`) | **Ask the user for confirmation** (or block in headless mode) before edits to another agent's private folder, direct edits of `memory_decisions.md` or `12-shared/wiki_promote_state.jsonl`, RAW overwrites, `12-shared/locks/`, shared tool scripts, or `obsidian-memory.json` |
 
 ## Writing — use the CLI (handles format, date, attribution)
 
