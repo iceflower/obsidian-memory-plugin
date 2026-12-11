@@ -246,25 +246,63 @@ def bridge_graph_action_to_review_state(root: Path) -> list[BridgeFinding]:
     ]
 
 
-def correction_sections(root: Path) -> int:
-    text = read_text(root / MEMORY_CORRECTIONS)
+def _routing_private_root(root: Path, agent_id: str) -> str | None:
+    routing_path = root / "12-shared/memory_routing.json"
+    if not routing_path.is_file():
+        return None
+    try:
+        data = json.loads(routing_path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    entry = (data.get("agents") or {}).get(agent_id)
+    if isinstance(entry, dict):
+        val = str(entry.get("vault_private_root") or "").strip()
+        if val:
+            return val
+    return None
+
+
+def _resolve_agent_context(
+    root: Path,
+    agent: str | None = None,
+    private_root: str | Path | None = None,
+) -> tuple[str, Path]:
+    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+    eff_agent = (agent or "").strip() or env_agent or "codex"
+    if private_root is not None and str(private_root).strip():
+        return eff_agent, Path(private_root)
+    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
+    if env_priv and (not (agent or "").strip() or (agent or "").strip() == env_agent):
+        return eff_agent, Path(env_priv)
+    routed = _routing_private_root(root, eff_agent)
+    if routed:
+        return eff_agent, Path(routed)
+    return eff_agent, Path(f"12-{eff_agent}")
+
+
+def correction_sections(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> int:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    text = read_text(root / priv_rel / "memory_corrections.md")
     return len(re.findall(r"^##\s+\d{4}-\d{2}-\d{2}\b", text, flags=re.MULTILINE))
 
 
-def lesson_count(root: Path) -> int:
-    return len([path for path in (root / LESSONS_DIR).glob("*.md") if path.name != "README.md"]) if (root / LESSONS_DIR).exists() else 0
+def lesson_count(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> int:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    lessons_dir = root / priv_rel / "lessons"
+    return len([path for path in lessons_dir.glob("*.md") if path.name != "README.md"]) if lessons_dir.exists() else 0
 
 
-def bridge_correction_to_lesson(root: Path) -> list[BridgeFinding]:
-    corrections = correction_sections(root)
-    lessons = lesson_count(root)
+def bridge_correction_to_lesson(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[BridgeFinding]:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    corrections = correction_sections(root, agent=agent, private_root=private_root)
+    lessons = lesson_count(root, agent=agent, private_root=private_root)
     if corrections and lessons == 0:
         return [
             BridgeFinding(
                 "correction_to_lesson",
                 "unreviewed",
                 "warn",
-                rel(root / MEMORY_CORRECTIONS, root),
+                rel(root / priv_rel / "memory_corrections.md", root),
                 f"{corrections} correction section(s), but no operational lesson files yet",
                 "create reviewed lesson candidates for repeated/high-impact corrections, starting as draft cases",
             )
@@ -307,11 +345,12 @@ def bridge_lesson_to_gate(root: Path) -> list[BridgeFinding]:
     return []
 
 
-def bridge_session_draft_to_memory_active(root: Path) -> list[BridgeFinding]:
-    drafts = md_files(root / SESSION_DRAFTS)
+def bridge_session_draft_to_memory_active(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[BridgeFinding]:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    drafts = md_files(root / priv_rel / "session-drafts")
     if not drafts:
         return []
-    active = root / MEMORY_ACTIVE
+    active = root / priv_rel / "memory_active.md"
     active_mtime = active.stat().st_mtime if active.exists() else 0
     newer = [path for path in drafts if path.stat().st_mtime > active_mtime]
     if newer:
@@ -329,14 +368,14 @@ def bridge_session_draft_to_memory_active(root: Path) -> list[BridgeFinding]:
     return []
 
 
-def bridge_memory_to_wiki(root: Path) -> list[BridgeFinding]:
+def bridge_memory_to_wiki(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[BridgeFinding]:
     try:
         import wiki_promote
     except ImportError:
         return []
 
-    private_dir = root / PRIVATE_ROOT
-    agent_id = os.environ.get("OBSIDIAN_AGENT_ID") or PRIVATE_ROOT.name.removeprefix("12-") or "codex"
+    agent_id, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
+    private_dir = root / priv_rel
     state = wiki_promote._load_state(root)
     items = [
         *wiki_promote._scan_queue(root, agent_id, private_dir),
@@ -363,7 +402,7 @@ def bridge_memory_to_wiki(root: Path) -> list[BridgeFinding]:
     return []
 
 
-def collect(root: Path) -> list[BridgeFinding]:
+def collect(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[BridgeFinding]:
     findings: list[BridgeFinding] = []
     for bridge in (
         bridge_raw_to_converted,
@@ -371,16 +410,23 @@ def collect(root: Path) -> list[BridgeFinding]:
         bridge_summary_to_domain,
         bridge_wiki_to_graph,
         bridge_graph_action_to_review_state,
+    ):
+        findings.extend(bridge(root))
+    for agent_bridge in (
         bridge_correction_to_lesson,
         bridge_lesson_to_gate,
         bridge_session_draft_to_memory_active,
         bridge_memory_to_wiki,
     ):
-        findings.extend(bridge(root))
+        if agent_bridge is bridge_lesson_to_gate:
+            findings.extend(agent_bridge(root))
+        else:
+            findings.extend(agent_bridge(root, agent=agent, private_root=private_root))
     return findings
 
 
-def render_markdown(root: Path, findings: list[BridgeFinding]) -> str:
+def render_markdown(root: Path, findings: list[BridgeFinding], *, agent: str | None = None, private_root: str | Path | None = None) -> str:
+    _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
     counts: dict[str, int] = {}
     for item in findings:
         counts[item.status] = counts.get(item.status, 0) + 1
@@ -431,8 +477,8 @@ def render_markdown(root: Path, findings: list[BridgeFinding]) -> str:
                 "wiki/domains/",
                 str(GRAPH_READY),
                 str(GRAPH_REVIEW_STATE),
-                f"{PRIVATE_ROOT.as_posix()}/lessons/",
-                f"{PRIVATE_ROOT.as_posix()}/session-drafts/",
+                f"{priv_rel.as_posix()}/lessons/",
+                f"{priv_rel.as_posix()}/session-drafts/",
             ],
             files_to_write=[],
             risks=["reports can surface stale derived graph queues that need regeneration, not manual wiki edits"],
@@ -502,15 +548,17 @@ def render_status(root: Path, findings: list[BridgeFinding]) -> str:
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description="Read-only Phase 5 bridge-health report")
     ap.add_argument("--vault", default=str(vault_root()))
+    ap.add_argument("--agent", default=None)
+    ap.add_argument("--private-root", default=None)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--status", action="store_true", help="Render storage/bridge status dashboard")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     root = Path(args.vault).resolve()
-    findings = collect(root)
+    findings = collect(root, agent=args.agent, private_root=args.private_root)
     if args.json:
         if args.status:
             print(json.dumps(status_report(root, findings), ensure_ascii=False, indent=2))
@@ -519,7 +567,7 @@ def main() -> None:
     elif args.status:
         print(render_status(root, findings))
     else:
-        print(render_markdown(root, findings))
+        print(render_markdown(root, findings, agent=args.agent, private_root=args.private_root))
     raise SystemExit(1 if any(item.severity == "blocker" for item in findings) else 0)
 
 

@@ -225,6 +225,79 @@ def test_wiki_promote_differential_auto_apply() -> None:
         assert not (vault / "wiki/drawers/drawer-2026-12-11-k.md").exists()
 
 
+def test_wiki_promote_additive_blocks_duplicate_delete_and_reordering() -> None:
+    auto = load("auto_apply")
+    promotion = load("promotion")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        (vault / "wiki/entities").mkdir(parents=True)
+        original = (
+            "---\ntitle: Kotlin\ntype: entity\ncreated: 2026-01-01\nupdated: 2026-01-01\nstatus: active\n---\n\n"
+            "## Notes A\n- [실측] Shared check\n\n## Notes B\n- [실측] Shared check\n"
+        )
+        (vault / "wiki/entities/Kotlin.md").write_text(original, encoding="utf-8")
+
+        def mk_entity_prop(new_text: str) -> str:
+            p = vault / "wiki/entities/Kotlin.md"
+            return promotion.create_proposal(
+                vault_root=vault, runtime_root=runtime, kind="wiki_promote", agent_id=AGENT,
+                changes=[promotion.ChangeSpec("wiki/entities/Kotlin.md", new_text, "test", expected_sha256=promotion._sha(p.read_bytes()))],
+                evidence=[promotion.Evidence("wiki/evidence.md", 2, "evidence line")],
+                risk="test", verification=["lint"], metadata={"mode": "additive"},
+            )["proposal_id"]
+
+        # Deleting one duplicate line across sections must be rejected
+        dup_del = mk_entity_prop(
+            "---\ntitle: Kotlin\ntype: entity\ncreated: 2026-01-01\nupdated: 2026-12-11\nstatus: active\n---\n\n"
+            "## Notes A\n- [실측] Shared check\n\n## Notes B\n- [실측] Appended check\n"
+        )
+        # Reordering existing sections while keeping all lines must be rejected
+        reordered = mk_entity_prop(
+            "---\ntitle: Kotlin\ntype: entity\ncreated: 2026-01-01\nupdated: 2026-12-11\nstatus: active\n---\n\n"
+            "## Notes B\n- [실측] Shared check\n\n## Notes A\n- [실측] Shared check\n- [실측] Appended check\n"
+        )
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy(ENABLED))
+        assert not result["applied"], result
+        reasons = {s["proposal_id"]: " ".join(s["reasons"]) for s in result["skipped"]}
+        assert "requires human approval" in reasons[dup_del]
+        assert "requires human approval" in reasons[reordered]
+
+        # Additive insertion preserving order and duplicates applies
+        valid_add = mk_entity_prop(
+            "---\ntitle: Kotlin\ntype: entity\ncreated: 2026-01-01\nupdated: 2026-12-11\nstatus: active\n---\n\n"
+            "## Notes A\n- [실측] Shared check\n- [실측] Added under A\n\n## Notes B\n- [실측] Shared check\n"
+        )
+        result2 = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy(ENABLED))
+        assert [a["proposal_id"] for a in result2["applied"]] == [valid_add]
+
+
+def test_wiki_promote_append_text_concurrent_apply_and_selective_rollback() -> None:
+    auto = load("auto_apply")
+    promotion = load("promotion")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        (vault / "12-shared").mkdir(parents=True)
+        state = vault / "12-shared/wiki_promote_state.jsonl"
+        state.write_text("", encoding="utf-8")
+        append_row = '{"candidate_id":"wp-prop","status":"promoted"}\n'
+        pid = promotion.create_proposal(
+            vault_root=vault, runtime_root=runtime, kind="wiki_promote", agent_id=AGENT,
+            changes=[promotion.ChangeSpec("12-shared/wiki_promote_state.jsonl", append_row, "append ledger", append_text=append_row)],
+            evidence=[promotion.Evidence("wiki/evidence.md", 2, "evidence line")],
+            risk="test", verification=["lint"], metadata={"mode": "additive"},
+        )["proposal_id"]
+
+        concurrent_row = '{"candidate_id":"wp-concurrent","status":"skipped"}\n'
+        state.write_text(concurrent_row, encoding="utf-8")
+
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy(ENABLED))
+        assert [a["proposal_id"] for a in result["applied"]] == [pid], result
+        assert state.read_text(encoding="utf-8") == concurrent_row + append_row
+
+        auto.rollback(vault=vault, runtime_root=runtime, proposal_id=pid, operator_approved=True)
+        assert state.read_text(encoding="utf-8") == concurrent_row
+
+
 if __name__ == "__main__":
     test_disabled_policy_does_nothing()
     test_eligible_proposal_is_applied_audited_and_rollbackable()
@@ -232,4 +305,6 @@ if __name__ == "__main__":
     test_lesson_activation_only_for_thresholds_and_marks_auto()
     test_cli_plan_reads_policy_from_env_and_runtime_must_be_outside_vault()
     test_wiki_promote_differential_auto_apply()
+    test_wiki_promote_additive_blocks_duplicate_delete_and_reordering()
+    test_wiki_promote_append_text_concurrent_apply_and_selective_rollback()
     print("auto_apply tests passed")

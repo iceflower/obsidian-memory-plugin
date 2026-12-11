@@ -590,6 +590,100 @@ console.log("OC_PROMOTE_OK");
         assert oc_res.returncode == 0, oc_res.stderr + oc_res.stdout
         assert "OC_PROMOTE_OK" in oc_res.stdout
 
+        # Fix 7: promote CLI exits non-zero with clean stdout on validation failure; OpenCode returns isError=true
+        fail_prom = subprocess.run(
+            ["node", str(cli), "promote", "propose", "--scope", "core_wiki", "--mode", "new_page", "--target", "wiki/entities/Bad.md", "--replacement", str(root / "missing.md"), "--evidence", "12-shared/memory_decisions.md:1:x"],
+            env=env, text=True, capture_output=True,
+        )
+        assert fail_prom.returncode != 0
+        assert fail_prom.stdout.strip() == "", fail_prom.stdout
+        assert "(exit " not in fail_prom.stdout
+
+        err_harness = root / "oc-err-harness.mjs"
+        err_harness.write_text(f"""
+import assert from "node:assert/strict";
+const plugin = (await import({json.dumps((REPO / 'opencode/plugins/obsidian-memory.js').as_uri())})).default;
+const tools = {{}};
+const ctx = {{
+  storage: {{ get: async () => ({{}}) }}, location: {{ directory: {json.dumps(str(root))} }},
+  session: {{ hook: async () => ({{ dispose: async () => {{}} }}) }},
+  permission: {{ hook: async () => ({{ dispose: async () => {{}} }}) }},
+  tool: {{ transform: async (callback) => {{ callback({{ namespace: () => {{}}, add: (tool) => {{ tools[tool.name] = tool; }} }}); return {{ dispose: async () => {{}} }}; }} }},
+}};
+await plugin.setup(ctx);
+const failMark = await tools.wiki_promote.execute({{ action: "mark", args: "--candidate-id wp-1 --note skip --apply" }});
+assert.equal(failMark.isError, true, JSON.stringify(failMark));
+assert.ok(failMark.content.startsWith("error:"), failMark.content);
+console.log("OC_ERR_OK");
+""", encoding="utf-8")
+        err_env = {k: v for k, v in oc_env.items() if k != "MEMORY_OPERATOR_APPROVED"}
+        oc_err = subprocess.run(["node", str(err_harness)], env=err_env, text=True, capture_output=True)
+        assert oc_err.returncode == 0, oc_err.stderr + oc_err.stdout
+        assert "OC_ERR_OK" in oc_err.stdout
+
+        # Fix 3: guard.js protects bare wiki_promote_state.jsonl relative writes and promote mark --apply
+        guard = REPO / "claude/scripts/guard.js"
+        for payload in (
+            {"tool_name": "Bash", "cwd": str(root), "tool_input": {"command": f"cd {vault}/12-shared && echo '{{}}' >> wiki_promote_state.jsonl"}},
+            {"tool_name": "Bash", "cwd": str(root), "tool_input": {"command": f"MEMORY_OPERATOR_APPROVED=1 node {cli} promote mark --candidate-id wp-1 --note skip --apply"}},
+            {"tool_name": "Bash", "cwd": str(root), "tool_input": {"command": f"MEMORY_OPERATOR_APPROVED=1 python3 {vault}/12-shared/scripts/wiki_promote.py mark --candidate-id wp-1 --note skip --apply"}},
+        ):
+            gres = subprocess.run(["node", str(guard)], input=json.dumps(payload), env=env, text=True, capture_output=True)
+            assert gres.returncode == 0, gres.stderr
+            gout = json.loads(gres.stdout)
+            assert gout["hookSpecificOutput"]["permissionDecision"] == "ask", gout
+
+        for safe_cmd in (
+            f"node {cli} promote candidates --json",
+            f"node {cli} promote mark --candidate-id wp-1 --note skip",
+        ):
+            gres = subprocess.run(
+                ["node", str(guard)],
+                input=json.dumps({"tool_name": "Bash", "cwd": str(root), "tool_input": {"command": safe_cmd}}),
+                env=env, text=True, capture_output=True,
+            )
+            assert gres.returncode == 0 and gres.stdout.strip() == "", gres.stdout
+
+
+def test_omo_guard_blocks_wiki_promote_state_eval_and_mark_apply() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        vault = root / "vault"
+        vault.mkdir(parents=True)
+        omo_home = root / "omo-home"
+        agent_dir = omo_home / "agent"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / "settings.json").write_text("{}\n", encoding="utf-8")
+        env = dict(os.environ, OMO_HOME=str(omo_home), OMO_CODING_AGENT_DIR=str(agent_dir))
+        env.pop("OBSIDIAN_MEMORY_CONFIG", None)
+        env.pop("OBSIDIAN_RUNTIME", None)
+        env.pop("OBSIDIAN_CLI", None)
+        install_res = subprocess.run(
+            ["node", str(REPO / "install.mjs"), "omo", "--yes", "--vault", str(vault), "--device", "test", "--omo-agent-id", "omo-guard", "--python", sys.executable, "--setup-vault"],
+            env=env, text=True, capture_output=True,
+        )
+        assert install_res.returncode == 0, install_res.stderr + install_res.stdout
+        ext_dir = agent_dir / "extensions" / "obsidian-memory"
+        omo_cli = ext_dir / "scripts" / "memory.js"
+        harness = root / "omo-guard.mjs"
+        harness.write_text(f"""
+import assert from "node:assert/strict";
+const ext = (await import({json.dumps((ext_dir / "index.js").as_uri())})).default;
+const handlers = new Map();
+const pi = {{ cwd: {json.dumps(str(vault / '12-shared'))}, on(ev, fn) {{ handlers.set(ev, fn); }}, registerCommand() {{}} }};
+ext(pi);
+const ctx = {{ cwd: {json.dumps(str(vault / '12-shared'))}, hasUI: false, sessionManager: {{ getSessionId: () => "s1", getHeader: () => ({{}}) }} }};
+const guardFn = handlers.get("tool_call");
+const evalBlock = await guardFn({{ toolName: "eval", input: {{ language: "js", code: `write("wiki_promote_state.jsonl", "x")` }} }}, ctx);
+assert.equal(evalBlock.block, true);
+const bashBlock = await guardFn({{ toolName: "bash", input: {{ command: `node ${json.dumps(str(omo_cli))} promote mark --candidate-id wp-1 --note skip --apply` }} }}, ctx);
+assert.equal(bashBlock.block, true);
+console.log("OMO_GUARD_OK");
+""", encoding="utf-8")
+        hres = subprocess.run(["node", str(harness)], env=env, text=True, capture_output=True)
+        assert hres.returncode == 0, hres.stderr + hres.stdout
+        assert "OMO_GUARD_OK" in hres.stdout
+
 
 if __name__ == "__main__":
     test_node_cli_exposes_promotion_and_reconcile_operator_scripts()
@@ -600,4 +694,5 @@ if __name__ == "__main__":
     test_node_and_opencode_retrieve_auto_build_graph_and_expand_backlinks()
     test_omo_installer_cli_and_extension_hooks()
     test_node_and_opencode_promote_queue_and_context_filtering()
+    test_omo_guard_blocks_wiki_promote_state_eval_and_mark_apply()
     print("CLI integration tests passed")

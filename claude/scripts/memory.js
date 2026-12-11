@@ -281,7 +281,7 @@ const OPS = [
   "memory_gates", "next_best_tests", "vault_lock", "auto_apply",
 ];
 
-function py(script, args, cwd) {
+function py(script, args, cwd, { propagateExit = false } = {}) {
   const full = path.join(S.vaultPath, script);
   if (!fs.existsSync(full)) fail(`${script} not installed — run: node memory.js setup --apply`);
   try {
@@ -292,6 +292,13 @@ function py(script, args, cwd) {
       env: toolEnv(S),
     }).trimEnd();
   } catch (e) {
+    if (propagateExit) {
+      const outText = (e.stdout || "").trimEnd();
+      const errText = (e.stderr || "").trimEnd();
+      if (outText) process.stdout.write(`${outText}\n`);
+      if (errText) process.stderr.write(`${errText}\n`);
+      process.exit(typeof e.status === "number" && e.status !== 0 ? e.status : 1);
+    }
     return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim();
   }
 }
@@ -369,9 +376,11 @@ function main() {
         if (created.length) out += `\n  created ${created.join(", ")}`;
       }
       break;
-    case "lint":
-      out = py("12-shared/scripts/wiki_lint.py", passthroughArgs());
+    case "lint": {
+      const lintArgs = passthroughArgs();
+      out = py("12-shared/scripts/wiki_lint.py", lintArgs, undefined, { propagateExit: lintArgs.includes("--json") });
       break;
+    }
     case "intake":
       out = py("12-shared/scripts/raw_intake.py", ["scan", ...passthroughArgs()]);
       break;
@@ -394,7 +403,7 @@ function main() {
       const retrieveArgs = [text];
       if (flags.limit !== undefined) retrieveArgs.push("--limit", String(flags.limit));
       if (flags.json) retrieveArgs.push("--json");
-      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir);
+      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "recall": {
@@ -408,15 +417,16 @@ function main() {
       if (typeof flags.type === "string") recallArgs.push("--type", flags.type);
       if (flags.limit !== undefined) recallArgs.push("--limit", String(flags.limit));
       if (flags.json) recallArgs.push("--json");
-      out = py("12-shared/scripts/memory_recall.py", recallArgs);
+      out = py("12-shared/scripts/memory_recall.py", recallArgs, undefined, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "op": {
       const [name, ...opArgs] = passthroughArgs();
       if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);
-      const agentOps = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"];
+      const agentOps = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"];
       if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
-      out = py(`12-shared/scripts/${name}.py`, opArgs);
+      const propagateOp = opArgs.includes("--json") || name === "wiki_promote" || name === "promotion";
+      out = py(`12-shared/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
       break;
     }
     case "promote": {
@@ -426,19 +436,21 @@ function main() {
       const args = [sub, ...restArgs];
       if (!args.includes("--vault")) args.push("--vault", S.vaultPath);
       if (!args.includes("--agent-id")) args.push("--agent-id", S.agentId);
-      if ((sub === "candidates" || sub === "propose") && !args.includes("--runtime-root")) {
+      if (["candidates", "propose", "mark"].includes(sub) && !args.includes("--runtime-root")) {
         args.push("--runtime-root", runtimeRoot(S.vaultPath));
       }
-      out = py("12-shared/scripts/wiki_promote.py", args);
+      out = py("12-shared/scripts/wiki_promote.py", args, undefined, { propagateExit: true });
       break;
     }
-    case "gates":
-      out = py("12-shared/scripts/memory_gates.py", ["check-all", ...passthroughArgs()]);
+    case "gates": {
+      const gatesArgs = ["check-all", ...passthroughArgs()];
+      out = py("12-shared/scripts/memory_gates.py", gatesArgs, undefined, { propagateExit: gatesArgs.includes("--json") });
       break;
+    }
     case "auto-apply": {
       const args = passthroughArgs();
       if (!args.length) args.push("plan");
-      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args]);
+      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args], undefined, { propagateExit: args.includes("--json") });
       break;
     }
     case "context":

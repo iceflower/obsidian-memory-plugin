@@ -55,7 +55,7 @@ function pathReason(target, S) {
     return `memory_decisions.md is an append-only shared log. Add new decisions with \`node "${S.cli}" decision "..."\`; changing or superseding an existing decision needs user approval.`;
   }
   if (target === path.join(realish(S.sharedRoot), "wiki_promote_state.jsonl")) {
-    return "wiki_promote_state.jsonl tracks memory-to-wiki promotion state. Change it only through `wiki_promote.py` or `promotion.py`, never by hand.";
+    return "wiki_promote_state.jsonl tracks memory-to-wiki promotion state. Modify it only via `wiki_promote.py` / `promotion.py` with explicit user approval for `--apply`.";
   }
   return null;
 }
@@ -63,6 +63,8 @@ function pathReason(target, S) {
 // Redirections, in-place editors, file-moving commands and script-level writes.
 const WRITE_PATTERN =
   /(^|[^<>&0-9])>>?(?!&)|\btee\b|\b(sed|perl)\b[^|;&]*\s-[a-zA-Z]*i|\b(rm|mv|cp|touch|truncate|dd|ln|rsync|install|unlink)\b|open\([^)]*['"][wax+]|write_text|writeFile|appendFile|\.write\(/;
+const PROMOTE_STATE_APPLY_RE =
+  /(?:\bmemory\.js["']?\s+(?:op\s+wiki_promote|promote)\s+mark\b|\bwiki_promote\.py["']?\s+mark\b)[^;\n|&]*\s--apply\b/;
 
 function bashCandidates(command, bases) {
   const raw = [];
@@ -70,7 +72,7 @@ function bashCandidates(command, bases) {
   raw.push(...(command.match(/[^\s'"`;|&<>()=]+/g) || []));
   const out = new Set();
   for (const c of raw) {
-    if (!c.includes("/") && !/^12-|memory_decisions\.md|^raw-sources/.test(c)) continue;
+    if (!c.includes("/") && !/^12-|memory_decisions\.md|wiki_promote_state\.jsonl|^raw-sources/.test(c)) continue;
     const p = expandHome(c.replace(/\\/g, "").trim());
     if (path.isAbsolute(p)) out.add(realish(p));
     else for (const b of bases) out.add(realish(path.resolve(b, p)));
@@ -80,8 +82,13 @@ function bashCandidates(command, bases) {
 
 function decideBash(input, S) {
   const command = String((input.tool_input || {}).command || "");
-  if (!command || !WRITE_PATTERN.test(command)) return null;
-  if (/memory\.js["']?\s+(done|focus|decision|correction|backlog|search|status|setup|promote)\b/.test(command) && !/[>|]|\b(rm|mv|cp|sed|tee)\b/.test(command)) return null;
+  if (!command) return null;
+  if (PROMOTE_STATE_APPLY_RE.test(command)) {
+    const reason = pathReason(path.join(realish(S.sharedRoot), "wiki_promote_state.jsonl"), S);
+    if (reason) return `[Bash] ${reason}`;
+  }
+  if (!WRITE_PATTERN.test(command)) return null;
+  if (/memory\.js["']?\s+(done|focus|decision|correction|backlog|search|status|setup|promote)\b/.test(command) && !/[>|]|\b(rm|mv|cp|sed|tee)\b/.test(command) && !/\s--apply\b/.test(command)) return null;
   const cwd = input.cwd || process.cwd();
   const bases = [cwd, ...[...command.matchAll(/\bcd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)].map((m) => path.resolve(cwd, expandHome(m[1].replace(/^["']|["']$/g, ""))))];
   for (const target of bashCandidates(command, bases)) {

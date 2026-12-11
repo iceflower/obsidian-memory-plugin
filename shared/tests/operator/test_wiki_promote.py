@@ -462,9 +462,210 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
         assert any("Move Pinpoint UI to :20001" in c["text"] for c in payload["candidates"])
 
 
+def test_index_minimal_gfm_separator_not_overwritten() -> None:
+    wp = load("wiki_promote")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "vault"
+        write(
+            vault / "wiki/index.md",
+            """---
+title: "Wiki Index"
+type: domain
+created: 2026-01-01
+updated: 2026-01-01
+status: active
+---
+
+## Entities
+
+| File | Type | Domain | Date |
+| - | - | - | - |
+| — | — | — | — |
+
+## Concepts
+
+| File | Domain | Date |
+| - | - | - |
+""",
+        )
+        next_idx = wp._update_index(
+            (vault / "wiki/index.md").read_text(encoding="utf-8"),
+            [
+                ("wiki/entities/Kotlin.md", "entities", {"entity_type": "tool", "domain": "backend"}),
+                ("wiki/concepts/Subsequence.md", "concepts", {"domain": "algo"}),
+            ],
+            "2026-12-11",
+        )
+        assert "| - | - | - | - |" in next_idx
+        assert "| - | - | - |" in next_idx
+        assert "| [[Kotlin]] | tool | backend | 2026-12-11 |" in next_idx
+        assert "| [[Subsequence]] | algo | 2026-12-11 |" in next_idx
+
+
+def test_custom_private_root_discovery_and_drawer_enforcement() -> None:
+    wp = load("wiki_promote")
+    prev_agent = os.environ.get("OBSIDIAN_AGENT_ID")
+    prev_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "vault"
+            runtime = root / "runtime"
+            base_vault(vault)
+            write(
+                vault / "custom-priv-agent/memory_corrections.md",
+                "## 2026-12-10 — Custom root pitfall\n- Error: missed path\n- Fix: use OBSIDIAN_PRIVATE_ROOT\n",
+            )
+            queued_cid = wp.make_candidate_id("done", "agent-x", "2026-12-11|Custom queued item")
+            write(
+                vault / "custom-priv-agent/wiki-promote-queue.jsonl",
+                json.dumps({
+                    "candidate_id": queued_cid,
+                    "source_kind": "done",
+                    "source_path": "custom-priv-agent/memory_active.md",
+                    "date": "2026-12-11",
+                    "title": "Custom queued item",
+                    "text": "Custom queued item",
+                    "agent_id": "agent-x",
+                }) + "\n",
+            )
+            os.environ["OBSIDIAN_AGENT_ID"] = "agent-x"
+            os.environ["OBSIDIAN_PRIVATE_ROOT"] = "custom-priv-agent"
+
+            res = wp.discover_candidates(vault, runtime_root=runtime, agent_id="agent-x")
+            cids = {c["candidate_id"] for c in res["candidates"]}
+            corr_cid = wp.make_candidate_id("correction", "agent-x", "2026-12-10|Custom root pitfall")
+            assert queued_cid in cids and corr_cid in cids
+
+            wing_text = (
+                "---\ntitle: Custom Priv Wing\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\n---\n\n"
+                "## Decisions\n- [함정] Honor OBSIDIAN_PRIVATE_ROOT [[drawer-2026-12-11-priv]].\n"
+            )
+            ev = [("custom-priv-agent/memory_corrections.md", 1, "## 2026-12-10 — Custom root pitfall")]
+            try:
+                wp.build_proposal(
+                    vault_root=vault,
+                    runtime_root=runtime,
+                    agent_id="agent-x",
+                    candidate_ids=[corr_cid],
+                    scope="project_wing",
+                    mode="new_page",
+                    targets=[("wiki/wings/custom-wing.md", wing_text)],
+                    evidence=ev,
+                    today="2026-12-11",
+                )
+            except wp.promotion.ProposalError as exc:
+                assert "drawer" in str(exc)
+            else:
+                raise AssertionError("custom private_root evidence must require a locked drawer")
+
+            prop = wp.build_proposal(
+                vault_root=vault,
+                runtime_root=runtime,
+                agent_id="agent-x",
+                candidate_ids=[corr_cid],
+                scope="project_wing",
+                mode="new_page",
+                targets=[("wiki/wings/custom-wing.md", wing_text)],
+                evidence=ev,
+                today="2026-12-11",
+                drawer_slug="priv",
+                auto_drawer=True,
+            )["proposal"]
+            wp.promotion.approve_proposal(runtime_root=runtime, proposal_id=prop["proposal_id"], operator_approved=True, note="ok")
+            wp.promotion.apply_proposal(vault_root=vault, runtime_root=runtime, proposal_id=prop["proposal_id"], operator_approved=True)
+            assert (vault / "wiki/drawers/drawer-2026-12-11-priv.md").is_file()
+    finally:
+        if prev_agent is None:
+            os.environ.pop("OBSIDIAN_AGENT_ID", None)
+        else:
+            os.environ["OBSIDIAN_AGENT_ID"] = prev_agent
+        if prev_priv is None:
+            os.environ.pop("OBSIDIAN_PRIVATE_ROOT", None)
+        else:
+            os.environ["OBSIDIAN_PRIVATE_ROOT"] = prev_priv
+
+
+def test_concurrent_state_ledger_append_and_mark_lock() -> None:
+    wp = load("wiki_promote")
+    vlock = load("vault_lock")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vault = root / "vault"
+        runtime = root / "runtime"
+        base_vault(vault)
+        write(
+            vault / "12-shared/memory_decisions.md",
+            "- 2026-12-11: Rule A for wiki. Status: active.\n- 2026-12-11: Rule B for skip. Status: active.\n",
+        )
+        cid_a = wp.make_candidate_id("decision", "12-shared", "Rule A for wiki")
+        cid_b = wp.make_candidate_id("decision", "12-shared", "Rule B for skip")
+        prop = wp.build_proposal(
+            vault_root=vault,
+            runtime_root=runtime,
+            agent_id="agent-a",
+            candidate_ids=[cid_a],
+            scope="project_wing",
+            mode="new_page",
+            targets=[(
+                "wiki/wings/concurrent-wing.md",
+                "---\ntitle: Concurrent\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\n---\n\n- [결정] Rule A.\n",
+            )],
+            evidence=[("12-shared/memory_decisions.md", 1, "Rule A for wiki")],
+            today="2026-12-11",
+        )["proposal"]
+
+        # Concurrent mark --apply changes 12-shared/wiki_promote_state.jsonl before proposal A applies
+        wp.mark_state(
+            vault_root=vault,
+            runtime_root=runtime,
+            agent_id="agent-b",
+            candidate_ids=[cid_b],
+            status="skipped",
+            scope="memory_only",
+            note="concurrent mark",
+            apply=True,
+            operator_approved=True,
+        )
+
+        # Proposal A still applies cleanly and preserves both rows in append-only ledger
+        wp.promotion.approve_proposal(runtime_root=runtime, proposal_id=prop["proposal_id"], operator_approved=True, note="ok")
+        wp.promotion.apply_proposal(vault_root=vault, runtime_root=runtime, proposal_id=prop["proposal_id"], operator_approved=True)
+        rows = [
+            json.loads(line)
+            for line in (vault / "12-shared/wiki_promote_state.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert [r["candidate_id"] for r in rows] == [cid_b, cid_a], rows
+
+        # Active external vault_lock lease on wiki-promote-state blocks mark_state --apply
+        vlock.acquire(vault, "wiki-promote-state", agent_id="other-agent", device_id="other-dev", apply=True)
+        try:
+            wp.mark_state(
+                vault_root=vault,
+                runtime_root=runtime,
+                agent_id="agent-a",
+                candidate_ids=["wp-deadbeef0000"],
+                status="deferred",
+                scope="memory_only",
+                note="should fail while locked",
+                apply=True,
+                operator_approved=True,
+            )
+        except wp.promotion.ProposalError as exc:
+            assert "locked" in str(exc)
+        else:
+            raise AssertionError("mark_state --apply must fail while another owner holds wiki-promote-state lock")
+        finally:
+            vlock.release(vault, "wiki-promote-state", agent_id="other-agent", device_id="other-dev", apply=True)
+
+
 if __name__ == "__main__":
     test_candidate_discovery_sources_and_all_agents()
     test_tiered_identifier_sanitization_and_secret_blocking()
     test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings()
     test_supersede_atomic_decision_sync_and_mark()
+    test_index_minimal_gfm_separator_not_overwritten()
+    test_custom_private_root_discovery_and_drawer_enforcement()
+    test_concurrent_state_ledger_append_and_mark_lock()
     print("wiki_promote tests passed")

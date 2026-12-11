@@ -744,11 +744,15 @@ const OPS = [
   "compile_drawers", "graph_review", "session_registry", "operator_readiness", "script_auditor",
   "memory_gates", "next_best_tests", "vault_lock", "auto_apply",
 ]
-const AGENT_OPS = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"]
+const AGENT_OPS = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"]
 
-function runPy(roots, script, args = [], cwd) {
+function runPy(roots, script, args = [], cwd, { throwOnError = false } = {}) {
   const full = join(roots.vaultPath, script)
-  if (!existsSync(full)) return `${script} not installed. Run the memory_setup tool (apply=true) first.`
+  if (!existsSync(full)) {
+    const msg = `${script} not installed. Run the memory_setup tool (apply=true) first.`
+    if (throwOnError) throw new Error(msg)
+    return msg
+  }
   try {
     return execFileSync(CFG.python, [full, ...args], {
       cwd: cwd || roots.vaultPath,
@@ -758,7 +762,12 @@ function runPy(roots, script, args = [], cwd) {
       env: toolEnv(),
     }).trimEnd()
   } catch (e) {
-    return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim()
+    const stdoutText = (e.stdout || "").trimEnd()
+    const stderrText = (e.stderr || "").trimEnd()
+    if (throwOnError) {
+      throw new Error([stderrText, stdoutText].filter(Boolean).join("\n") || `exit ${e.status ?? 1}`)
+    }
+    return `${stdoutText}\n${stderrText}\n(exit ${e.status})`.trim()
   }
 }
 
@@ -886,7 +895,7 @@ export default {
             try {
               return { content: await execute(input || {}) }
             } catch (e) {
-              return { content: `error: ${e.message}` }
+              return { content: `error: ${e.message}`, isError: true }
             }
           },
         })
@@ -1085,7 +1094,7 @@ export default {
           const args = [action, ...extra]
           if (!args.includes("--vault")) args.push("--vault", roots.vaultPath)
           if (!args.includes("--agent-id")) args.push("--agent-id", AGENT_ID)
-          if ((action === "candidates" || action === "propose") && !args.includes("--runtime-root")) {
+          if (["candidates", "propose", "mark"].includes(action) && !args.includes("--runtime-root")) {
             args.push("--runtime-root", runtimeRoot(roots.vaultPath))
           }
           if (action === "candidates") {
@@ -1096,7 +1105,7 @@ export default {
           } else if (input.json && !args.includes("--json")) {
             args.push("--json")
           }
-          return runPy(roots, "12-shared/scripts/wiki_promote.py", args)
+          return runPy(roots, "12-shared/scripts/wiki_promote.py", args, undefined, { throwOnError: true })
         })
 
       add("raw_intake", "INGEST step 1-3: hash RAW files in 'raw-sources/00 RAW INBOX' and 'raw-sources/pdfs' (or given vault-relative paths) and classify new/known/conflict/blocked_zero_byte. apply=true appends manifest rows for NEW files only. Never ingest conflict/zero-byte files.",
@@ -1144,7 +1153,8 @@ export default {
           if (!OPS.includes(input.name)) return `unknown op: ${input.name}`
           const args = splitArgs(input.args)
           if (AGENT_OPS.includes(input.name) && !args.includes("--agent")) args.push("--agent", AGENT_ID)
-          return runPy(roots, `12-shared/scripts/${input.name}.py`, args)
+          const throwOnError = args.includes("--json") || input.name === "wiki_promote" || input.name === "promotion"
+          return runPy(roots, `12-shared/scripts/${input.name}.py`, args, undefined, { throwOnError })
         })
     })
 

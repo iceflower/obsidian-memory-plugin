@@ -232,18 +232,103 @@ def matching_wiki_targets(wiki_index: list[tuple[str, str, str]], text: str) -> 
     return matches
 
 
-def _agent_roots(vault_root: Path, agent_id: str, all_agents: bool) -> list[tuple[str, Path]]:
+def _validate_private_rel(private_rel: str) -> str:
+    pure = PurePosixPath(str(private_rel or "").strip())
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        raise promotion.ProposalError(f"unsafe private_root path: {private_rel}")
+    norm = pure.as_posix().rstrip("/")
+    top = pure.parts[0]
+    if not norm or top in {"12-shared", "wiki", "raw-sources", "templates"}:
+        raise promotion.ProposalError(f"private_root cannot point inside canonical folder: {private_rel}")
+    return norm
+
+
+def _routing_private_roots(vault_root: Path) -> dict[str, str]:
+    routing_path = vault_root / "12-shared/memory_routing.json"
+    if not routing_path.is_file():
+        return {}
+    try:
+        data = json.loads(routing_path.read_text(encoding="utf-8", errors="ignore"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    agents = data.get("agents")
+    if not isinstance(agents, dict):
+        return {}
+    out: dict[str, str] = {}
+    for aid, info in agents.items():
+        if not isinstance(info, dict):
+            continue
+        raw = str(info.get("vault_private_root") or "").strip()
+        if not raw:
+            continue
+        try:
+            out[str(aid)] = _validate_private_rel(raw)
+        except promotion.ProposalError:
+            continue
+    return out
+
+
+def _resolve_private_rel(vault_root: Path, agent_id: str, private_root: str | None = None) -> str:
+    if private_root is not None and private_root.strip():
+        return _validate_private_rel(private_root)
+    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
+    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+    if env_priv and (not env_agent or env_agent == agent_id):
+        return _validate_private_rel(env_priv)
+    routed = _routing_private_roots(vault_root).get(agent_id)
+    if routed:
+        return routed
+    return f"12-{agent_id}"
+
+
+def _is_private_evidence_path(vault_root: Path, path_rel: str, own_private_rel: str) -> bool:
+    norm = PurePosixPath(str(path_rel or "")).as_posix().rstrip("/")
+    if not norm or norm == "12-shared" or norm.startswith("12-shared/"):
+        return False
+    if norm.startswith("12-"):
+        return True
+    private_prefixes = {own_private_rel.rstrip("/"), *_routing_private_roots(vault_root).values()}
+    for prefix in private_prefixes:
+        clean = prefix.rstrip("/")
+        if clean and (norm == clean or norm.startswith(f"{clean}/")):
+            return True
+    return False
+
+
+def _agent_roots(
+    vault_root: Path,
+    agent_id: str,
+    all_agents: bool,
+    private_root: str | None = None,
+) -> list[tuple[str, Path]]:
+    own_rel = _resolve_private_rel(vault_root, agent_id, private_root)
+    _reject_symlink_components(vault_root, own_rel, "private root")
+    own_path = vault_root / own_rel
     if not all_agents:
-        return [(agent_id, vault_root / f"12-{agent_id}")]
+        return [(agent_id, own_path)]
+
     roots: list[tuple[str, Path]] = []
+    seen_resolved: set[Path] = set()
+
+    def _add(aid: str, candidate: Path) -> None:
+        resolved = candidate.resolve()
+        if resolved in seen_resolved:
+            return
+        seen_resolved.add(resolved)
+        roots.append((aid, candidate))
+
+    _add(agent_id, own_path)
+    for aid, rel_path in sorted(_routing_private_roots(vault_root).items()):
+        candidate = vault_root / rel_path
+        if candidate.is_dir() and not candidate.is_symlink():
+            _reject_symlink_components(vault_root, rel_path, "private root")
+            _add(aid, candidate)
     for child in sorted(vault_root.iterdir()):
         if not child.is_dir() or child.is_symlink():
             continue
         if not child.name.startswith("12-") or child.name == "12-shared":
             continue
-        roots.append((child.name[3:], child))
-    if not any(aid == agent_id for aid, _ in roots):
-        roots.append((agent_id, vault_root / f"12-{agent_id}"))
+        _add(child.name[3:], child)
     return roots
 
 
@@ -489,6 +574,7 @@ def discover_candidates(
     *,
     runtime_root: Path | None = None,
     agent_id: str = "codex",
+    private_root: str | None = None,
     all_agents: bool = False,
     include_drafts: bool = False,
     source_kinds: list[str] | tuple[str, ...] | None = None,
@@ -508,7 +594,7 @@ def discover_candidates(
     wiki_index = _wiki_targets_index(root)
 
     raw_items: list[dict] = []
-    roots = _agent_roots(root, agent_id, all_agents)
+    roots = _agent_roots(root, agent_id, all_agents, private_root=private_root)
     if "queue" in selected_kinds:
         for aid, private_dir in roots:
             raw_items.extend(_scan_queue(root, aid, private_dir))
@@ -667,7 +753,8 @@ def _insert_row_in_section(index_text: str, heading: str, row: str, fallback_hea
         block = [lines[start], "", *fallback_header, row]
         next_lines = [*lines[:start], *block, *lines[start + 1 :]]
         return "\n".join(next_lines).rstrip("\n") + "\n"
-    for i in table_lines:
+    # Skip table header (0) and GFM separator (1) so minimal `| - | - |` separators are never overwritten.
+    for i in table_lines[2:]:
         if re.match(r"^\|\s*[—-]\s*\|", lines[i].strip()):
             lines[i] = row
             return "\n".join(lines).rstrip("\n") + "\n"
@@ -801,6 +888,7 @@ def build_proposal(
     vault_root: Path,
     runtime_root: Path,
     agent_id: str,
+    private_root: str | None = None,
     candidate_ids: list[str],
     scope: str,
     mode: str,
@@ -819,6 +907,7 @@ def build_proposal(
 ) -> dict:
     root = vault_root.expanduser().resolve()
     agent_id = _validate_agent_id(agent_id)
+    own_private_rel = _resolve_private_rel(root, agent_id, private_root)
     if scope not in {"core_wiki", "project_wing", "both"}:
         raise promotion.ProposalError(f"unsupported scope: {scope}")
     if mode not in {"additive", "new_page", "supersede"}:
@@ -928,7 +1017,7 @@ def build_proposal(
         if drawer_stem.casefold() not in linked_drawers:
             raise promotion.ProposalError(f"target page must link [[{drawer_stem}]] so drawer is not orphaned")
 
-    private_evidence = [p for p, _, _ in evidence if p.startswith("12-") and not p.startswith("12-shared/")]
+    private_evidence = [p for p, _, _ in evidence if _is_private_evidence_path(root, p, own_private_rel)]
     if private_evidence:
         existing_linked = [s for s in linked_drawers if (root / f"wiki/drawers/{s}.md").is_file()]
         if not created_drawer_rel and not existing_linked:
@@ -1032,7 +1121,7 @@ def build_proposal(
                 STATE_REL,
                 old_state + new_rows,
                 "append promoted candidates to shared promotion state ledger",
-                expect_missing=not state_path.exists(),
+                append_text=new_rows,
             )
         )
 
@@ -1058,6 +1147,7 @@ def build_proposal(
 def mark_state(
     *,
     vault_root: Path,
+    runtime_root: Path | None = None,
     agent_id: str,
     candidate_ids: list[str],
     status: str,
@@ -1096,11 +1186,14 @@ def mark_state(
         return {"mode": "dry-run", "target": STATE_REL, "records": records}
     if not operator_approved:
         raise promotion.ProposalError("MEMORY_OPERATOR_APPROVED=1 is required to apply wiki_promote mark")
+    eff_runtime = runtime_root.expanduser().resolve() if runtime_root else promotion.default_runtime_root(root)
     state_path = root / STATE_REL
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    with state_path.open("a", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    new_rows = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records)
+    with promotion.ledger_lock(root, eff_runtime, agent_id=agent_id, note="wiki_promote mark"):
+        old_state = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+        if old_state and not old_state.endswith("\n"):
+            old_state += "\n"
+        promotion._atomic_write(state_path, (old_state + new_rows).encode("utf-8"), "mark")
     return {"mode": "applied", "target": STATE_REL, "records": records}
 
 
@@ -1120,6 +1213,7 @@ def main(argv: list[str] | None = None) -> int:
     c_parser.add_argument("--vault", default=str(default_vault), type=Path)
     c_parser.add_argument("--runtime-root", type=Path)
     c_parser.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", "codex"))
+    c_parser.add_argument("--private-root")
     c_parser.add_argument("--all-agents", action="store_true")
     c_parser.add_argument("--include-drafts", action="store_true")
     c_parser.add_argument("--source-kinds", default=",".join(DEFAULT_SOURCE_KINDS))
@@ -1130,6 +1224,7 @@ def main(argv: list[str] | None = None) -> int:
     p_parser.add_argument("--vault", default=str(default_vault), type=Path)
     p_parser.add_argument("--runtime-root", type=Path)
     p_parser.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", "codex"))
+    p_parser.add_argument("--private-root")
     p_parser.add_argument("--candidate-id", action="append", default=[])
     p_parser.add_argument("--scope", required=True, choices=["core_wiki", "project_wing", "both"])
     p_parser.add_argument("--mode", required=True, choices=["additive", "new_page", "supersede"])
@@ -1150,6 +1245,7 @@ def main(argv: list[str] | None = None) -> int:
 
     m_parser = sub.add_parser("mark")
     m_parser.add_argument("--vault", default=str(default_vault), type=Path)
+    m_parser.add_argument("--runtime-root", type=Path)
     m_parser.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", "codex"))
     m_parser.add_argument("--candidate-id", action="append", required=True)
     m_parser.add_argument("--status", default="skipped", choices=["skipped", "deferred"])
@@ -1168,6 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
                 vroot,
                 runtime_root=rroot,
                 agent_id=args.agent_id,
+                private_root=args.private_root,
                 all_agents=args.all_agents,
                 include_drafts=args.include_drafts,
                 source_kinds=kinds,
@@ -1184,6 +1281,7 @@ def main(argv: list[str] | None = None) -> int:
                 vault_root=vroot,
                 runtime_root=rroot,
                 agent_id=args.agent_id,
+                private_root=args.private_root,
                 candidate_ids=args.candidate_id,
                 scope=args.scope,
                 mode=args.mode,
@@ -1203,6 +1301,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = mark_state(
                 vault_root=args.vault,
+                runtime_root=args.runtime_root,
                 agent_id=args.agent_id,
                 candidate_ids=args.candidate_id,
                 status=args.status,
