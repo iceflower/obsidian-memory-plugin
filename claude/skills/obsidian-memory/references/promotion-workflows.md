@@ -22,6 +22,34 @@ CLI op promotion apply --runtime-root "$RUNTIME" --vault-root "$VAULT" --proposa
 
 Reject a pending proposal with `CLI op promotion reject --runtime-root "$RUNTIME" --proposal-id prop_... --reason "..."` and the approval environment. A rejected or applied proposal cannot be applied again.
 
+## Wiki Promote (Memory → LLM Wiki)
+
+Discover untriaged memory items across `wiki-promote-queue.jsonl`, `12-shared/memory_decisions.md`, `memory_corrections.md`, active `lessons/`, and `Recently Done`:
+
+```bash
+CLI promote candidates --all-agents --json
+```
+
+Build a proposal (`--scope core_wiki|project_wing|both`, `--mode additive|new_page|supersede`):
+
+```bash
+CLI promote propose \
+  --candidate-id wp-... \
+  --scope both --mode additive \
+  --target wiki/entities/Kotlin.md --replacement /tmp/kotlin.md \
+  --target wiki/wings/upsight-server.md --replacement /tmp/wing.md \
+  --drawer-slug kotlin-kover --auto-drawer \
+  --evidence '12-claude-macbook/memory_corrections.md:10:## 2026-12-10 — Kotlin Kover issue' \
+  --json
+```
+
+Rules enforced by `wiki_promote.py`:
+- Core Wiki targets reject private IPv4s, `*.ts.net` hosts, and emails (generalize them there; keep specifics in `wiki/wings/` and `wiki/drawers/`). Secrets are rejected everywhere.
+- Private-origin evidence (`12-{agent}/...`) requires a locked `wiki/drawers/drawer-*.md` snapshot linked from the target page.
+- Added wiki content must carry an epistemic tag (`[실측]`, `[함정]`, `[결정]`), and `scope=both` requires a `0-hop` `[[wing-...]]` link inside a Core Wiki target.
+- `--mode supersede --supersede-decision-line N` updates the wiki/wing page (`## History`) and marks line `N` in `12-shared/memory_decisions.md` `Status: superseded` in one atomic proposal.
+- Non-wiki items (`memory_only`) are recorded with `CLI promote mark --candidate-id wp-... --status skipped --scope memory_only --note "..." --apply` (`MEMORY_OPERATOR_APPROVED=1`).
+
 ## Wiki Reconcile
 
 Discover pages whose linked summaries are newer:
@@ -149,16 +177,16 @@ This step creates no summary or Wiki page. Continue with the normal INGEST proce
 ```json
 "autoApply": {
   "enabled": true,
-  "proposals": {"kinds": ["memory_consolidate", "wiki_reconcile", "memory_activity", "graph_review", "lesson_activation"],
+  "proposals": {"kinds": ["memory_consolidate", "wiki_reconcile", "wiki_promote", "memory_activity", "graph_review", "lesson_activation"],
                 "maxChangedLines": 80,
-                "allowTargets": ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-{agent}/"],
+                "allowTargets": ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-shared/wiki_promote_state.jsonl", "12-{agent}/"],
                 "appendOnly": ["12-shared/memory_decisions.md", "*.jsonl", "wiki/log.md"]},
   "lessons": {"enabled": true, "types": ["case"], "minConfirmed": 3, "minConfidence": 4, "maxContradicted": 0},
   "recall": {"enabled": true, "limit": 5, "maxChars": 1500}
 }
 ```
 
-- Proposals: only this agent's pending proposals are considered. A proposal is applied only when its kind is allow-listed, it has not expired, and every target is allow-listed and unchanged since the proposal (sha256). The diff must fit `maxChangedLines`, append-only targets must be pure appends, and the added text must contain no secret patterns. Such a proposal gets an approval (note `auto-apply policy <sha>`) and is applied through `promotion.py`. RAW paths and other agents' roots are always refused.
+- Proposals: only this agent's pending proposals are considered. A proposal is applied only when its kind is allow-listed, it has not expired, and every target is allow-listed and unchanged since the proposal (sha256). The diff must fit `maxChangedLines`, append-only targets must be pure appends (`wiki/log.md` also permits chronological top prepend), and the added text must contain no secret patterns. For `wiki_promote`, only `mode: "additive"` proposals that append to existing canonical wiki pages (plus new locked `wiki/drawers/*.md` files) are auto-applied; `new_page`, `supersede`, and line-removing edits always require human approval. Such a proposal gets an approval (note `auto-apply policy <sha>`) and is applied through `promotion.py`. RAW paths and other agents' roots are always refused.
 - Lessons: a `status: draft` lesson becomes a `lesson_activation` proposal that sets `status: active`, `auto_activated: true`, and `auto_activated_at`. This happens only when the lesson has the right type (default `case` only; patterns and principles still need human review per `lesson_lint`), meets the confirmed/confidence/contradicted thresholds, and passes `lesson_lint` as active. The context marks such rules `(auto)` until a human sets `human_reviewed: true`.
 - Trigger: after each session-draft save (PreCompact/SessionEnd/Stop/OpenCode compaction). The run is throttled to once per 10 minutes and never blocks the hook. Manual commands: `CLI auto-apply plan|run|audit`.
 - Audit and undo: every applied, skipped, or failed decision is recorded in `<runtime>/auto-apply/audit.jsonl`. `MEMORY_OPERATOR_APPROVED=1 CLI auto-apply rollback --proposal-id prop_...` restores `old_text` if the target still equals what auto-apply wrote.

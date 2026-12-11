@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import difflib
 import hashlib
@@ -11,9 +12,12 @@ import os
 import re
 import sys
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+
+import vault_lock
 
 
 SCHEMA_VERSION = 1
@@ -30,6 +34,7 @@ class ChangeSpec:
     description: str = ""
     expected_sha256: str | None = None
     expect_missing: bool = False
+    append_text: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,7 +113,7 @@ def _change_dict(vault_root: Path, item: ChangeSpec) -> dict:
             tofile=f"b/{item.target_path}",
         )
     )
-    return {
+    out = {
         "target_path": item.target_path,
         "description": item.description,
         "expected_sha256": actual_sha256,
@@ -116,6 +121,11 @@ def _change_dict(vault_root: Path, item: ChangeSpec) -> dict:
         "new_text": item.new_text,
         "unified_diff": diff,
     }
+    if item.append_text is not None:
+        if not item.append_text:
+            raise ProposalError(f"append_text must be non-empty for {item.target_path}")
+        out["append_text"] = item.append_text
+    return out
 
 
 def create_proposal(
@@ -130,6 +140,7 @@ def create_proposal(
     verification: list[str],
     rollback: str = "restore old_text for every target and remove newly created targets",
     expires_at: str | None = None,
+    metadata: dict | None = None,
 ) -> dict:
     ensure_runtime_root(vault_root, runtime_root)
     if not kind or not agent_id:
@@ -162,6 +173,8 @@ def create_proposal(
         "rollback": rollback,
         "verification": verification,
     }
+    if metadata is not None:
+        proposal["metadata"] = metadata
     destination = runtime_root / "proposals" / f"{proposal_id}.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(proposal, ensure_ascii=False, indent=2) + "\n"
@@ -278,6 +291,68 @@ def _atomic_write(target: Path, data: bytes, label: str) -> None:
         raise
 
 
+@contextlib.contextmanager
+def ledger_lock(
+    vault_root: Path,
+    runtime_root: Path,
+    *,
+    agent_id: str,
+    lock_name: str = "wiki-promote-state",
+    ttl: int = 60,
+    note: str = "",
+    timeout: float = 5.0,
+):
+    resolved_vault = vault_root.expanduser().resolve()
+    runtime = ensure_runtime_root(resolved_vault, runtime_root)
+    lock_dir = runtime / "locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    local_lock = lock_dir / f"{vault_lock.lock_slug(lock_name)}.lock"
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(local_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise ProposalError(f"promotion ledger local lock timeout: {lock_name}")
+            time.sleep(0.01)
+    safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "-", str(agent_id or "")).strip("-.") or "agent"
+    raw_dev = os.environ.get("OBSIDIAN_DEVICE_ID") or "local"
+    device_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_dev).strip("-.") or "local"
+    lease_acquired = False
+    try:
+        try:
+            vault_lock.acquire(
+                resolved_vault,
+                lock_name,
+                agent_id=safe_agent,
+                device_id=device_id,
+                ttl=ttl,
+                note=note,
+                apply=True,
+            )
+            lease_acquired = True
+        except vault_lock.LockError as exc:
+            raise ProposalError(f"promotion state ledger is locked: {exc}") from exc
+        yield
+    finally:
+        if lease_acquired:
+            try:
+                vault_lock.release(
+                    resolved_vault,
+                    lock_name,
+                    agent_id=safe_agent,
+                    device_id=device_id,
+                    apply=True,
+                )
+            except vault_lock.LockError:
+                pass
+        if fd is not None:
+            os.close(fd)
+        local_lock.unlink(missing_ok=True)
+
+
 def apply_proposal(
     *,
     vault_root: Path,
@@ -320,46 +395,71 @@ def apply_proposal(
     if approved_record.get("proposal_sha256", proposal_sha256) != proposal_sha256:
         raise ProposalError("approved lifecycle record does not match the proposal")
 
-    targets = []
-    for change in proposal["changes"]:
-        relative = change["target_path"]
-        pure = PurePosixPath(relative)
-        if pure.is_absolute() or ".." in pure.parts or not pure.parts:
-            raise ProposalError(f"unsafe canonical target: {relative}")
-        parts = pure.parts
-        relative = pure.as_posix()
-        if parts[0] == "raw-sources":
-            raise ProposalError(f"RAW paths are not canonical apply targets: {relative}")
-        if parts[0].startswith("12-") and parts[0] != "12-shared":
-            if parts[0] != f"12-{proposal['agent_id']}":
-                raise ProposalError(f"another agent's private path is forbidden: {relative}")
-        target = _relative_file(vault_root, relative)
-        current = target.read_bytes() if target.exists() else None
-        expected = change["expected_sha256"]
-        if expected is None and current is not None:
-            raise ProposalError(f"new target already exists: {relative}")
-        if expected is not None and (current is None or _sha(current) != expected):
-            raise ProposalError(f"target changed after proposal creation: {relative}")
-        targets.append((target, current))
+    has_append = any(change.get("append_text") is not None for change in proposal["changes"])
+    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
+    allowed_private = {f"12-{proposal['agent_id']}"}
+    if env_priv and (not env_agent or env_agent == proposal["agent_id"]):
+        priv_parts = PurePosixPath(env_priv).parts
+        if priv_parts:
+            allowed_private.add(priv_parts[0])
 
-    try:
-        for (target, _), change in zip(targets, proposal["changes"]):
-            _atomic_write(target, change["new_text"].encode("utf-8"), proposal_id)
-        record = {
-            "status": "applied",
-            "at": _now(),
-            "approval_sha256": approval["approval_sha256"],
-            "targets": [change["target_path"] for change in proposal["changes"]],
-        }
-        _append_lifecycle(runtime_root, proposal_id, record)
-        return record
-    except Exception:
-        for target, current in targets:
-            if current is None:
-                target.unlink(missing_ok=True)
-            else:
-                _atomic_write(target, current, f"{proposal_id}.rollback")
-        raise
+    targets = []
+    lock_ctx = (
+        ledger_lock(vault_root, runtime_root, agent_id=proposal["agent_id"], note=f"apply {proposal_id}")
+        if has_append
+        else contextlib.nullcontext()
+    )
+    with lock_ctx:
+        for change in proposal["changes"]:
+            relative = change["target_path"]
+            pure = PurePosixPath(relative)
+            if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+                raise ProposalError(f"unsafe canonical target: {relative}")
+            parts = pure.parts
+            relative = pure.as_posix()
+            if parts[0] == "raw-sources":
+                raise ProposalError(f"RAW paths are not canonical apply targets: {relative}")
+            if parts[0].startswith("12-") and parts[0] != "12-shared":
+                if parts[0] not in allowed_private:
+                    raise ProposalError(f"another agent's private path is forbidden: {relative}")
+            target = _relative_file(vault_root, relative)
+            current = target.read_bytes() if target.exists() else None
+            append_text = change.get("append_text")
+            if append_text is not None:
+                if not isinstance(append_text, str) or not append_text:
+                    raise ProposalError(f"invalid append_text for {relative}")
+                current_text = current.decode("utf-8") if current is not None else ""
+                if current_text and not current_text.endswith("\n"):
+                    current_text += "\n"
+                chunk = append_text if append_text.endswith("\n") else f"{append_text}\n"
+                targets.append((target, current, (current_text + chunk).encode("utf-8")))
+                continue
+            expected = change["expected_sha256"]
+            if expected is None and current is not None:
+                raise ProposalError(f"new target already exists: {relative}")
+            if expected is not None and (current is None or _sha(current) != expected):
+                raise ProposalError(f"target changed after proposal creation: {relative}")
+            targets.append((target, current, change["new_text"].encode("utf-8")))
+
+        try:
+            for target, _, write_bytes in targets:
+                _atomic_write(target, write_bytes, proposal_id)
+            record = {
+                "status": "applied",
+                "at": _now(),
+                "approval_sha256": approval["approval_sha256"],
+                "targets": [change["target_path"] for change in proposal["changes"]],
+            }
+            _append_lifecycle(runtime_root, proposal_id, record)
+            return record
+        except Exception:
+            for target, current, _ in targets:
+                if current is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _atomic_write(target, current, f"{proposal_id}.rollback")
+            raise
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -40,6 +40,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fnmatch
 import hashlib
@@ -53,8 +54,8 @@ from pathlib import Path, PurePosixPath
 import promotion
 from _operator_utils import markdown_table, vault_root
 
-DEFAULT_KINDS = ["memory_consolidate", "wiki_reconcile", "memory_activity", "graph_review", "lesson_activation"]
-DEFAULT_ALLOW = ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-{agent}/"]
+DEFAULT_KINDS = ["memory_consolidate", "wiki_reconcile", "wiki_promote", "memory_activity", "graph_review", "lesson_activation"]
+DEFAULT_ALLOW = ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-shared/wiki_promote_state.jsonl", "12-{agent}/"]
 DEFAULT_APPEND_ONLY = ["12-shared/memory_decisions.md", "*.jsonl", "wiki/log.md"]
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----", re.IGNORECASE),
@@ -162,6 +163,41 @@ def _pending_proposals(runtime_root: Path) -> list[dict]:
     return out
 
 
+def _is_log_additive(old: str, new: str) -> bool:
+    if not old:
+        return True
+    if new.startswith(old) or new.endswith(old):
+        return True
+    match = re.search(r"^##\s+", old, re.MULTILINE)
+    if match:
+        prefix, tail = old[: match.start()], old[match.start() :]
+        return new.startswith(prefix) and new.endswith(tail)
+    return False
+
+
+def _non_empty_body_lines(text: str) -> list[str]:
+    match = re.match(r"\A---\s*\n.*?\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    body = text[match.end() :] if match else text
+    out: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        # Keep GFM minimal separators (`| - | - |`) verifiable; skip only blank/em-dash placeholders & comments.
+        if not stripped or stripped == "—" or re.match(r"^\|\s*—\s*\|", stripped):
+            continue
+        if stripped.startswith("<!--") and stripped.endswith("-->"):
+            continue
+        out.append(stripped)
+    return out
+
+
+def _is_body_subsequence(old_text: str, new_text: str) -> bool:
+    old_lines = _non_empty_body_lines(old_text)
+    if not old_lines:
+        return True
+    new_iter = iter(_non_empty_body_lines(new_text))
+    return all(line in new_iter for line in old_lines)
+
+
 def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, now: dt.datetime | None = None) -> list[str]:
     """Return reasons the proposal is NOT eligible (empty list = eligible)."""
     now = now or _now()
@@ -171,12 +207,25 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
         reasons.append(f"belongs to agent {proposal.get('agent_id')}")
     if proposal.get("kind") not in rules["kinds"]:
         reasons.append(f"kind {proposal.get('kind')} not allow-listed")
+    if proposal.get("kind") == "wiki_promote":
+        meta = proposal.get("metadata") or {}
+        if meta.get("mode") != "additive":
+            reasons.append(f"wiki_promote mode {meta.get('mode') or 'unknown'} requires human approval")
+        for change in proposal.get("changes", []):
+            target = str(change.get("target_path", ""))
+            if target.startswith("wiki/") and not target.startswith("wiki/drawers/"):
+                if change.get("expected_sha256") is None:
+                    reasons.append(f"{target}: new canonical wiki page requires human approval")
+                elif target not in {"wiki/index.md", "wiki/log.md"}:
+                    if not _is_body_subsequence(change.get("old_text", ""), change.get("new_text", "")):
+                        reasons.append(f"{target}: modifying, reordering, or removing existing wiki lines requires human approval")
     try:
         expires = dt.datetime.fromisoformat(str(proposal.get("expires_at", "")).replace("Z", "+00:00"))
         if expires.tzinfo is None or expires <= now:
             reasons.append("expired")
     except ValueError:
         reasons.append("invalid expires_at")
+    own_private = _private_root(agent_id)
     total = 0
     for change in proposal.get("changes", []):
         target = str(change.get("target_path", ""))
@@ -187,18 +236,32 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
         top = pure.parts[0]
         if top == "raw-sources":
             reasons.append(f"RAW target {target}")
-        if top.startswith("12-") and top not in {"12-shared", f"12-{agent_id}"}:
+        if top.startswith("12-") and top not in {"12-shared", f"12-{agent_id}", own_private}:
             reasons.append(f"other agent's private target {target}")
         if not any(_pattern_match(target, p, agent_id) for p in rules["allowTargets"]):
             reasons.append(f"target not allow-listed {target}")
+        append_chunk = change.get("append_text")
+        if append_chunk is not None:
+            if not any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]):
+                reasons.append(f"append-only target required for append_text {target}")
+            if not isinstance(append_chunk, str) or not append_chunk:
+                reasons.append(f"invalid append_text in {target}")
+            elif any(p.search(append_chunk) for p in SECRET_PATTERNS):
+                reasons.append(f"secret-like text in {target}")
+            total += len(str(append_chunk).splitlines())
+            continue
         path = vault / target
         current = path.read_bytes() if path.is_file() else None
         expected = change.get("expected_sha256")
         if (expected is None and current is not None) or (expected is not None and (current is None or _sha(current) != expected)):
             reasons.append(f"target changed since proposal {target}")
         old, new = change.get("old_text", ""), change.get("new_text", "")
-        if any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]) and not new.startswith(old):
-            reasons.append(f"append-only target rewritten {target}")
+        if any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]):
+            if target == "wiki/log.md":
+                if not _is_log_additive(old, new):
+                    reasons.append(f"append-only target rewritten {target}")
+            elif not new.startswith(old):
+                reasons.append(f"append-only target rewritten {target}")
         if any(p.search(_added_text(old, new)) for p in SECRET_PATTERNS):
             reasons.append(f"secret-like text in {target}")
         total += _changed_lines(change.get("unified_diff", ""))
@@ -374,19 +437,48 @@ def rollback(*, vault: Path, runtime_root: Path, proposal_id: str, operator_appr
     proposal = promotion._load(runtime_root, proposal_id)
     if promotion.proposal_status(runtime_root, proposal_id) != "applied":
         raise AutoApplyError("only an applied proposal can be rolled back")
-    plans = []
-    for change in proposal["changes"]:
-        target = promotion._relative_file(vault, change["target_path"])
-        current = target.read_bytes() if target.exists() else None
-        if current is None or _sha(current) != _sha(change["new_text"].encode("utf-8")):
-            raise AutoApplyError(f"target changed after apply, roll back by hand: {change['target_path']}")
-        plans.append((target, change))
-    for target, change in plans:
-        if change.get("expected_sha256") is None:
-            target.unlink()
-        else:
-            promotion._atomic_write(target, change["old_text"].encode("utf-8"), f"{proposal_id}.undo")
-    record = {"status": "rolled_back", "at": _iso(_now()), "targets": [c["target_path"] for _, c in plans]}
+    has_append = any(c.get("append_text") is not None for c in proposal["changes"])
+    lock_ctx = (
+        promotion.ledger_lock(
+            vault,
+            runtime_root,
+            agent_id=str(proposal.get("agent_id") or "auto-apply"),
+            note=f"rollback {proposal_id}",
+        )
+        if has_append
+        else contextlib.nullcontext()
+    )
+    with lock_ctx:
+        plans = []
+        for change in proposal["changes"]:
+            target = promotion._relative_file(vault, change["target_path"])
+            current = target.read_bytes() if target.exists() else None
+            append_chunk = change.get("append_text")
+            if append_chunk is not None:
+                if current is None:
+                    raise AutoApplyError(f"target changed after apply, roll back by hand: {change['target_path']}")
+                current_text = current.decode("utf-8")
+                chunk = str(append_chunk) if str(append_chunk).endswith("\n") else f"{append_chunk}\n"
+                idx = current_text.rfind(chunk)
+                if idx == -1:
+                    raise AutoApplyError(f"target changed after apply, roll back by hand: {change['target_path']}")
+                restored = current_text[:idx] + current_text[idx + len(chunk) :]
+                plans.append((target, change, restored))
+                continue
+            if current is None or _sha(current) != _sha(change["new_text"].encode("utf-8")):
+                raise AutoApplyError(f"target changed after apply, roll back by hand: {change['target_path']}")
+            plans.append((target, change, None))
+        for target, change, restored in plans:
+            if restored is not None:
+                if not restored and change.get("expected_sha256") is None:
+                    target.unlink()
+                else:
+                    promotion._atomic_write(target, restored.encode("utf-8"), f"{proposal_id}.undo")
+            elif change.get("expected_sha256") is None:
+                target.unlink()
+            else:
+                promotion._atomic_write(target, change["old_text"].encode("utf-8"), f"{proposal_id}.undo")
+    record = {"status": "rolled_back", "at": _iso(_now()), "targets": [c["target_path"] for _, c, _ in plans]}
     promotion._append_lifecycle(runtime_root, proposal_id, record)
     _audit(runtime_root, {"at": record["at"], "proposal_id": proposal_id, "kind": proposal.get("kind"), "decision": "rolled_back", "targets": record["targets"]})
     return record

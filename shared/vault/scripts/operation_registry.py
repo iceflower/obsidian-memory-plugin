@@ -37,6 +37,7 @@ OPERATIONS: tuple[Operation, ...] = (
     Operation("graph_review", "Prepare graph action review batches; mark decisions and propose approved wikilinks.", "mutating", True, ["12-shared/graph", "wiki"], "review_state", [S + "graph_review.py list", "mark/propose only with MEMORY_OPERATOR_APPROVED=1; wiki edits go through promotion"], "graph_review.py"),
     Operation("promotion", "Inspect, approve, reject, and apply immutable canonical change proposals.", "mutating", True, ["wiki", "12-shared", "12-{agent}"], "promotion_records", ["show the exact patch; approve and apply only with MEMORY_OPERATOR_APPROVED=1"], "promotion.py"),
     Operation("wiki_reconcile", "Build evidence-bound Wiki update, conflict, and supersession proposals.", "mutating", True, ["wiki"], "proposal", ["verify path+line+quote evidence and keep canonical files unchanged before apply"], "wiki_reconcile.py"),
+    Operation("wiki_promote", "Discover memory-to-wiki candidates, build drawer/wing/core Wiki promotion proposals, and mark memory-only items.", "mutating", True, ["wiki", "12-shared", "12-{agent}"], "proposal", [S + "wiki_promote.py candidates --json", "apply proposals via promotion.py and mark only with MEMORY_OPERATOR_APPROVED=1"], "wiki_promote.py"),
     Operation("memory_consolidate", "Build session/drawer promotion proposals without activating lessons or rewriting memory automatically.", "mutating", True, ["12-{agent}", "12-shared", "wiki"], "proposal", ["review exact changes and preserve source drafts and drawers"], "memory_consolidate.py"),
     Operation("memory_recall", "Recall scoped lexical and metadata candidates from approved memory and Wiki pages.", "read_only", False, ["12-{agent}", "12-shared", "wiki"], "advisory_report", ["exclude other private roots, drafts, RAW, and superseded memory by default"], "memory_recall.py"),
     Operation("memory_activity", "Record private activity, build approved shared activity proposals, and claim handoffs once (cross-device lease via vault_lock).", "mutating", True, ["12-shared/memory_activity.jsonl", "12-shared/locks"], "proposal", ["deduplicate events, reject secrets, and claim handoffs once"], "memory_activity.py"),
@@ -69,7 +70,7 @@ OPERATIONS: tuple[Operation, ...] = (
 )
 
 
-CLI_BACKENDS = {"context", "autosave", "drafts", "lint", "intake", "record", "graph", "recall"}
+CLI_BACKENDS = {"context", "autosave", "drafts", "lint", "intake", "record", "graph", "recall", "promote"}
 
 
 def backend_issues(scripts_dir: Path | None = None) -> list[str]:

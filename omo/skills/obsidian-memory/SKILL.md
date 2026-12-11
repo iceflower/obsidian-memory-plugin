@@ -36,9 +36,9 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 └── 12-shared/scripts, graph/      # shared operator/graph tools (Python)
 ```
 
-For wiki work use the `obsidian-memory-wiki` skill (`$obsidian-memory-wiki`, `$obsidian-memory-wiki-ingest`, `$obsidian-memory-wiki-lint`, or `/skill:obsidian-memory-wiki`); for operator tools use `$obsidian-memory-vault-ops`.
+For wiki work use the `obsidian-memory-wiki` skill (`$obsidian-memory-wiki`, `$obsidian-memory-wiki-ingest`, `$obsidian-memory-wiki-promote`, `$obsidian-memory-wiki-lint`, or `/skill:obsidian-memory-wiki`); for operator tools use `$obsidian-memory-vault-ops`.
 
-**Separation:** private = my own work context / shared = stable rules common to agents / wiki = source-based knowledge. Do not mix them.
+**Separation:** private = my own work context / shared = stable rules common to agents / wiki = source-based knowledge + distilled empirical/decision pages via `$obsidian-memory-wiki-promote`. Do not dump raw operational noise into the wiki.
 
 ## What happens automatically (extension hooks)
 
@@ -63,6 +63,7 @@ When Code Mode (`eval`) is active and `bash` is eval-only, invoke it inside an `
 | Improvement idea | `CLI backlog "<idea>" --impact H --effort L` | memory_improvements_backlog |
 | Search | `CLI search "<regex>"` (`--all`: include other agents' folders) | all vault `*.md` |
 | Approved scoped recall | `CLI recall "<query>" --cwd . --json` | current agent + shared active memory + Wiki; read-only candidates |
+| Promote memory to Wiki | `CLI promote [candidates\|propose\|mark] ...` | Core Wiki + `wiki/wings/` + locked `wiki/drawers/` |
 | Status / init / draft list | `CLI status` · `CLI init` · `CLI drafts` | |
 
 - To **replace or tidy** Current Focus/Blockers in `memory_active.md`, editing directly with `edit` / `write` / `apply_patch` is fine (my private file). Move finished focus items to Recently Done; when Recently Done exceeds 15 lines, prune the oldest — it is a live snapshot, not a journal.
@@ -77,6 +78,7 @@ When Code Mode (`eval`) is active and `bash` is eval-only, invoke it inside an `
 | Location/access method of a project, server, or tool (no passwords) | `memory_projects`/`memory_tools` section or `decision` |
 | Progress and next steps of current work | `memory_active` (focus / done) |
 | A wrong assumption, wrong path, or risky operation I made | `correction` |
+| Durable decision, field pitfall, or work discovery for the wiki | `CLI promote` (`$obsidian-memory-wiki-promote`) → Core Wiki / `wiki/wings/` |
 | Knowledge from source documents | not memory → `wiki/` (INGEST via the `obsidian-memory-wiki` skill) |
 
 **Never write:** password/token/key contents (record only the location), anything derivable from code or git history, things meaningful only to this conversation, duplicates. Before writing, check duplicates with `CLI search` → update if found.

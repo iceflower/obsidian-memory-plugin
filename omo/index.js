@@ -33,6 +33,7 @@ const VAULT_SUBCOMMANDS = [
   "gates",
   "auto-apply",
   "op",
+  "promote",
 ];
 
 const FILE_TOOLS = new Set(["write", "edit", "Write", "Edit", "multiedit", "MultiEdit", "NotebookEdit"]);
@@ -121,7 +122,7 @@ function extractEvalStringCandidates(code, cwd) {
   }
   const out = new Set();
   for (const c of raw) {
-    if (!c.includes("/") && !/^12-|memory_decisions\.md|^raw-sources|obsidian-memory\.json$/.test(c)) continue;
+    if (!c.includes("/") && !/^12-|memory_decisions\.md|wiki_promote_state\.jsonl|^raw-sources|obsidian-memory\.json$/.test(c)) continue;
     const expanded = expandHome(c.replace(/^@/, "").trim());
     if (!expanded) continue;
     out.add(realish(resolve(cwd, expanded)));

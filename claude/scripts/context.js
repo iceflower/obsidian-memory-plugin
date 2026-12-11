@@ -25,17 +25,26 @@ function stripFrontmatter(md) {
   return md.replace(/^---\n[\s\S]*?\n---\n*/, "");
 }
 
-// Decisions are a line-based log. Small → include whole. Large → repo-relevant lines + newest lines.
+function isInactiveDecision(line) {
+  return /\bStatus:\s*(?:superseded|review|archived)\b/i.test(line);
+}
+
+// Decisions are a line-based log. Exclude superseded/review/archived lines even for small files.
 function decisionsExcerpt(md, needles, maxChars) {
   const body = stripFrontmatter(md).trim();
-  if (body.length <= maxChars) return body;
-  const lines = body.split("\n").filter((l) => /^-\s/.test(l));
+  if (!body) return "";
+  const allLines = body.split("\n").filter((l) => /^-\s/.test(l));
+  if (!allLines.length) return body.length <= maxChars ? body : `${body.slice(0, maxChars)}\n...[truncated]`;
+  const activeLines = allLines.filter((l) => !isInactiveDecision(l));
+  if (!activeLines.length) return "";
+  const activeText = activeLines.join("\n");
+  if (activeText.length <= maxChars) return activeText;
   const lower = needles.map((n) => n.toLowerCase()).filter((n) => n.length >= 3);
-  const relevant = lines.filter((l) => lower.some((n) => l.toLowerCase().includes(n)));
-  const picked = [...new Set([...relevant, ...lines.slice(-20)])];
+  const relevant = activeLines.filter((l) => lower.some((n) => l.toLowerCase().includes(n)));
+  const picked = [...new Set([...relevant, ...activeLines.slice(-20)])];
   // Drop the oldest picked lines first so the newest decisions always survive the budget.
   while (picked.length > 1 && picked.join("\n").length > maxChars) picked.shift();
-  return `(${lines.length} decisions total — showing repo-relevant + newest; search for more)\n${picked.join("\n")}`;
+  return `(${activeLines.length} active decisions total — showing repo-relevant + newest; search for more)\n${picked.join("\n")}`;
 }
 
 // Section-based registries (memory_projects/tools/repos): repo-matching sections, else the first two.
@@ -58,6 +67,14 @@ function wikiSummary(vaultPath, wikiHint = "the `wiki` skill") {
     try {
       counts.push(`${d} ${fs.readdirSync(path.join(wikiDir, d)).filter((f) => f.endsWith(".md")).length}`);
     } catch {}
+  }
+  for (const d of ["wings", "drawers"]) {
+    const dir = path.join(wikiDir, d);
+    if (fs.existsSync(dir)) {
+      try {
+        counts.push(`${d} ${fs.readdirSync(dir).filter((f) => f.endsWith(".md")).length}`);
+      } catch {}
+    }
   }
   let inbox = 0;
   try {
@@ -211,7 +228,7 @@ function buildContext(cwd) {
     `- Your private root: \`${S.privateName}/\` · shared root: \`${S.sharedName}/\`` +
       (others.length ? ` · other agents (private, do NOT read/write unless the user asks): ${others.map((o) => `\`${o}/\``).join(", ")}` : ""),
     "- Prefer this vault over the built-in auto-memory directory. Load the `obsidian-memory` skill for the full write-routing rules.",
-    `- Write via CLI (keeps formats/attribution): \`${cli} done|focus|decision|correction|backlog|search|status ...\``,
+    `- Write via CLI (keeps formats/attribution): \`${cli} done|focus|decision|correction|backlog|search|status|promote ...\``,
     "  done = finished work → memory_active Recently Done · decision = durable cross-agent rule (append-only, `--by user` when the user stated it)",
     "  correction = your process mistake (`--title --error --context --cause --fix`) · search = grep the vault",
     "- Write when it makes future work safer/faster/more accurate — no performative writes. Never store secrets/passwords.",

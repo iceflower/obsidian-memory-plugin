@@ -270,16 +270,25 @@ function repoInfo(cwd) {
   return { cwd, gitRoot: root, branch, needles: [root.split(sep).pop(), remoteSlug].filter(Boolean) }
 }
 
-// Decisions are a line-based log. Small → include whole. Large → repo-relevant lines + newest lines.
+function isInactiveDecision(line) {
+  return /\bStatus:\s*(?:superseded|review|archived)\b/i.test(line)
+}
+
+// Decisions are a line-based log. Exclude superseded/review/archived lines even for small files.
 function decisionsExcerpt(md, needles, maxChars) {
   const body = stripFrontmatter(md).trim()
-  if (body.length <= maxChars) return body
-  const lines = body.split("\n").filter((l) => /^-\s/.test(l))
+  if (!body) return ""
+  const allLines = body.split("\n").filter((l) => /^-\s/.test(l))
+  if (!allLines.length) return body.length <= maxChars ? body : `${body.slice(0, maxChars)}\n...[truncated]`
+  const activeLines = allLines.filter((l) => !isInactiveDecision(l))
+  if (!activeLines.length) return ""
+  const activeText = activeLines.join("\n")
+  if (activeText.length <= maxChars) return activeText
   const lower = needles.map((n) => n.toLowerCase()).filter((n) => n.length >= 3)
-  const relevant = lines.filter((l) => lower.some((n) => l.toLowerCase().includes(n)))
-  const picked = [...new Set([...relevant, ...lines.slice(-20)])]
+  const relevant = activeLines.filter((l) => lower.some((n) => l.toLowerCase().includes(n)))
+  const picked = [...new Set([...relevant, ...activeLines.slice(-20)])]
   while (picked.length > 1 && picked.join("\n").length > maxChars) picked.shift() // keep newest
-  return `(${lines.length} decisions total — showing repo-relevant + newest; use memory_search for more)\n${picked.join("\n")}`
+  return `(${activeLines.length} active decisions total — showing repo-relevant + newest; use memory_search for more)\n${picked.join("\n")}`
 }
 
 // Section-based registries (memory_projects/tools/repos): repo-matching sections, else the first two.
@@ -302,7 +311,15 @@ function wikiSummary(vaultPath) {
       counts.push(`${d} ${readdirSync(join(wikiDir, d)).filter((f) => f.endsWith(".md")).length}`)
     } catch {}
   }
-  return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory:wiki, /obsidian-memory:wiki-ingest, /obsidian-memory:wiki-lint, /obsidian-memory:vault-ops`
+  for (const d of ["wings", "drawers"]) {
+    const dir = join(wikiDir, d)
+    if (existsSync(dir)) {
+      try {
+        counts.push(`${d} ${readdirSync(dir).filter((f) => f.endsWith(".md")).length}`)
+      } catch {}
+    }
+  }
+  return `- LLM Wiki: ${counts.join(" · ")} — before any INGEST/QUERY/LINT/graph work read \`wiki/AGENTS.md\` (memory_read path "wiki/AGENTS.md"); workflows: /obsidian-memory:wiki, /obsidian-memory:wiki-ingest, /obsidian-memory:wiki-lint, /obsidian-memory:wiki-promote, /obsidian-memory:vault-ops`
 }
 
 // Same rules as context.js lessonRules: active + (human_reviewed or auto_activated) lessons, `rule` line,
@@ -453,7 +470,7 @@ function buildContext(roots, repo) {
       (others.length ? ` · other agents (private — do NOT read/write unless the user asks): ${others.map((o) => `\`${o}/\``).join(", ")}` : ""),
     `- Language: write every vault entry (memory, decisions, corrections, wiki pages, log lines) and reply to the user in **${CFG.language}** (config \`language\`). Keep identifiers, paths and commands as-is.`,
     "- Memory tools: memory_done (finished work), memory_focus, memory_decision (durable shared rule, append-only; attribution 'user' when the user stated it), memory_correction (your process mistake), memory_backlog, memory_search, memory_recall (approved scoped candidates), memory_read, memory_append (private file; path = file name only, e.g. 'memory_active.md').",
-    "- Wiki/graph/operator tools: memory_wiki_lint, memory_raw_intake, memory_raw_record, memory_graph, memory_retrieve, memory_op. Vault install/repair/tool update: memory_setup.",
+    "- Wiki/graph/operator tools: memory_wiki_lint, memory_wiki_promote, memory_raw_intake, memory_raw_record, memory_graph, memory_retrieve, memory_op. Vault install/repair/tool update: memory_setup.",
     "- Write only when it makes future work safer/faster/more accurate. Never store secrets. No H1 duplicating the file name in vault notes.",
     "- Always use the memory_* tools; never run another agent's memory CLI/scripts (e.g. the Claude Code plugin's memory.js), which would write under that agent's id.",
     `- Session: cwd=${repo.cwd}${repo.gitRoot ? ` · repo=${repo.gitRoot.split(sep).pop()}${repo.branch ? `@${repo.branch}` : ""}` : ""}`,
@@ -614,7 +631,7 @@ function assetsDir() {
 }
 
 const SETUP_DIRS = [
-  "wiki/summaries", "wiki/entities", "wiki/concepts", "wiki/synthesis", "wiki/domains",
+  "wiki/summaries", "wiki/entities", "wiki/concepts", "wiki/synthesis", "wiki/domains", "wiki/wings", "wiki/drawers",
   "raw-sources/converted", "raw-sources/provenance", "raw-sources/pdfs", "raw-sources/00 RAW INBOX", "raw-sources/quarantine",
   "templates", "12-shared/scripts", "12-shared/graph",
 ]
@@ -722,16 +739,20 @@ function runSetup(roots, { apply = false, updateTools = false } = {}) {
 const OPS = [
   "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
   "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
-  "wiki_review", "promotion", "wiki_reconcile", "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
+  "wiki_review", "promotion", "wiki_reconcile", "wiki_promote", "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
   "inbox_triage", "raw_inbox_import", "pdf_conversion_plan", "raw_provenance", "git_raw_guard",
   "compile_drawers", "graph_review", "session_registry", "operator_readiness", "script_auditor",
   "memory_gates", "next_best_tests", "vault_lock", "auto_apply",
 ]
-const AGENT_OPS = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"]
+const AGENT_OPS = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"]
 
-function runPy(roots, script, args = [], cwd) {
+function runPy(roots, script, args = [], cwd, { throwOnError = false } = {}) {
   const full = join(roots.vaultPath, script)
-  if (!existsSync(full)) return `${script} not installed. Run the memory_setup tool (apply=true) first.`
+  if (!existsSync(full)) {
+    const msg = `${script} not installed. Run the memory_setup tool (apply=true) first.`
+    if (throwOnError) throw new Error(msg)
+    return msg
+  }
   try {
     return execFileSync(CFG.python, [full, ...args], {
       cwd: cwd || roots.vaultPath,
@@ -741,7 +762,12 @@ function runPy(roots, script, args = [], cwd) {
       env: toolEnv(),
     }).trimEnd()
   } catch (e) {
-    return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim()
+    const stdoutText = (e.stdout || "").trimEnd()
+    const stderrText = (e.stderr || "").trimEnd()
+    if (throwOnError) {
+      throw new Error([stderrText, stdoutText].filter(Boolean).join("\n") || `exit ${e.status ?? 1}`)
+    }
+    return `${stdoutText}\n${stderrText}\n(exit ${e.status})`.trim()
   }
 }
 
@@ -773,6 +799,9 @@ function permissionReason(roots, resource) {
   }
   if (parts[0] === SHARED_NAME && parts[1] === "memory_decisions.md") {
     return "memory_decisions.md is an append-only shared log — use memory_decision. Superseding entries needs user approval."
+  }
+  if (parts[0] === SHARED_NAME && parts[1] === "wiki_promote_state.jsonl") {
+    return "wiki_promote_state.jsonl tracks memory-to-wiki promotion state — change it only through wiki_promote.py or promotion.py."
   }
   if (parts[0] === "raw-sources" && ["pdfs", "00 RAW INBOX"].includes(parts[1]) && existsSync(target)) {
     return "RAW originals are never overwritten (same name + different hash → quarantine/report)."
@@ -866,7 +895,7 @@ export default {
             try {
               return { content: await execute(input || {}) }
             } catch (e) {
-              return { content: `error: ${e.message}` }
+              return { content: `error: ${e.message}`, isError: true }
             }
           },
         })
@@ -929,10 +958,39 @@ export default {
           out.push("")
         }
         out.push(`Unreviewed drafts: ${listDrafts(roots).length}`)
+        const queueLines = readSafe(join(roots.privateRoot, "wiki-promote-queue.jsonl")).split("\n").filter((l) => l.trim()).length
+        out.push(`Promote queue: ${queueLines}`)
         return out.join("\n")
       })
 
       // --- memory writes ---
+
+      const normalizePromoteKey = (text) => String(text || "").trim().replace(/\s+/g, " ").replace(/\.+$/, "").toLowerCase()
+      const makeCandidateId = (sourceKind, origin, keyText) => {
+        const seed = `${sourceKind}|${origin}|${normalizePromoteKey(keyText)}`
+        return `wp-${createHash("sha1").update(seed, "utf8").digest("hex").slice(0, 12)}`
+      }
+      const enqueuePromote = (roots, kind, sourceRel, date, title, text, noPromote) => {
+        if (noPromote) return
+        const origin = kind === "decision" ? SHARED_NAME : AGENT_ID
+        const keyText = kind === "decision" ? text : date ? `${date}|${kind === "correction" ? title : text}` : kind === "correction" ? title : text
+        const candidateId = makeCandidateId(kind, origin, keyText)
+        const queueFile = join(roots.privateRoot, "wiki-promote-queue.jsonl")
+        const existing = readSafe(queueFile)
+        if (existing && existing.split("\n").some((ln) => { try { return JSON.parse(ln).candidate_id === candidateId } catch { return false } })) return
+        const row = {
+          candidate_id: candidateId,
+          source_kind: kind,
+          source_path: sourceRel,
+          date,
+          title: oneLine(title),
+          text: oneLine(text),
+          queued_at: new Date().toISOString(),
+          agent_id: AGENT_ID,
+        }
+        mkdirSync(dirname(queueFile), { recursive: true })
+        appendFileSync(queueFile, `${JSON.stringify(row)}\n`, "utf8")
+      }
 
       add("append", `Append markdown to a private memory file in ${PRIVATE_NAME}/. path is the FILE NAME relative to the private root (e.g. 'memory_active.md'), never prefixed with '${PRIVATE_NAME}/'.`,
         { path: { type: "string" }, content: { type: "string" } }, ["path", "content"],
@@ -948,11 +1006,14 @@ export default {
         })
 
       add("done", "Record finished, meaningful work in memory_active.md → Recently Done (dated automatically).",
-        { text: { type: "string", description: "What was done, where, result/location." } }, ["text"],
+        { text: { type: "string", description: "What was done, where, result/location." }, noPromote: { type: "boolean", description: "Skip queueing for wiki promotion." } }, ["text"],
         async (input) => {
           const file = ensurePrivate(roots, "memory_active.md")
-          const line = `- ${today()}: ${oneLine(input.text)}`
+          const day = today()
+          const clean = oneLine(input.text)
+          const line = `- ${day}: ${clean}`
           writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), "Recently Done", line)), "utf8")
+          enqueuePromote(roots, "done", `${PRIVATE_NAME}/memory_active.md`, day, clean.slice(0, 80), clean, input.noPromote)
           return `${PRIVATE_NAME}/memory_active.md [Recently Done] ← ${line}`
         })
 
@@ -966,24 +1027,29 @@ export default {
         })
 
       add("decision", "Record a durable decision in the shared, append-only decisions log (12-shared/memory_decisions.md). Use for architecture contracts, routing decisions, recurring workflow rules, user preferences.",
-        { text: { type: "string" }, attribution: { type: "string", enum: ["user", "agent", "source"], description: "Who made the decision (default: agent)." } }, ["text"],
+        { text: { type: "string" }, attribution: { type: "string", enum: ["user", "agent", "source"], description: "Who made the decision (default: agent)." }, noPromote: { type: "boolean", description: "Skip queueing for wiki promotion." } }, ["text"],
         async (input) => {
           const file = join(roots.sharedRoot, "memory_decisions.md")
           mkdirSync(roots.sharedRoot, { recursive: true })
-          if (!existsSync(file)) writeFileSync(file, `---\ntype: memory-decisions\nupdated: ${today()}\n---\n\nAppend-only log of durable decisions.\n\n`, "utf8")
+          const day = today()
+          if (!existsSync(file)) writeFileSync(file, `---\ntype: memory-decisions\nupdated: ${day}\n---\n\nAppend-only log of durable decisions.\n\n`, "utf8")
           const attr = ["user", "agent", "source"].includes(input.attribution) ? input.attribution : "agent"
-          const line = `- ${today()}: ${oneLine(input.text).replace(/\s*\.?$/, ".")} Attribution: ${attr} (${AGENT_ID}). Status: active.`
+          const clean = oneLine(input.text)
+          const line = `- ${day}: ${clean.replace(/\s*\.?$/, ".")} Attribution: ${attr} (${AGENT_ID}). Status: active.`
           const cur = readSafe(file)
           writeFileSync(file, `${bumpUpdated(cur)}${cur.endsWith("\n") ? "" : "\n"}${line}\n`, "utf8")
+          enqueuePromote(roots, "decision", `${SHARED_NAME}/memory_decisions.md`, day, clean.slice(0, 80), clean, input.noPromote)
           return `Decision recorded: ${line}`
         })
 
       add("correction", "Prepend a process/logic mistake you made to memory_corrections.md (newest first).",
-        { title: { type: "string" }, error: { type: "string" }, context: { type: "string" }, cause: { type: "string" }, fix: { type: "string", description: "Concrete future behavior." } },
+        { title: { type: "string" }, error: { type: "string" }, context: { type: "string" }, cause: { type: "string" }, fix: { type: "string", description: "Concrete future behavior." }, noPromote: { type: "boolean", description: "Skip queueing for wiki promotion." } },
         ["title", "error", "fix"],
         async (input) => {
           const file = ensurePrivate(roots, "memory_corrections.md")
-          const entry = [`## ${today()} — ${oneLine(input.title)}`, `- Error: ${oneLine(input.error)}`, `- Context: ${oneLine(input.context || "-")}`,
+          const day = today()
+          const title = oneLine(input.title)
+          const entry = [`## ${day} — ${title}`, `- Error: ${oneLine(input.error)}`, `- Context: ${oneLine(input.context || "-")}`,
             `- Root cause: ${oneLine(input.cause || "-")}`, `- Fix: ${oneLine(input.fix)}`, ""].join("\n")
           const md = readSafe(file)
           const marker = "<!-- entries below -->\n"
@@ -994,7 +1060,8 @@ export default {
             next = idx === -1 ? `${md.replace(/\s*$/, "")}\n\n${entry}` : `${md.slice(0, idx)}${entry}\n${md.slice(idx)}`
           }
           writeFileSync(file, next, "utf8")
-          return `${PRIVATE_NAME}/memory_corrections.md ← prepended "${oneLine(input.title)}"`
+          enqueuePromote(roots, "correction", `${PRIVATE_NAME}/memory_corrections.md`, day, title, `${title} | Error: ${oneLine(input.error)} | Fix: ${oneLine(input.fix)}`, input.noPromote)
+          return `${PRIVATE_NAME}/memory_corrections.md ← prepended "${title}"`
         })
 
       add("backlog", "Add an improvement idea to memory_improvements_backlog.md → Active.",
@@ -1011,6 +1078,35 @@ export default {
       add("wiki_lint", "Wiki LINT (canonical-read-only; also refreshes derived 12-shared/graph/graphify-out/ unless noGraph=true): broken wikilinks, orphans, frontmatter, stale pages, converted-without-summary, index drift, duplicate entities, provenance gaps.",
         { json: { type: "boolean" }, staleDays: { type: "integer" }, noGraph: { type: "boolean", description: "Skip rebuilding derived 12-shared/graph/graphify-out/." } }, [],
         async (input) => runPy(roots, "12-shared/scripts/wiki_lint.py", [...(input.json ? ["--json"] : []), ...(input.staleDays ? ["--stale-days", String(input.staleDays)] : []), ...(input.noGraph ? ["--no-graph"] : [])]))
+
+      add("wiki_promote", "Discover unpromoted memory candidates or build/mark Memory -> Wiki promotion proposals (read-only candidates by default; canonical apply only after user approval).",
+        {
+          action: { type: "string", enum: ["candidates", "propose", "mark"], description: "Subcommand (default: candidates)." },
+          allAgents: { type: "boolean", description: "For candidates: scan all 12-*/ agent folders read-only." },
+          includeDrafts: { type: "boolean", description: "For candidates: include unreviewed session drafts." },
+          limit: { type: "integer", description: "Max candidates to return." },
+          json: { type: "boolean", description: "Emit JSON output (default true for candidates)." },
+          args: { type: "string", description: "Extra CLI args for propose/mark/candidates." },
+        }, [],
+        async (input) => {
+          const action = input.action || "candidates"
+          const extra = splitArgs(input.args)
+          const args = [action, ...extra]
+          if (!args.includes("--vault")) args.push("--vault", roots.vaultPath)
+          if (!args.includes("--agent-id")) args.push("--agent-id", AGENT_ID)
+          if (["candidates", "propose", "mark"].includes(action) && !args.includes("--runtime-root")) {
+            args.push("--runtime-root", runtimeRoot(roots.vaultPath))
+          }
+          if (action === "candidates") {
+            if (input.allAgents && !args.includes("--all-agents")) args.push("--all-agents")
+            if (input.includeDrafts && !args.includes("--include-drafts")) args.push("--include-drafts")
+            if (input.limit !== undefined && !args.includes("--limit")) args.push("--limit", String(input.limit))
+            if (input.json !== false && !args.includes("--json")) args.push("--json")
+          } else if (input.json && !args.includes("--json")) {
+            args.push("--json")
+          }
+          return runPy(roots, "12-shared/scripts/wiki_promote.py", args, undefined, { throwOnError: true })
+        })
 
       add("raw_intake", "INGEST step 1-3: hash RAW files in 'raw-sources/00 RAW INBOX' and 'raw-sources/pdfs' (or given vault-relative paths) and classify new/known/conflict/blocked_zero_byte. apply=true appends manifest rows for NEW files only. Never ingest conflict/zero-byte files.",
         { paths: { type: "array", items: { type: "string" } }, apply: { type: "boolean" } }, [],
@@ -1057,7 +1153,8 @@ export default {
           if (!OPS.includes(input.name)) return `unknown op: ${input.name}`
           const args = splitArgs(input.args)
           if (AGENT_OPS.includes(input.name) && !args.includes("--agent")) args.push("--agent", AGENT_ID)
-          return runPy(roots, `12-shared/scripts/${input.name}.py`, args)
+          const throwOnError = args.includes("--json") || input.name === "wiki_promote" || input.name === "promotion"
+          return runPy(roots, `12-shared/scripts/${input.name}.py`, args, undefined, { throwOnError })
         })
     })
 

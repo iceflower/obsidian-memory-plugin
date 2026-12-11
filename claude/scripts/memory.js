@@ -5,10 +5,10 @@
 //
 //   node memory.js status
 //   node memory.js init
-//   node memory.js done "<text>"                       # memory_active.md → Recently Done
+//   node memory.js done "<text>" [--no-promote]         # memory_active.md → Recently Done
 //   node memory.js focus "<text>"                      # memory_active.md → Current Focus (append)
-//   node memory.js decision "<text>" [--by user|agent|source]
-//   node memory.js correction --title T --error E --context C --cause R --fix F
+//   node memory.js decision "<text>" [--by user|agent|source] [--no-promote]
+//   node memory.js correction --title T --error E --context C --cause R --fix F [--no-promote]
 //   node memory.js backlog "<idea>" [--impact H|M|L] [--effort H|M|L] [--source user|session]
 //   node memory.js search "<regex>" [--all]           # --all also searches other agents' private roots
 //   node memory.js drafts                              # list unreviewed session drafts
@@ -22,13 +22,15 @@
 //   node memory.js retrieve "<query>" [--limit N] [--json]  # graph-expanded wiki/source candidates
 //   node memory.js recall "<query>" [--cwd DIR] [--type T] [--limit N] [--json]  # approved memory recall
 //   node memory.js op <name> [args...]                # run operator script (bridge_health, lesson_lint, ...)
+//   node memory.js promote [candidates|propose|mark] [args...]  # memory -> LLM Wiki promotion
 //   node memory.js gates [--no-hash] [--json]          # memory_gates check-all (read-only release gates)
 //   node memory.js auto-apply [plan|run|audit|rollback --proposal-id P]  # opt-in policy (config autoApply)
 
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const { execFileSync } = require("child_process");
-const { ensureFile, isInside, loadSettings, readSafe, today, toolEnv } = require("./lib");
+const { ensureFile, isInside, loadSettings, parseJson, readSafe, runtimeRoot, today, toolEnv } = require("./lib");
 
 const S = loadSettings();
 
@@ -121,30 +123,71 @@ function appendToSection(md, heading, line) {
   return [...lines.slice(0, start + 1), ...body, ...(after.length ? ["", ...after] : [""])].join("\n");
 }
 
-function writeActive(heading, text) {
+function normalizePromoteKey(text) {
+  return String(text || "").trim().replace(/\s+/g, " ").replace(/\.+$/, "").toLowerCase();
+}
+
+function makeCandidateId(sourceKind, origin, keyText) {
+  const seed = `${sourceKind}|${origin}|${normalizePromoteKey(keyText)}`;
+  return `wp-${crypto.createHash("sha1").update(seed, "utf8").digest("hex").slice(0, 12)}`;
+}
+
+function enqueuePromote(kind, sourceRel, date, title, text, flags = {}) {
+  if (flags["no-promote"]) return;
+  const origin = kind === "decision" ? "12-shared" : S.agentId;
+  const keyText = kind === "decision" ? text : date ? `${date}|${kind === "correction" ? title : text}` : kind === "correction" ? title : text;
+  const candidateId = makeCandidateId(kind, origin, keyText);
+  const queueFile = path.join(S.privateRoot, "wiki-promote-queue.jsonl");
+  const existing = readSafe(queueFile);
+  if (existing && existing.split("\n").some((ln) => parseJson(ln, {}).candidate_id === candidateId)) return;
+  const row = {
+    candidate_id: candidateId,
+    source_kind: kind,
+    source_path: sourceRel,
+    date,
+    title: oneLine(title),
+    text: oneLine(text),
+    queued_at: new Date().toISOString(),
+    agent_id: S.agentId,
+  };
+  fs.mkdirSync(path.dirname(queueFile), { recursive: true });
+  fs.appendFileSync(queueFile, `${JSON.stringify(row)}\n`, "utf8");
+}
+
+function writeActive(heading, text, flags = {}) {
   init();
   const file = P.active();
-  const line = heading === "Recently Done" ? `- ${today()}: ${oneLine(text)}` : `- ${oneLine(text)}`;
+  const day = today();
+  const clean = oneLine(text);
+  const line = heading === "Recently Done" ? `- ${day}: ${clean}` : `- ${clean}`;
   fs.writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), heading, line)), "utf8");
+  const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
+  if (heading === "Recently Done") enqueuePromote("done", relFile, day, clean.slice(0, 80), clean, flags);
   return `${path.relative(S.vaultPath, file)} [${heading}] ← ${line}`;
 }
 
-function decision(text, by) {
+function decision(text, by, flags = {}) {
   init();
   const attribution = ["user", "agent", "source"].includes(by) ? by : "agent";
-  const body = oneLine(text).replace(/\s*\.?$/, ".");
-  const line = `- ${today()}: ${body} Attribution: ${attribution} (${S.agentId}). Status: active.`;
+  const day = today();
+  const clean = oneLine(text);
+  const body = clean.replace(/\s*\.?$/, ".");
+  const line = `- ${day}: ${body} Attribution: ${attribution} (${S.agentId}). Status: active.`;
   const file = P.decisions();
   const current = readSafe(file);
   fs.writeFileSync(file, `${bumpUpdated(current)}${current.endsWith("\n") ? "" : "\n"}${line}\n`, "utf8");
+  const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
+  enqueuePromote("decision", relFile, day, clean.slice(0, 80), clean, flags);
   return `${path.relative(S.vaultPath, file)} ← ${line}`;
 }
 
 function correction(f) {
   if (!f.title || !f.error || !f.fix) fail("correction needs --title, --error and --fix (plus optional --context, --cause)");
   init();
+  const day = today();
+  const title = oneLine(f.title);
   const entry = [
-    `## ${today()} — ${oneLine(f.title)}`,
+    `## ${day} — ${title}`,
     `- Error: ${oneLine(f.error)}`,
     `- Context: ${oneLine(f.context || "-")}`,
     `- Root cause: ${oneLine(f.cause || "-")}`,
@@ -161,7 +204,9 @@ function correction(f) {
     next = idx === -1 ? `${md.replace(/\s*$/, "")}\n\n${entry}` : `${md.slice(0, idx)}${entry}\n${md.slice(idx)}`;
   }
   fs.writeFileSync(file, next, "utf8");
-  return `${path.relative(S.vaultPath, file)} ← prepended "${oneLine(f.title)}"`;
+  const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
+  enqueuePromote("correction", relFile, day, title, `${title} | Error: ${oneLine(f.error)} | Fix: ${oneLine(f.fix)}`, f);
+  return `${path.relative(S.vaultPath, file)} ← prepended "${title}"`;
 }
 
 function backlog(text, f) {
@@ -229,14 +274,14 @@ function listDrafts(settings = S) {
 const OPS = [
   "bridge_health", "branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board",
   "operation_registry", "release_status", "release_surface_check", "retrieval_eval", "skill_repo_audit",
-  "wiki_lint", "raw_intake", "wiki_review", "promotion", "wiki_reconcile",
+  "wiki_lint", "raw_intake", "wiki_review", "promotion", "wiki_reconcile", "wiki_promote",
   "memory_consolidate", "memory_recall", "memory_activity", "multimodal_ingest",
   "inbox_triage", "raw_inbox_import", "pdf_conversion_plan", "raw_provenance", "git_raw_guard",
   "compile_drawers", "graph_review", "session_registry", "operator_readiness", "script_auditor",
   "memory_gates", "next_best_tests", "vault_lock", "auto_apply",
 ];
 
-function py(script, args, cwd) {
+function py(script, args, cwd, { propagateExit = false } = {}) {
   const full = path.join(S.vaultPath, script);
   if (!fs.existsSync(full)) fail(`${script} not installed — run: node memory.js setup --apply`);
   try {
@@ -247,6 +292,13 @@ function py(script, args, cwd) {
       env: toolEnv(S),
     }).trimEnd();
   } catch (e) {
+    if (propagateExit) {
+      const outText = (e.stdout || "").trimEnd();
+      const errText = (e.stderr || "").trimEnd();
+      if (outText) process.stdout.write(`${outText}\n`);
+      if (errText) process.stderr.write(`${errText}\n`);
+      process.exit(typeof e.status === "number" && e.status !== 0 ? e.status : 1);
+    }
     return `${(e.stdout || "").trimEnd()}\n${(e.stderr || "").trimEnd()}\n(exit ${e.status})`.trim();
   }
 }
@@ -272,6 +324,9 @@ function status() {
   for (const key of ["active", "corrections", "backlog", "decisions"]) {
     lines.push(`${key.padEnd(13)} ${fs.existsSync(P[key]()) ? "ok" : "missing"}  ${path.relative(S.vaultPath, P[key]())}`);
   }
+  const queueFile = path.join(S.privateRoot, "wiki-promote-queue.jsonl");
+  const queueLines = readSafe(queueFile).split("\n").filter((l) => l.trim()).length;
+  lines.push(`promote_queue: ${queueLines} queued in ${path.relative(S.vaultPath, queueFile)}`);
   return lines.join("\n");
 }
 
@@ -291,15 +346,15 @@ function main() {
     }
     case "done":
       if (!text) fail("done needs text");
-      out = writeActive("Recently Done", text);
+      out = writeActive("Recently Done", text, flags);
       break;
     case "focus":
       if (!text) fail("focus needs text");
-      out = writeActive("Current Focus", text);
+      out = writeActive("Current Focus", text, flags);
       break;
     case "decision":
       if (!text) fail("decision needs text");
-      out = decision(text, flags.by);
+      out = decision(text, flags.by, flags);
       break;
     case "correction":
       out = correction(flags);
@@ -321,9 +376,11 @@ function main() {
         if (created.length) out += `\n  created ${created.join(", ")}`;
       }
       break;
-    case "lint":
-      out = py("12-shared/scripts/wiki_lint.py", passthroughArgs());
+    case "lint": {
+      const lintArgs = passthroughArgs();
+      out = py("12-shared/scripts/wiki_lint.py", lintArgs, undefined, { propagateExit: lintArgs.includes("--json") });
       break;
+    }
     case "intake":
       out = py("12-shared/scripts/raw_intake.py", ["scan", ...passthroughArgs()]);
       break;
@@ -346,7 +403,7 @@ function main() {
       const retrieveArgs = [text];
       if (flags.limit !== undefined) retrieveArgs.push("--limit", String(flags.limit));
       if (flags.json) retrieveArgs.push("--json");
-      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir);
+      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "recall": {
@@ -360,24 +417,40 @@ function main() {
       if (typeof flags.type === "string") recallArgs.push("--type", flags.type);
       if (flags.limit !== undefined) recallArgs.push("--limit", String(flags.limit));
       if (flags.json) recallArgs.push("--json");
-      out = py("12-shared/scripts/memory_recall.py", recallArgs);
+      out = py("12-shared/scripts/memory_recall.py", recallArgs, undefined, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "op": {
       const [name, ...opArgs] = passthroughArgs();
       if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);
-      const agentOps = ["branch_close_pack", "decision_review_board", "lesson_lint", "lesson_review_board"];
+      const agentOps = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"];
       if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
-      out = py(`12-shared/scripts/${name}.py`, opArgs);
+      const propagateOp = opArgs.includes("--json") || name === "wiki_promote" || name === "promotion";
+      out = py(`12-shared/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
       break;
     }
-    case "gates":
-      out = py("12-shared/scripts/memory_gates.py", ["check-all", ...passthroughArgs()]);
+    case "promote": {
+      const rawArgs = passthroughArgs();
+      const sub = !rawArgs.length || rawArgs[0].startsWith("--") ? "candidates" : rawArgs[0];
+      const restArgs = !rawArgs.length || rawArgs[0].startsWith("--") ? rawArgs : rawArgs.slice(1);
+      const args = [sub, ...restArgs];
+      if (!args.includes("--vault")) args.push("--vault", S.vaultPath);
+      if (!args.includes("--agent-id")) args.push("--agent-id", S.agentId);
+      if (["candidates", "propose", "mark"].includes(sub) && !args.includes("--runtime-root")) {
+        args.push("--runtime-root", runtimeRoot(S.vaultPath));
+      }
+      out = py("12-shared/scripts/wiki_promote.py", args, undefined, { propagateExit: true });
       break;
+    }
+    case "gates": {
+      const gatesArgs = ["check-all", ...passthroughArgs()];
+      out = py("12-shared/scripts/memory_gates.py", gatesArgs, undefined, { propagateExit: gatesArgs.includes("--json") });
+      break;
+    }
     case "auto-apply": {
       const args = passthroughArgs();
       if (!args.length) args.push("plan");
-      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args]);
+      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args], undefined, { propagateExit: args.includes("--json") });
       break;
     }
     case "context":

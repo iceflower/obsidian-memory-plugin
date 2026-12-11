@@ -174,6 +174,8 @@ Avoid bulk-loading the entire vault unless the task is explicitly an audit or mi
 | Project registry | `12-shared/memory_projects.md` |
 | Tool or command contract | `12-shared/memory_tools.md` |
 | Knowledge from source material | `wiki/`, not memory |
+| Distilled field pitfalls, empirical findings, and architecture/project decisions | `wiki/` via `wiki_promote.py` (`core_wiki` / `wiki/wings/` / locked `wiki/drawers/`) |
+| Promotion triage ledger & queue | `12-shared/wiki_promote_state.jsonl`, `12-{agent}/wiki-promote-queue.jsonl` |
 
 ---
 

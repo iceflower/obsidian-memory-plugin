@@ -9,6 +9,7 @@
     { "action": "integration.use", "resource": "skill:vault-ops", "effect": "deny" },
     { "action": "integration.use", "resource": "skill:wiki", "effect": "deny" },
     { "action": "integration.use", "resource": "skill:wiki-ingest", "effect": "deny" },
-    { "action": "integration.use", "resource": "skill:wiki-lint", "effect": "deny" }
+    { "action": "integration.use", "resource": "skill:wiki-lint", "effect": "deny" },
+    { "action": "integration.use", "resource": "skill:wiki-promote", "effect": "deny" }
   ]
 }

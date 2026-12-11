@@ -116,7 +116,7 @@ def _g_pdf_conversion_plan(root: Path, agent: str, opts: dict) -> dict:
 
 def _g_bridge_health(root: Path, agent: str, opts: dict) -> dict:
     import bridge_health
-    findings = bridge_health.collect(root)
+    findings = bridge_health.collect(root, agent=agent or None)
     blockers = [f"{f.bridge}: {f.issue}" for f in findings if f.severity == "blocker"]
     warnings = [f"{f.bridge}: {f.issue}" for f in findings if f.severity != "blocker"]
     return _gate("bridge_health", blockers, warnings, f"{len(findings)} bridge finding(s)", "python3 12-shared/scripts/bridge_health.py --status")

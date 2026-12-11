@@ -13,6 +13,8 @@ The wiki layer stores accumulated knowledge from sources. It should be linked, s
 | concept | `wiki/concepts/` | `{name}.md` | Methodology, framework, idea |
 | synthesis | `wiki/synthesis/` | `synthesis-{topic}.md` | Cross-source answer or analysis |
 | domain | `wiki/domains/` | `domain-{name}.md` | Map of Content |
+| wing | `wiki/wings/` | `{slug}.md` | Project, environment, or person context and operational decisions |
+| drawer | `wiki/drawers/` | `drawer-{date}-{slug}.md` | Locked 1st-party snapshot of session/correction/done evidence |
 
 Slug format: lowercase, hyphens instead of spaces, no special characters unless the vault explicitly supports them.
 
@@ -216,6 +218,10 @@ Do not create synthesis just because a question was answered.
 | Index drift | Add missing rows |
 | Duplicate entities | Merge and update references |
 | Provenance gaps | Repair manifest/frontmatter/source links |
+
+## Epistemic Tags & Memory Promotion
+
+When knowledge originates from agent memory (`wiki_promote.py`) rather than external literature (`summary-*`), keep it distinct with inline epistemic tags (`[실측]`, `[함정]`, `[결정]`). Universal facts/pitfalls live in `entities/`/`concepts/`/`synthesis/` (with internal IPs, `*.ts.net` hosts, and emails generalized), project/environment specifics live in `wiki/wings/`, and private-origin evidence (`12-{agent}/`) is frozen into a locked `wiki/drawers/drawer-*.md` snapshot.
 
 After LINT, log findings if they are useful for future operators.
 

@@ -36,6 +36,7 @@ PAGE_FOLDERS = {
     "concepts": "concept",
     "synthesis": "synthesis",
     "domains": "domain",
+    "wings": "wing",
 }
 REQUIRED_KEYS = ["title", "type", "created", "updated", "status"]
 SYSTEM_PAGES = {"index", "log", "AGENTS", "CLAUDE"}
@@ -271,6 +272,8 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
         expected = PAGE_FOLDERS.get(folder)
         if expected and fm.get("type") and fm.get("type") != expected:
             findings["incomplete_frontmatter"].append({"page": r, "missing": f"type={fm.get('type')} (folder expects {expected})"})
+        elif folder == "drawers" and fm.get("type") and fm.get("type") != "drawer":
+            findings["incomplete_frontmatter"].append({"page": r, "missing": f"type={fm.get('type')} (folder expects drawer)"})
 
         if incoming.get(stem.lower(), 0) == 0:
             findings["orphans"].append({"page": r})

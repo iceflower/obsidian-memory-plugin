@@ -36,9 +36,9 @@ This vault is the **primary memory store that persists across sessions**. Prefer
 └── 12-shared/scripts, graph/      # shared operator/graph tools (Python)
 ```
 
-For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operator tools use `vault-ops`.
+For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-promote`, `wiki-lint`); for operator tools use `vault-ops`.
 
-**Separation:** private = my own work context / shared = stable rules common to agents / wiki = source-based knowledge. Do not mix them.
+**Separation:** private = my own work context / shared = stable rules common to agents / wiki = source-based knowledge + distilled empirical/decision pages via `wiki-promote`. Do not dump raw operational noise into the wiki.
 
 ## What happens automatically (hooks)
 
@@ -62,6 +62,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operato
 | Improvement idea | `CLI backlog "<idea>" --impact H --effort L` | memory_improvements_backlog |
 | Search | `CLI search "<regex>"` (`--all`: include other agents' folders) | all vault `*.md` |
 | Approved scoped recall | `CLI recall "<query>" --cwd . --json` | current agent + shared active memory + Wiki; read-only candidates |
+| Promote memory to Wiki | `CLI promote [candidates\|propose\|mark] ...` | Core Wiki + `wiki/wings/` + locked `wiki/drawers/` |
 | Status / init / draft list | `CLI status` · `CLI init` · `CLI drafts` | |
 
 - To **replace or tidy** Current Focus/Blockers in `memory_active.md`, editing directly with your file edit tools is fine (my private file). Move finished focus items to Recently Done; when Recently Done exceeds 15 lines, prune the oldest — it is a live snapshot, not a journal.
@@ -76,6 +77,7 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-lint`); for operato
 | Location/access method of a project, server, or tool (no passwords) | `memory_projects`/`memory_tools` section or `decision` |
 | Progress and next steps of current work | `memory_active` (focus / done) |
 | A wrong assumption, wrong path, or risky operation I made | `correction` |
+| Durable decision, field pitfall, or work discovery for the wiki | `CLI promote` (`wiki-promote` skill) → Core Wiki / `wiki/wings/` |
 | Knowledge from source documents | not memory → `wiki/` (INGEST via the wiki skill) |
 
 **Never write:** password/token/key contents (record only the location), anything derivable from code or git history, things meaningful only to this conversation, duplicates. Before writing, check duplicates with `CLI search` → update if found.
