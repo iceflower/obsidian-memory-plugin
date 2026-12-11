@@ -120,6 +120,28 @@ def test_status_report_buckets_known_backlog_separately() -> None:
         assert "derived_reports" in report["artifact_classes"]
 
 
+def test_memory_to_wiki_bridge_tracks_untriaged_items() -> None:
+    import importlib.util as iu
+    bridge = load_module()
+    spec = iu.spec_from_file_location("wiki_promote", SCRIPTS_DIR / "wiki_promote.py")
+    assert spec and spec.loader
+    wp = iu.module_from_spec(spec)
+    sys.modules[spec.name] = wp
+    spec.loader.exec_module(wp)
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        write(root / "12-shared/memory_decisions.md", "- 2026-12-11: Untriaged decision. Status: active.\n")
+        findings = bridge.bridge_memory_to_wiki(root)
+        assert len(findings) == 1
+        assert findings[0].bridge == "memory_to_wiki" and findings[0].status == "unreviewed"
+        report = bridge.status_report(root, findings)
+        assert report["buckets"]["known_backlog"] == 1
+
+        cid = wp.make_candidate_id("decision", "12-shared", "Untriaged decision")
+        write(root / "12-shared/wiki_promote_state.jsonl", f'{{"candidate_id":"{cid}","status":"skipped"}}\n')
+        assert bridge.bridge_memory_to_wiki(root) == []
+
+
 if __name__ == "__main__":
     test_converted_without_summary_is_warn()
     test_lesson_lint_missing_from_check_all_is_blocker()
@@ -129,4 +151,5 @@ if __name__ == "__main__":
     test_articles_are_not_forced_through_raw_conversion_bridge()
     test_raw_to_converted_uses_latest_manifest_row_and_skips_superseded()
     test_status_report_buckets_known_backlog_separately()
+    test_memory_to_wiki_bridge_tracks_untriaged_items()
     print("bridge_health tests passed")

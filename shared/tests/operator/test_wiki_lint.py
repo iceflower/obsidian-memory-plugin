@@ -187,6 +187,25 @@ def test_nonstandard_annotation_delimiters() -> None:
         assert [(x["style"], x["line"]) for x in items] == [("em-dash", 10), ("colon", 11)], items
 
 
+def test_wings_and_drawers_validation() -> None:
+    lint = load("wiki_lint")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base_vault(root)
+        write(root / "wiki/wings/proj.md", page("wing", "Proj", "Evidence [[drawer-2026-12-11-x]]"))
+        write(root / "wiki/drawers/drawer-2026-12-11-x.md", page("drawer", "X", "Snapshot"))
+        f = lint.lint(root, 100000, refresh_graph=False)["findings"]
+        assert {"page": "wiki/wings/proj.md", "folder": "wings"} in f["index_drift"]
+        assert not any(x["page"] == "wiki/drawers/drawer-2026-12-11-x.md" for x in f.get("index_drift", []))
+        assert not any(x["page"] == "wiki/drawers/drawer-2026-12-11-x.md" for x in f.get("orphans", []))
+
+        # Wrong drawer frontmatter type is flagged; adding wing to index resolves wing drift/orphan
+        write(root / "wiki/index.md", "[[Alpha]] [[summary-src]] [[domain-x]] [[proj]]\n")
+        write(root / "wiki/drawers/drawer-2026-12-11-x.md", page("entity", "X", "Wrong type"))
+        f2 = lint.lint(root, 100000, refresh_graph=False)["findings"]
+        assert any(x["page"] == "wiki/drawers/drawer-2026-12-11-x.md" and "folder expects drawer" in x["missing"] for x in f2["incomplete_frontmatter"])
+
+
 if __name__ == "__main__":
     test_clean_vault_has_no_findings()
     test_detects_broken_link_orphan_index_drift_and_provenance_gap()
@@ -194,4 +213,5 @@ if __name__ == "__main__":
     test_wiki_review_candidates()
     test_lint_refreshes_derived_graph_and_supports_no_graph_and_json()
     test_nonstandard_annotation_delimiters()
+    test_wings_and_drawers_validation()
     print("wiki_lint / wiki_review tests passed")

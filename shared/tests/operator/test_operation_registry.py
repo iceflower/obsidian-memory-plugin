@@ -44,7 +44,7 @@ def test_read_only_operations_do_not_require_approval() -> None:
 def test_promotion_memory_activity_and_ingest_operations_are_registered() -> None:
     registry = load_module()
     operations = {item.name: item for item in registry.OPERATIONS}
-    for name in ["promotion", "wiki_reconcile", "memory_consolidate", "memory_activity", "multimodal_ingest"]:
+    for name in ["promotion", "wiki_reconcile", "wiki_promote", "memory_consolidate", "memory_activity", "multimodal_ingest"]:
         assert name in operations, name
         assert operations[name].mode == "mutating"
         assert operations[name].approval_required

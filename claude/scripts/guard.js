@@ -54,6 +54,9 @@ function pathReason(target, S) {
   if (target === path.join(realish(S.sharedRoot), "memory_decisions.md")) {
     return `memory_decisions.md is an append-only shared log. Add new decisions with \`node "${S.cli}" decision "..."\`; changing or superseding an existing decision needs user approval.`;
   }
+  if (target === path.join(realish(S.sharedRoot), "wiki_promote_state.jsonl")) {
+    return "wiki_promote_state.jsonl tracks memory-to-wiki promotion state. Change it only through `wiki_promote.py` or `promotion.py`, never by hand.";
+  }
   return null;
 }
 
@@ -78,7 +81,7 @@ function bashCandidates(command, bases) {
 function decideBash(input, S) {
   const command = String((input.tool_input || {}).command || "");
   if (!command || !WRITE_PATTERN.test(command)) return null;
-  if (/memory\.js["']?\s+(done|focus|decision|correction|backlog|search|status|setup)\b/.test(command) && !/[>|]|\b(rm|mv|cp|sed|tee)\b/.test(command)) return null;
+  if (/memory\.js["']?\s+(done|focus|decision|correction|backlog|search|status|setup|promote)\b/.test(command) && !/[>|]|\b(rm|mv|cp|sed|tee)\b/.test(command)) return null;
   const cwd = input.cwd || process.cwd();
   const bases = [cwd, ...[...command.matchAll(/\bcd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)].map((m) => path.resolve(cwd, expandHome(m[1].replace(/^["']|["']$/g, ""))))];
   for (const target of bashCandidates(command, bases)) {

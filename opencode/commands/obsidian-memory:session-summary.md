@@ -12,8 +12,9 @@ Scope: `$ARGUMENTS` (current | drafts | all; empty = all = current conversation 
    - **My process mistakes** → `memory_correction`
    - Improvement ideas → `memory_backlog`
    Skip anything already reflected in memory (verify with `memory_search`). Promote nothing from trivial sessions (a couple of Q&As).
-3. Change the frontmatter of processed drafts to `status: reviewed` and add `reviewed: YYYY-MM-DD` using edit tools. For drafts reviewed over 30 days ago, suggest deletion to the user (do not delete yourself).
-4. If Recently Done in memory_active.md exceeds 15 lines, prune older lines.
-5. At the end, briefly report the promoted items per file. Write vault entries and respond to the user in the configured language (`Language:` line of the memory context).
+3. Check pending wiki promotion candidates with `memory_wiki_promote` action=`candidates` and drain queued discoveries, field pitfalls, or project/architecture decisions into `wiki_promote` proposals (follow `/obsidian-memory:wiki-promote`: Core Wiki + `wiki/wings/` + locked `wiki/drawers/`, or mark trivial items `memory_only`) **before** pruning `Recently Done`.
+4. Change the frontmatter of processed drafts to `status: reviewed` and add `reviewed: YYYY-MM-DD` using edit tools. For drafts reviewed over 30 days ago, suggest deletion to the user (do not delete yourself).
+5. If Recently Done in memory_active.md exceeds 15 lines, prune older lines.
+6. At the end, briefly report the promoted items per file. Write vault entries and respond to the user in the configured language (`Language:` line of the memory context).
 
 Never use another agent's memory CLI such as the Claude Code plugin's memory.js (it records under that agent's id). Always use memory_* tools.

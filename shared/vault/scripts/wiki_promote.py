@@ -1,0 +1,1222 @@
+#!/usr/bin/env python3
+"""Evidence-bound, approval-gated Agent Memory -> LLM Wiki promotion workflow."""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sys
+from pathlib import Path, PurePosixPath
+
+import promotion
+from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, rel, vault_root
+
+
+CORE_FOLDERS = {"entities", "concepts", "synthesis"}
+ALLOWED_TARGET_FOLDERS = {"entities", "concepts", "synthesis", "wings"}
+FOLDER_TYPE = {
+    "entities": "entity",
+    "concepts": "concept",
+    "synthesis": "synthesis",
+    "wings": "wing",
+    "drawers": "drawer",
+}
+REQUIRED_KEYS = ("title", "type", "created", "updated", "status")
+EPISTEMIC_TAGS = ("[실측]", "[함정]", "[결정]")
+SOURCE_KINDS = ("queue", "decisions", "corrections", "lessons", "done", "drafts")
+DEFAULT_SOURCE_KINDS = ("queue", "decisions", "corrections", "lessons", "done")
+STATE_REL = "12-shared/wiki_promote_state.jsonl"
+DECISIONS_REL = "12-shared/memory_decisions.md"
+
+SECRET_PATTERNS = [
+    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----", re.IGNORECASE),
+    re.compile(r"\b(?:password|passwd|pwd|token|api[_-]?key|secret|access[_-]?key)\s*[:=]\s*[^\s,;]+", re.IGNORECASE),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16})\b"),
+]
+
+INTERNAL_IDENTIFIER_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "private_ip",
+        re.compile(
+            r"\b(?:"
+            r"10\.\d{1,3}\.\d{1,3}\.\d{1,3}|"
+            r"192\.168\.\d{1,3}\.\d{1,3}|"
+            r"172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|"
+            r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}"
+            r")\b"
+        ),
+    ),
+    ("tailscale", re.compile(r"\b[\w.-]+\.ts\.net\b", re.IGNORECASE)),
+    ("email", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+]
+
+MEMORY_ONLY_RE = re.compile(
+    r"(?:인라인 코멘트|다시 묻지|바로 게시|말투|인사말|오타\s*수정|단순\s*질문|resolve\s*여부|포맷\s*유지|\btrivial\b|\btypo\b|\bformatting\b)",
+    re.IGNORECASE,
+)
+PROJECT_SIGNAL_RE = re.compile(
+    r"(?:\bupsight\b|\bk3s\b|\bpinpoint\b|\brustfs\b|\bkafka\b|\bprometheus\b|\bomniroute\b|\bdario\b|\btailscale\b|"
+    r"\bfdc-\d+\b|\binf-\d+\b|\bpr\s*#\d+\b|사내|클러스터|인프라|배포|운영\s*환경|보류\s*결정|변경한다)",
+    re.IGNORECASE,
+)
+CORE_SIGNAL_RE = re.compile(
+    r"(?:\berror\b|\bbug\b|\broot\s*cause\b|\bfix\b|\bcoverage\b|\bbytecode\b|\bexpect\b|\bssh\b|\bkotlin\b|\bkover\b|"
+    r"\bpython\b|\bdocker\b|\bmdadm\b|\bsqlite\b|\bregex\b|실수|원인|함정|충돌|문법|바이트코드|오인|블로킹|실측)",
+    re.IGNORECASE,
+)
+
+
+def normalize_key_text(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip()).rstrip(".").lower()
+
+
+def make_candidate_id(source_kind: str, origin: str, key_text: str) -> str:
+    seed = f"{source_kind}|{origin}|{normalize_key_text(key_text)}"
+    return "wp-" + hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+
+def parse_frontmatter(text: str) -> dict[str, str]:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}
+    fields: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        if line.startswith((" ", "\t", "-")) or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        fields[key.strip()] = value.strip().strip('"').strip("'")
+    return fields
+
+
+def replace_frontmatter_field(text: str, key: str, value: str) -> str:
+    match = re.match(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    if not match:
+        raise promotion.ProposalError("frontmatter is missing")
+    block = match.group(1)
+    pattern = re.compile(rf"(?m)^{re.escape(key)}:[ \t]*.*$")
+    replacement = f"{key}: {value}"
+    if pattern.search(block):
+        block = pattern.sub(replacement, block, count=1)
+    else:
+        block = block.rstrip("\n") + f"\n{replacement}"
+    return text[: match.start(1)] + block + text[match.end(1) :]
+
+
+def _reject_symlink_components(vault_root: Path, relative: str, label: str) -> None:
+    cursor = vault_root
+    for part in PurePosixPath(relative).parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise promotion.ProposalError(f"{label} contains a symlink: {relative}")
+
+
+def _validate_agent_id(agent_id: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent_id or ""):
+        raise promotion.ProposalError("agent_id must be a simple identifier")
+    return agent_id
+
+
+def _load_state(vault_root: Path) -> dict[str, dict]:
+    state_path = vault_root / STATE_REL
+    latest: dict[str, dict] = {}
+    if not state_path.is_file():
+        return latest
+    for line in state_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        cid = str(row.get("candidate_id") or "").strip()
+        if cid:
+            latest[cid] = row
+    return latest
+
+
+def _pending_proposals_by_candidate(runtime_root: Path | None) -> dict[str, list[dict]]:
+    index: dict[str, list[dict]] = {}
+    if runtime_root is None:
+        return index
+    proposals_dir = runtime_root / "proposals"
+    if not proposals_dir.is_dir():
+        return index
+    now = dt.datetime.now(dt.timezone.utc)
+    for path in sorted(proposals_dir.glob("prop_*.json")):
+        try:
+            proposal = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if proposal.get("kind") != "wiki_promote":
+            continue
+        status = promotion.proposal_status(runtime_root, path.stem)
+        if status not in {"pending", "approved"}:
+            continue
+        try:
+            expires = dt.datetime.fromisoformat(str(proposal.get("expires_at", "")).replace("Z", "+00:00"))
+            if expires.tzinfo is not None and expires <= now:
+                continue
+        except ValueError:
+            continue
+        meta = proposal.get("metadata") or {}
+        for cid in meta.get("candidate_ids") or []:
+            index.setdefault(str(cid), []).append({"proposal_id": path.stem, "status": status})
+    return index
+
+
+def detect_identifier_flags(text: str) -> list[str]:
+    flags = [name for name, pattern in INTERNAL_IDENTIFIER_PATTERNS if pattern.search(text or "")]
+    return sorted(set(flags))
+
+
+def check_secrets(text: str, label: str) -> None:
+    for pattern in SECRET_PATTERNS:
+        if pattern.search(text or ""):
+            raise promotion.ProposalError(f"secret-like pattern rejected in {label}")
+
+
+def check_core_identifiers(text: str, label: str) -> None:
+    flags = detect_identifier_flags(text)
+    if flags:
+        raise promotion.ProposalError(
+            f"internal identifier(s) ({', '.join(flags)}) must be generalized before Core Wiki placement: {label}"
+        )
+
+
+def suggest_scope(text: str, source_kind: str, title: str = "") -> str:
+    combined = f"{title} {text}".strip()
+    if MEMORY_ONLY_RE.search(combined) and not CORE_SIGNAL_RE.search(combined):
+        return "memory_only"
+    has_proj = bool(PROJECT_SIGNAL_RE.search(combined) or detect_identifier_flags(combined))
+    has_core = bool(CORE_SIGNAL_RE.search(combined) or source_kind in {"correction", "lesson"})
+    if has_proj and has_core:
+        return "both"
+    if has_proj:
+        return "project_wing"
+    if has_core:
+        return "core_wiki"
+    if source_kind == "decision":
+        return "project_wing"
+    return "memory_only"
+
+
+def _wiki_targets_index(vault_root: Path) -> list[tuple[str, str, str]]:
+    wiki = vault_root / "wiki"
+    if not wiki.is_dir():
+        return []
+    targets: list[tuple[str, str, str]] = []
+    for folder in ("entities", "concepts", "synthesis", "wings"):
+        directory = wiki / folder
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.md")):
+            fm = parse_frontmatter(path.read_text(encoding="utf-8", errors="ignore")[:4000])
+            targets.append((rel(path, vault_root), path.stem.lower(), str(fm.get("title", "")).lower()))
+    return targets
+
+
+def matching_wiki_targets(wiki_index: list[tuple[str, str, str]], text: str) -> list[str]:
+    lowered = text.lower()
+    matches: list[str] = []
+    for path_rel, stem_low, title_low in wiki_index:
+        stem_tokens = stem_low.removeprefix("wing-").removeprefix("synthesis-")
+        if (len(stem_tokens) >= 3 and stem_tokens in lowered) or (len(title_low) >= 3 and title_low in lowered):
+            matches.append(path_rel)
+        if len(matches) >= 5:
+            break
+    return matches
+
+
+def _agent_roots(vault_root: Path, agent_id: str, all_agents: bool) -> list[tuple[str, Path]]:
+    if not all_agents:
+        return [(agent_id, vault_root / f"12-{agent_id}")]
+    roots: list[tuple[str, Path]] = []
+    for child in sorted(vault_root.iterdir()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        if not child.name.startswith("12-") or child.name == "12-shared":
+            continue
+        roots.append((child.name[3:], child))
+    if not any(aid == agent_id for aid, _ in roots):
+        roots.append((agent_id, vault_root / f"12-{agent_id}"))
+    return roots
+
+
+def _strip_decision_metadata(line: str) -> tuple[str, str, str]:
+    date_match = re.match(r"^\s*-\s*(\d{4}-\d{2}-\d{2}):\s*(.*)$", line)
+    date = date_match.group(1) if date_match else ""
+    rest = date_match.group(2) if date_match else re.sub(r"^\s*-\s*", "", line)
+    status_match = re.search(r"\bStatus:\s*([A-Za-z_-]+)", line, flags=re.IGNORECASE)
+    status = status_match.group(1).casefold() if status_match else "active"
+    body = re.sub(r"(?:^|\.\s+|\s+)(?:Attribution|Status|Source|Superseded-by):.*$", "", rest).strip()
+    return date, body, status
+
+
+def _scan_decisions(vault_root: Path) -> list[dict]:
+    path = vault_root / DECISIONS_REL
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    for line_no, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        if not line.strip().startswith("- "):
+            continue
+        date, body, status = _strip_decision_metadata(line)
+        if status in {"superseded", "review", "archived"} or not body:
+            continue
+        cid = make_candidate_id("decision", "12-shared", body)
+        out.append(
+            {
+                "candidate_id": cid,
+                "source_kind": "decision",
+                "origin": "12-shared",
+                "agent_id": "shared",
+                "source_path": DECISIONS_REL,
+                "line": line_no,
+                "quote": line.strip(),
+                "date": date,
+                "title": body[:80],
+                "text": body,
+                "queued": False,
+            }
+        )
+    return out
+
+
+def _scan_corrections(vault_root: Path, agent_id: str, private_dir: Path) -> list[dict]:
+    path = private_dir / "memory_corrections.md"
+    if not path.is_file():
+        return []
+    path_rel = rel(path, vault_root)
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    out: list[dict] = []
+    idx = 0
+    while idx < len(lines):
+        m = re.match(r"^##\s+(?:(\d{4}-\d{2}-\d{2})\s*[—-]\s*)?(.+)$", lines[idx].strip())
+        if not m:
+            idx += 1
+            continue
+        header_line = idx + 1
+        header_quote = lines[idx].strip()
+        date = m.group(1) or ""
+        title = m.group(2).strip()
+        body_lines: list[str] = []
+        j = idx + 1
+        while j < len(lines) and not lines[j].startswith("## "):
+            if lines[j].strip():
+                body_lines.append(lines[j].strip())
+            j += 1
+        key_text = f"{date}|{title}" if date else title
+        out.append(
+            {
+                "candidate_id": make_candidate_id("correction", agent_id, key_text),
+                "source_kind": "correction",
+                "origin": agent_id,
+                "agent_id": agent_id,
+                "source_path": path_rel,
+                "line": header_line,
+                "quote": header_quote,
+                "date": date,
+                "title": title,
+                "text": " ".join([title, *body_lines]),
+                "queued": False,
+            }
+        )
+        idx = j
+    return out
+
+
+def _scan_lessons(vault_root: Path, agent_id: str, private_dir: Path) -> list[dict]:
+    lessons_dir = private_dir / "lessons"
+    if not lessons_dir.is_dir():
+        return []
+    out: list[dict] = []
+    for path in sorted(lessons_dir.glob("*.md")):
+        if path.name.lower() == "readme.md":
+            continue
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        text = "\n".join(lines)
+        fm = parse_frontmatter(text)
+        if fm.get("status", "").casefold() != "active":
+            continue
+        lesson_id = fm.get("id") or path.stem
+        rule = fm.get("rule") or fm.get("summary") or lesson_id
+        line_no = next((i for i, ln in enumerate(lines, 1) if ln.startswith("rule:") or ln.startswith("summary:")), 1)
+        quote = lines[line_no - 1].strip() if lines else lesson_id
+        out.append(
+            {
+                "candidate_id": make_candidate_id("lesson", agent_id, lesson_id),
+                "source_kind": "lesson",
+                "origin": agent_id,
+                "agent_id": agent_id,
+                "source_path": rel(path, vault_root),
+                "line": line_no,
+                "quote": quote,
+                "date": fm.get("updated") or fm.get("created") or "",
+                "title": lesson_id,
+                "text": f"{fm.get('summary', '')} {rule}".strip(),
+                "queued": False,
+            }
+        )
+    return out
+
+
+def _scan_done(vault_root: Path, agent_id: str, private_dir: Path) -> list[dict]:
+    path = private_dir / "memory_active.md"
+    if not path.is_file():
+        return []
+    path_rel = rel(path, vault_root)
+    out: list[dict] = []
+    in_done = False
+    for line_no, line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_done = stripped[3:].strip().casefold() == "recently done"
+            continue
+        if not in_done or not stripped.startswith("- "):
+            continue
+        m = re.match(r"^\s*-\s*(?:(\d{4}-\d{2}-\d{2}):\s*)?(.+)$", stripped)
+        if not m:
+            continue
+        date = m.group(1) or ""
+        body = m.group(2).strip()
+        if not body or body == "(none)":
+            continue
+        key_text = f"{date}|{body}" if date else body
+        out.append(
+            {
+                "candidate_id": make_candidate_id("done", agent_id, key_text),
+                "source_kind": "done",
+                "origin": agent_id,
+                "agent_id": agent_id,
+                "source_path": path_rel,
+                "line": line_no,
+                "quote": stripped,
+                "date": date,
+                "title": body[:80],
+                "text": body,
+                "queued": False,
+            }
+        )
+    return out
+
+
+def _scan_queue(vault_root: Path, agent_id: str, private_dir: Path) -> list[dict]:
+    path = private_dir / "wiki-promote-queue.jsonl"
+    if not path.is_file():
+        return []
+    path_rel = rel(path, vault_root)
+    out: list[dict] = []
+    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        try:
+            row = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        kind = str(row.get("source_kind") or "").strip()
+        if kind not in {"decision", "correction", "done"}:
+            continue
+        origin = "12-shared" if kind == "decision" else str(row.get("agent_id") or agent_id)
+        date = str(row.get("date") or "")
+        title = str(row.get("title") or "")
+        text = str(row.get("text") or title)
+        if kind == "decision":
+            key_text = text
+        elif kind == "correction":
+            key_text = f"{date}|{title}" if date else title
+        else:
+            key_text = f"{date}|{text}" if date else text
+        cid = str(row.get("candidate_id") or make_candidate_id(kind, origin, key_text))
+        out.append(
+            {
+                "candidate_id": cid,
+                "source_kind": kind,
+                "origin": origin,
+                "agent_id": str(row.get("agent_id") or agent_id),
+                "source_path": path_rel,
+                "line": line_no,
+                "quote": stripped,
+                "date": date,
+                "title": title or text[:80],
+                "text": text,
+                "queued": True,
+                "queued_at": str(row.get("queued_at") or ""),
+            }
+        )
+    return out
+
+
+def _scan_drafts(vault_root: Path, agent_id: str, private_dir: Path) -> list[dict]:
+    drafts_dir = private_dir / "session-drafts"
+    if not drafts_dir.is_dir():
+        return []
+    out: list[dict] = []
+    for path in sorted(drafts_dir.glob("draft-*.md")):
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        text = "\n".join(lines)
+        fm = parse_frontmatter(text)
+        if fm.get("status", "").casefold() != "draft":
+            continue
+        title = fm.get("session_date", "") or path.stem
+        prompt_line = next((i for i, ln in enumerate(lines, 1) if ln.strip().startswith("- ") and ln.strip() != "- (none)"), 1)
+        quote = lines[prompt_line - 1].strip() if lines else path.stem
+        out.append(
+            {
+                "candidate_id": make_candidate_id("draft", agent_id, path.stem),
+                "source_kind": "draft",
+                "origin": agent_id,
+                "agent_id": agent_id,
+                "source_path": rel(path, vault_root),
+                "line": prompt_line,
+                "quote": quote,
+                "date": fm.get("session_date") or "",
+                "title": path.stem,
+                "text": text[:2000],
+                "queued": False,
+            }
+        )
+    return out
+
+
+def discover_candidates(
+    vault_root: Path,
+    *,
+    runtime_root: Path | None = None,
+    agent_id: str = "codex",
+    all_agents: bool = False,
+    include_drafts: bool = False,
+    source_kinds: list[str] | tuple[str, ...] | None = None,
+    limit: int = 50,
+) -> dict:
+    root = vault_root.expanduser().resolve()
+    agent_id = _validate_agent_id(agent_id)
+    selected_kinds = list(source_kinds or DEFAULT_SOURCE_KINDS)
+    if include_drafts and "drafts" not in selected_kinds:
+        selected_kinds.append("drafts")
+    invalid = [k for k in selected_kinds if k not in SOURCE_KINDS]
+    if invalid:
+        raise promotion.ProposalError(f"unsupported source kind(s): {', '.join(invalid)}")
+
+    state = _load_state(root)
+    live_proposals = _pending_proposals_by_candidate(runtime_root)
+    wiki_index = _wiki_targets_index(root)
+
+    raw_items: list[dict] = []
+    roots = _agent_roots(root, agent_id, all_agents)
+    if "queue" in selected_kinds:
+        for aid, private_dir in roots:
+            raw_items.extend(_scan_queue(root, aid, private_dir))
+    if "decisions" in selected_kinds:
+        raw_items.extend(_scan_decisions(root))
+    if "corrections" in selected_kinds:
+        for aid, private_dir in roots:
+            raw_items.extend(_scan_corrections(root, aid, private_dir))
+    if "lessons" in selected_kinds:
+        for aid, private_dir in roots:
+            raw_items.extend(_scan_lessons(root, aid, private_dir))
+    if "done" in selected_kinds:
+        for aid, private_dir in roots:
+            raw_items.extend(_scan_done(root, aid, private_dir))
+    if "drafts" in selected_kinds:
+        for aid, private_dir in roots:
+            if aid != agent_id and not (all_agents and include_drafts):
+                continue
+            raw_items.extend(_scan_drafts(root, aid, private_dir))
+
+    merged: dict[str, dict] = {}
+    for item in raw_items:
+        cid = item["candidate_id"]
+        existing = merged.get(cid)
+        if existing is None:
+            merged[cid] = item
+        else:
+            # Prefer backing file evidence over queue JSONL when both exist, while keeping queued=True.
+            was_queued = existing.get("queued") or item.get("queued")
+            if existing["source_path"].endswith("wiki-promote-queue.jsonl") and not item["source_path"].endswith("wiki-promote-queue.jsonl"):
+                merged[cid] = {**item, "queued": bool(was_queued)}
+            else:
+                existing["queued"] = bool(was_queued)
+
+    candidates: list[dict] = []
+    resolved_count = 0
+    for cid, item in merged.items():
+        st = state.get(cid)
+        if st and st.get("status") in {"promoted", "skipped"}:
+            resolved_count += 1
+            continue
+        scope = suggest_scope(item["text"], item["source_kind"], item["title"])
+        flags = detect_identifier_flags(item["text"])
+        matches = matching_wiki_targets(wiki_index, item["text"])
+        candidates.append(
+            {
+                "candidate_id": cid,
+                "source_kind": item["source_kind"],
+                "agent_id": item["agent_id"],
+                "source_path": item["source_path"],
+                "line": item["line"],
+                "quote": item["quote"],
+                "evidence": f"{item['source_path']}:{item['line']}:{item['quote']}",
+                "date": item["date"],
+                "title": item["title"],
+                "text": item["text"],
+                "queued": bool(item.get("queued")),
+                "state_status": st.get("status", "open") if st else "open",
+                "suggested_scope": scope,
+                "identifier_flags": flags,
+                "matching_wiki_targets": matches,
+                "live_proposals": live_proposals.get(cid, []),
+            }
+        )
+
+    candidates.sort(key=lambda c: (1 if c["queued"] else 0, c["date"] or "", c["candidate_id"]), reverse=True)
+    truncated = candidates[: max(1, limit)]
+    return {
+        "mode": "read-only",
+        "vault": str(root),
+        "agent_id": agent_id,
+        "all_agents": all_agents,
+        "include_drafts": include_drafts,
+        "source_kinds": selected_kinds,
+        "resolved_count": resolved_count,
+        "total_open": len(candidates),
+        "candidates": truncated,
+    }
+
+
+def _bump_updated(text: str, today: str) -> str:
+    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
+        return re.sub(r"^updated:\s*.*$", f"updated: {today}", text, count=1, flags=re.MULTILINE)
+    if not text.startswith("---\n"):
+        raise promotion.ProposalError("target frontmatter is missing")
+    return text.replace("---\n", f"---\nupdated: {today}\n", 1)
+
+
+def _validate_target_page(vault_root: Path, relative: str, text: str) -> tuple[str, str, dict[str, str]]:
+    pure = PurePosixPath(relative)
+    parts = pure.parts
+    if pure.is_absolute() or ".." in parts or len(parts) < 3 or parts[0] != "wiki" or parts[1] not in ALLOWED_TARGET_FOLDERS or pure.suffix != ".md":
+        raise promotion.ProposalError(f"unsupported wiki_promote target: {relative}")
+    _reject_symlink_components(vault_root, pure.as_posix(), "target")
+    fm = parse_frontmatter(text)
+    if not fm:
+        raise promotion.ProposalError(f"target is missing YAML frontmatter: {relative}")
+    missing = [k for k in REQUIRED_KEYS if not fm.get(k)]
+    if missing:
+        raise promotion.ProposalError(f"target {relative} missing required frontmatter keys: {', '.join(missing)}")
+    expected_type = FOLDER_TYPE[parts[1]]
+    if fm.get("type") != expected_type:
+        raise promotion.ProposalError(f"target {relative} must have frontmatter type: {expected_type}")
+    return pure.as_posix(), parts[1], fm
+
+
+def _linked_stems(text: str) -> set[str]:
+    cleaned = re.sub(r"```[\s\S]*?```|`[^`\n]*`", " ", text)
+    out: set[str] = set()
+    for target in WIKILINK_RE.findall(cleaned):
+        t = target.strip()
+        if t:
+            out.add(PurePosixPath(t).stem.casefold())
+    return out
+
+
+def _added_text(old_text: str, new_text: str) -> str:
+    if not old_text:
+        return new_text
+    old_lines = set(old_text.splitlines())
+    return "\n".join(line for line in new_text.splitlines() if line not in old_lines)
+
+
+def _default_index_row(folder: str, stem: str, fm: dict[str, str], today: str) -> str:
+    domain = fm.get("domain", "")
+    if domain in {"[]", ""}:
+        domain = "-"
+    if folder == "entities":
+        etype = fm.get("entity_type", "") or "tool"
+        return f"| [[{stem}]] | {etype} | {domain} | {today} |"
+    if folder == "concepts":
+        return f"| [[{stem}]] | {domain} | {today} |"
+    if folder == "synthesis":
+        theme = fm.get("title", "") or stem
+        return f"| [[{stem}]] | {theme} | {domain} | {today} |"
+    wing_type = fm.get("wing_type", "project").casefold()
+    if wing_type == "person":
+        rel_val = fm.get("relationship", "") or "-"
+        return f"| [[{stem}]] | {rel_val} | {domain} | {today} |"
+    client = fm.get("client", "") or "-"
+    status = fm.get("status", "active") or "active"
+    return f"| [[{stem}]] | {client} | {status} | {today} |"
+
+
+def _insert_row_in_section(index_text: str, heading: str, row: str, fallback_header: list[str]) -> str:
+    lines = index_text.splitlines()
+    start = next((i for i, ln in enumerate(lines) if ln.strip().casefold() == heading.casefold()), -1)
+    if start == -1:
+        insert_at = next((i for i, ln in enumerate(lines) if ln.strip() == "---" and i > 10), len(lines))
+        block = ["", heading, "", *fallback_header, row, ""]
+        next_lines = [*lines[:insert_at], *block, *lines[insert_at:]]
+        return "\n".join(next_lines).rstrip("\n") + "\n"
+    next_heading = next((i for i in range(start + 1, len(lines)) if re.match(r"^#{1,3}\s+", lines[i])), len(lines))
+    table_lines = [i for i in range(start + 1, next_heading) if lines[i].lstrip().startswith("|")]
+    if not table_lines:
+        block = [lines[start], "", *fallback_header, row]
+        next_lines = [*lines[:start], *block, *lines[start + 1 :]]
+        return "\n".join(next_lines).rstrip("\n") + "\n"
+    for i in table_lines:
+        if re.match(r"^\|\s*[—-]\s*\|", lines[i].strip()):
+            lines[i] = row
+            return "\n".join(lines).rstrip("\n") + "\n"
+    last_table = table_lines[-1]
+    next_lines = [*lines[: last_table + 1], row, *lines[last_table + 1 :]]
+    return "\n".join(next_lines).rstrip("\n") + "\n"
+
+
+def _update_index(index_text: str, targets: list[tuple[str, str, dict[str, str]]], today: str) -> str:
+    text = index_text
+    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
+        text = re.sub(r"^updated:\s*.*$", f'updated: "{today}T00:00"', text, count=1, flags=re.MULTILINE)
+    section_headers = {
+        "entities": ("## Entities", ["| File | Type | Domain | Date |", "|------|------|--------|------|"]),
+        "concepts": ("## Concepts", ["| File | Domain | Date |", "|------|--------|------|"]),
+        "synthesis": ("## Synthesis", ["| File | Theme | Domain | Date |", "|------|-------|--------|------|"]),
+        "wings_project": ("### Projects", ["| File | Client | Status | Updated |", "|------|--------|--------|---------|"]),
+        "wings_person": ("### People", ["| File | Relationship | Domain | Updated |", "|------|-------------|--------|---------|"]),
+    }
+    for target_rel, folder, fm in targets:
+        stem = PurePosixPath(target_rel).stem
+        if re.search(rf"\[\[{re.escape(stem)}(?:\||\]\])", text):
+            row_pat = re.compile(rf"^(\| \[\[{re.escape(stem)}\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
+            text = row_pat.sub(rf"\g<1>{today} |", text, count=1)
+            continue
+        key = ("wings_person" if fm.get("wing_type", "").casefold() == "person" else "wings_project") if folder == "wings" else folder
+        heading, fallback_hdr = section_headers[key]
+        row = _default_index_row(folder, stem, fm, today)
+        text = _insert_row_in_section(text, heading, row, fallback_hdr)
+    return text
+
+
+def _insert_log_entry(old_log: str, entry: str) -> str:
+    if not old_log.strip():
+        return entry
+    if old_log.startswith("---"):
+        match = re.search(r"^##\s+", old_log, re.MULTILINE)
+        if match:
+            return old_log[: match.start()] + entry + "\n" + old_log[match.start() :]
+        return old_log.rstrip("\n") + "\n\n" + entry
+    return entry + "\n" + old_log
+
+
+def _render_auto_drawer(
+    *,
+    stem: str,
+    title: str,
+    summary: str,
+    evidence: list[tuple[str, int, str]],
+    agent_id: str,
+    today: str,
+) -> str:
+    ev_lines = "\n".join(f"- `{p}` (line {ln}): {q}" for p, ln, q in evidence)
+    origins = ", ".join(sorted({p for p, _, _ in evidence}))
+    summary_block = summary.strip() or "\n".join(f"- {q}" for _, _, q in evidence)
+    return f"""---
+title: {json.dumps(title, ensure_ascii=False)}
+type: drawer
+created: {today}
+updated: {today}
+session_date: {today}
+agent_id: {json.dumps(agent_id, ensure_ascii=False)}
+compiled: false
+wings_updated: []
+domain: []
+tags:
+  - wiki
+  - wiki/drawer
+status: locked
+confidence: high
+valid_from: {today}
+valid_to:
+supersedes:
+superseded_by:
+source: "memory/promoted"
+source_origin: {json.dumps(origins, ensure_ascii=False)}
+---
+
+## Discoveries & Insights
+{summary_block}
+
+## Source Evidence
+{ev_lines}
+"""
+
+
+def _supersede_decisions_text(
+    old_text: str,
+    *,
+    line_no: int,
+    new_decision: str | None,
+    by: str,
+    agent_id: str,
+    today: str,
+) -> tuple[str, str]:
+    lines = old_text.splitlines()
+    if line_no < 1 or line_no > len(lines):
+        raise promotion.ProposalError(f"supersede-decision-line {line_no} out of range (1..{len(lines)})")
+    old_line = lines[line_no - 1]
+    if not old_line.strip().startswith("- "):
+        raise promotion.ProposalError(f"line {line_no} in {DECISIONS_REL} is not a bullet decision entry")
+    if not re.search(r"\bStatus:\s*active\b", old_line, re.IGNORECASE):
+        raise promotion.ProposalError(f"line {line_no} in {DECISIONS_REL} does not have Status: active")
+    lines[line_no - 1] = re.sub(
+        r"\bStatus:\s*active\.?",
+        f"Status: superseded. Superseded-by: {today}.",
+        old_line,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    next_text = "\n".join(lines).rstrip("\n") + "\n"
+    if new_decision and new_decision.strip():
+        attr = by if by in {"user", "agent", "source"} else "agent"
+        body = " ".join(new_decision.split()).rstrip(".")
+        next_text += f"- {today}: {body}. Attribution: {attr} ({agent_id}). Status: active.\n"
+    if next_text.startswith("---"):
+        next_text = _bump_updated(next_text, today)
+    return next_text, old_line.strip()
+
+
+def _normalize_drawer_rel(slug: str, today: str) -> str:
+    clean = slug.strip().removesuffix(".md")
+    if not clean or "/" in clean or ".." in clean or not re.fullmatch(r"[A-Za-z0-9가-힣._-]+", clean):
+        raise promotion.ProposalError(f"invalid drawer slug: {slug}")
+    stem = clean if clean.startswith("drawer-") else f"drawer-{today}-{clean}"
+    return f"wiki/drawers/{stem}.md"
+
+
+def build_proposal(
+    *,
+    vault_root: Path,
+    runtime_root: Path,
+    agent_id: str,
+    candidate_ids: list[str],
+    scope: str,
+    mode: str,
+    targets: list[tuple[str, str]],
+    evidence: list[tuple[str, int, str]],
+    today: str,
+    drawer_slug: str | None = None,
+    drawer_text: str | None = None,
+    auto_drawer: bool = False,
+    drawer_title: str | None = None,
+    drawer_summary: str = "",
+    supersede_decision_line: int | None = None,
+    new_decision: str | None = None,
+    by: str = "agent",
+    note: str = "",
+) -> dict:
+    root = vault_root.expanduser().resolve()
+    agent_id = _validate_agent_id(agent_id)
+    if scope not in {"core_wiki", "project_wing", "both"}:
+        raise promotion.ProposalError(f"unsupported scope: {scope}")
+    if mode not in {"additive", "new_page", "supersede"}:
+        raise promotion.ProposalError(f"unsupported mode: {mode}")
+    if not targets:
+        raise promotion.ProposalError("at least one target/replacement pair is required")
+    if len({t for t, _ in targets}) != len(targets):
+        raise promotion.ProposalError("duplicate targets in wiki_promote proposal")
+    if not evidence:
+        raise promotion.ProposalError("at least one evidence item is required")
+
+    validated_targets: list[tuple[str, str, dict[str, str], str, str]] = []
+    core_targets: list[tuple[str, str]] = []
+    wing_targets: list[tuple[str, str]] = []
+    any_new_target = False
+
+    for target_rel, replacement in targets:
+        norm_rel, folder, fm = _validate_target_page(root, target_rel, replacement)
+        check_secrets(replacement, norm_rel)
+        if folder in CORE_FOLDERS:
+            check_core_identifiers(replacement, norm_rel)
+            core_targets.append((norm_rel, replacement))
+        elif folder == "wings":
+            wing_targets.append((norm_rel, replacement))
+
+        disk_path = root / norm_rel
+        old_text = disk_path.read_text(encoding="utf-8") if disk_path.is_file() else ""
+        if not disk_path.is_file():
+            any_new_target = True
+            if mode == "additive":
+                raise promotion.ProposalError(f"new target requires --mode new_page: {norm_rel}")
+        else:
+            if replacement == old_text:
+                raise promotion.ProposalError(f"replacement does not change target: {norm_rel}")
+
+        added = _added_text(old_text, replacement)
+        if not any(tag in added for tag in EPISTEMIC_TAGS):
+            raise promotion.ProposalError(f"added content in {norm_rel} must include an epistemic tag ({'/'.join(EPISTEMIC_TAGS)})")
+
+        bumped = _bump_updated(replacement, today)
+        validated_targets.append((norm_rel, folder, fm, bumped, old_text))
+
+    if scope == "core_wiki" and (not core_targets or wing_targets):
+        raise promotion.ProposalError("scope=core_wiki requires only core wiki targets (entities/concepts/synthesis)")
+    if scope == "project_wing" and (not wing_targets or core_targets):
+        raise promotion.ProposalError("scope=project_wing requires only wiki/wings targets")
+    if scope == "both":
+        if not core_targets or not wing_targets:
+            raise promotion.ProposalError("scope=both requires both a core wiki target and a wiki/wings target")
+        core_links: set[str] = set()
+        for _, text in core_targets:
+            core_links |= _linked_stems(text)
+        for wing_rel, _ in wing_targets:
+            wing_stem = PurePosixPath(wing_rel).stem.casefold()
+            if wing_stem not in core_links:
+                raise promotion.ProposalError(f"scope=both requires 0-hop wikilink [[{PurePosixPath(wing_rel).stem}]] inside a core wiki target")
+
+    if mode == "new_page" and not any_new_target:
+        raise promotion.ProposalError("mode=new_page requires at least one non-existing target")
+    if mode == "supersede" and not any(
+        re.search(r"^##\s+History|^supersedes:|^superseded_by:", text, re.MULTILINE) for _, _, _, text, _ in validated_targets
+    ):
+        raise promotion.ProposalError("supersede requires a ## History section or supersession metadata")
+
+    # Drawer creation or reuse
+    changes: list[promotion.ChangeSpec] = []
+    created_drawer_rel: str | None = None
+    linked_drawers: set[str] = set()
+    for _, _, _, text, _ in validated_targets:
+        for stem in _linked_stems(text):
+            if stem.startswith("drawer-") or (root / f"wiki/drawers/{stem}.md").is_file():
+                linked_drawers.add(stem)
+
+    if drawer_slug:
+        drawer_rel = _normalize_drawer_rel(drawer_slug, today)
+        _reject_symlink_components(root, drawer_rel, "drawer")
+        drawer_stem = PurePosixPath(drawer_rel).stem
+        drawer_disk = root / drawer_rel
+        if drawer_text is not None or auto_drawer:
+            if drawer_disk.exists():
+                raise promotion.ProposalError(f"drawer already exists: {drawer_rel}")
+            rendered_drawer = (
+                drawer_text
+                if drawer_text is not None
+                else _render_auto_drawer(
+                    stem=drawer_stem,
+                    title=drawer_title or f"Drawer — {drawer_stem.removeprefix('drawer-')}",
+                    summary=drawer_summary,
+                    evidence=evidence,
+                    agent_id=agent_id,
+                    today=today,
+                )
+            )
+            check_secrets(rendered_drawer, drawer_rel)
+            fm_drawer = parse_frontmatter(rendered_drawer)
+            if fm_drawer.get("type") != "drawer" or fm_drawer.get("status") != "locked":
+                raise promotion.ProposalError(f"drawer {drawer_rel} must have type: drawer and status: locked")
+            missing_d = [k for k in REQUIRED_KEYS if not fm_drawer.get(k)]
+            if missing_d:
+                raise promotion.ProposalError(f"drawer {drawer_rel} missing frontmatter keys: {', '.join(missing_d)}")
+            rendered_drawer = _bump_updated(rendered_drawer, today)
+            changes.append(promotion.ChangeSpec(drawer_rel, rendered_drawer, "create locked 1st-party evidence drawer", expect_missing=True))
+            created_drawer_rel = drawer_rel
+        else:
+            if not drawer_disk.is_file():
+                raise promotion.ProposalError(f"drawer is missing: {drawer_rel} (pass --drawer-file or --auto-drawer to create)")
+        if drawer_stem.casefold() not in linked_drawers:
+            raise promotion.ProposalError(f"target page must link [[{drawer_stem}]] so drawer is not orphaned")
+
+    private_evidence = [p for p, _, _ in evidence if p.startswith("12-") and not p.startswith("12-shared/")]
+    if private_evidence:
+        existing_linked = [s for s in linked_drawers if (root / f"wiki/drawers/{s}.md").is_file()]
+        if not created_drawer_rel and not existing_linked:
+            raise promotion.ProposalError(
+                "private-origin evidence requires a locked wiki/drawers/ snapshot linked from a target page"
+            )
+
+    for norm_rel, _, _, bumped, old_text in validated_targets:
+        changes.append(
+            promotion.ChangeSpec(
+                norm_rel,
+                bumped,
+                "promote memory knowledge to wiki",
+                expect_missing=not bool(old_text),
+            )
+        )
+
+    evidence_items = [promotion.Evidence(p, ln, q) for p, ln, q in evidence]
+
+    # Atomic decision supersede in 12-shared/memory_decisions.md
+    if supersede_decision_line is not None:
+        if mode != "supersede":
+            raise promotion.ProposalError("--supersede-decision-line requires --mode supersede")
+        dec_path = root / DECISIONS_REL
+        if not dec_path.is_file():
+            raise promotion.ProposalError(f"{DECISIONS_REL} is missing")
+        if new_decision:
+            check_secrets(new_decision, "new-decision")
+        next_dec, old_line_quote = _supersede_decisions_text(
+            dec_path.read_text(encoding="utf-8"),
+            line_no=supersede_decision_line,
+            new_decision=new_decision,
+            by=by,
+            agent_id=agent_id,
+            today=today,
+        )
+        changes.append(promotion.ChangeSpec(DECISIONS_REL, next_dec, "supersede decision atomically with wiki update"))
+        if not any(p == DECISIONS_REL and ln == supersede_decision_line for p, ln, _ in evidence):
+            evidence_items.append(promotion.Evidence(DECISIONS_REL, supersede_decision_line, old_line_quote))
+    elif new_decision:
+        raise promotion.ProposalError("--new-decision requires --supersede-decision-line")
+
+    # Atomic wiki/index.md and wiki/log.md updates
+    index_path = root / "wiki/index.md"
+    log_path = root / "wiki/log.md"
+    if not index_path.is_file() or not log_path.is_file():
+        raise promotion.ProposalError("wiki/index.md and wiki/log.md are required")
+
+    index_targets = [(norm_rel, folder, fm) for norm_rel, folder, fm, _, _ in validated_targets]
+    next_index = _update_index(index_path.read_text(encoding="utf-8"), index_targets, today)
+    changes.append(promotion.ChangeSpec("wiki/index.md", next_index, "update wiki index for promoted pages"))
+
+    stems_csv = ", ".join(PurePosixPath(t).stem for t, _, _, _, _ in validated_targets)
+    log_lines = [
+        f"## {today} — PROMOTE | {stems_csv}",
+        "",
+        f"- Scope: {scope} ({mode})",
+        f"- Targets: {', '.join(f'[[{PurePosixPath(t).stem}]]' for t, _, _, _, _ in validated_targets)}",
+    ]
+    if created_drawer_rel:
+        log_lines.append(f"- Drawer: [[{PurePosixPath(created_drawer_rel).stem}]]")
+    for p, ln, _ in evidence:
+        log_lines.append(f"- Evidence: `{p}:{ln}`")
+    if note:
+        log_lines.append(f"- Note: {note}")
+    log_lines.append("")
+    next_log = _insert_log_entry(log_path.read_text(encoding="utf-8"), "\n".join(log_lines))
+    changes.append(promotion.ChangeSpec("wiki/log.md", next_log, "record wiki promotion log entry"))
+
+    # Atomic shared ledger update in 12-shared/wiki_promote_state.jsonl
+    clean_cids = [c.strip() for c in candidate_ids if c and c.strip()]
+    if clean_cids:
+        state_path = root / STATE_REL
+        _reject_symlink_components(root, STATE_REL, "state ledger")
+        old_state = state_path.read_text(encoding="utf-8") if state_path.is_file() else ""
+        if old_state and not old_state.endswith("\n"):
+            old_state += "\n"
+        now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        target_list = [t for t, _, _, _, _ in validated_targets]
+        if created_drawer_rel:
+            target_list.append(created_drawer_rel)
+        new_rows = "".join(
+            json.dumps(
+                {
+                    "candidate_id": cid,
+                    "status": "promoted",
+                    "scope": scope,
+                    "mode": mode,
+                    "targets": target_list,
+                    "reviewed_by": agent_id,
+                    "updated_at": now_utc,
+                    "note": note,
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+            for cid in clean_cids
+        )
+        changes.append(
+            promotion.ChangeSpec(
+                STATE_REL,
+                old_state + new_rows,
+                "append promoted candidates to shared promotion state ledger",
+                expect_missing=not state_path.exists(),
+            )
+        )
+
+    proposal = promotion.create_proposal(
+        vault_root=root,
+        runtime_root=runtime_root,
+        kind="wiki_promote",
+        agent_id=agent_id,
+        changes=changes,
+        evidence=evidence_items,
+        risk=f"wiki_promote ({scope}, {mode}) updates {', '.join(c.target_path for c in changes)}",
+        verification=["python3 12-shared/scripts/wiki_lint.py --json"],
+        metadata={
+            "scope": scope,
+            "mode": mode,
+            "candidate_ids": clean_cids,
+            "drawer": created_drawer_rel,
+        },
+    )
+    return {"scope": scope, "mode": mode, "proposal": proposal}
+
+
+def mark_state(
+    *,
+    vault_root: Path,
+    agent_id: str,
+    candidate_ids: list[str],
+    status: str,
+    scope: str,
+    note: str,
+    apply: bool,
+    operator_approved: bool,
+) -> dict:
+    root = vault_root.expanduser().resolve()
+    agent_id = _validate_agent_id(agent_id)
+    if status not in {"skipped", "deferred"}:
+        raise promotion.ProposalError(f"unsupported mark status: {status}")
+    if scope not in {"memory_only", "core_wiki", "project_wing", "both"}:
+        raise promotion.ProposalError(f"unsupported mark scope: {scope}")
+    if not candidate_ids:
+        raise promotion.ProposalError("at least one --candidate-id is required")
+    if not note.strip():
+        raise promotion.ProposalError("--note is required when marking promotion state")
+
+    _reject_symlink_components(root, STATE_REL, "state ledger")
+    now_utc = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    records = [
+        {
+            "candidate_id": cid.strip(),
+            "status": status,
+            "scope": scope,
+            "targets": [],
+            "reviewed_by": agent_id,
+            "updated_at": now_utc,
+            "note": note.strip(),
+        }
+        for cid in candidate_ids
+        if cid.strip()
+    ]
+    if not apply:
+        return {"mode": "dry-run", "target": STATE_REL, "records": records}
+    if not operator_approved:
+        raise promotion.ProposalError("MEMORY_OPERATOR_APPROVED=1 is required to apply wiki_promote mark")
+    state_path = root / STATE_REL
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    with state_path.open("a", encoding="utf-8") as handle:
+        for record in records:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return {"mode": "applied", "target": STATE_REL, "records": records}
+
+
+def _parse_evidence(value: str) -> tuple[str, int, str]:
+    match = re.match(r"^([^:]+):(\d+):(.*)$", value)
+    if not match or not match.group(1) or not match.group(3):
+        raise ValueError("evidence must be <vault-relative-path>:<line>:<verbatim quote>")
+    return match.group(1), int(match.group(2)), match.group(3)
+
+
+def main(argv: list[str] | None = None) -> int:
+    default_vault = vault_root()
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    c_parser = sub.add_parser("candidates")
+    c_parser.add_argument("--vault", default=str(default_vault), type=Path)
+    c_parser.add_argument("--runtime-root", type=Path)
+    c_parser.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", "codex"))
+    c_parser.add_argument("--all-agents", action="store_true")
+    c_parser.add_argument("--include-drafts", action="store_true")
+    c_parser.add_argument("--source-kinds", default=",".join(DEFAULT_SOURCE_KINDS))
+    c_parser.add_argument("--limit", type=int, default=50)
+    c_parser.add_argument("--json", action="store_true")
+
+    p_parser = sub.add_parser("propose")
+    p_parser.add_argument("--vault", default=str(default_vault), type=Path)
+    p_parser.add_argument("--runtime-root", type=Path)
+    p_parser.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", "codex"))
+    p_parser.add_argument("--candidate-id", action="append", default=[])
+    p_parser.add_argument("--scope", required=True, choices=["core_wiki", "project_wing", "both"])
+    p_parser.add_argument("--mode", required=True, choices=["additive", "new_page", "supersede"])
+    p_parser.add_argument("--target", action="append", required=True)
+    p_parser.add_argument("--replacement", action="append", required=True, type=Path)
+    p_parser.add_argument("--evidence", action="append", required=True)
+    p_parser.add_argument("--drawer-slug")
+    p_parser.add_argument("--drawer-file", type=Path)
+    p_parser.add_argument("--auto-drawer", action="store_true")
+    p_parser.add_argument("--drawer-title")
+    p_parser.add_argument("--drawer-summary", default="")
+    p_parser.add_argument("--supersede-decision-line", type=int)
+    p_parser.add_argument("--new-decision")
+    p_parser.add_argument("--by", default="agent", choices=["user", "agent", "source"])
+    p_parser.add_argument("--note", default="")
+    p_parser.add_argument("--today", default=dt.date.today().isoformat())
+    p_parser.add_argument("--json", action="store_true")
+
+    m_parser = sub.add_parser("mark")
+    m_parser.add_argument("--vault", default=str(default_vault), type=Path)
+    m_parser.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", "codex"))
+    m_parser.add_argument("--candidate-id", action="append", required=True)
+    m_parser.add_argument("--status", default="skipped", choices=["skipped", "deferred"])
+    m_parser.add_argument("--scope", default="memory_only", choices=["memory_only", "core_wiki", "project_wing", "both"])
+    m_parser.add_argument("--note", required=True)
+    m_parser.add_argument("--apply", action="store_true")
+    m_parser.add_argument("--json", action="store_true")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "candidates":
+            vroot = args.vault.expanduser().resolve()
+            rroot = args.runtime_root.expanduser().resolve() if args.runtime_root else promotion.default_runtime_root(vroot)
+            kinds = [k.strip() for k in args.source_kinds.split(",") if k.strip()]
+            result = discover_candidates(
+                vroot,
+                runtime_root=rroot,
+                agent_id=args.agent_id,
+                all_agents=args.all_agents,
+                include_drafts=args.include_drafts,
+                source_kinds=kinds,
+                limit=args.limit,
+            )
+        elif args.command == "propose":
+            if len(args.target) != len(args.replacement):
+                raise ValueError("--target and --replacement must be provided in matching pairs")
+            vroot = args.vault.expanduser().resolve()
+            rroot = args.runtime_root.expanduser().resolve() if args.runtime_root else promotion.default_runtime_root(vroot)
+            paired = [(t, p.read_text(encoding="utf-8")) for t, p in zip(args.target, args.replacement)]
+            drawer_text = args.drawer_file.read_text(encoding="utf-8") if args.drawer_file else None
+            result = build_proposal(
+                vault_root=vroot,
+                runtime_root=rroot,
+                agent_id=args.agent_id,
+                candidate_ids=args.candidate_id,
+                scope=args.scope,
+                mode=args.mode,
+                targets=paired,
+                evidence=[_parse_evidence(e) for e in args.evidence],
+                today=args.today,
+                drawer_slug=args.drawer_slug,
+                drawer_text=drawer_text,
+                auto_drawer=args.auto_drawer,
+                drawer_title=args.drawer_title,
+                drawer_summary=args.drawer_summary,
+                supersede_decision_line=args.supersede_decision_line,
+                new_decision=args.new_decision,
+                by=args.by,
+                note=args.note,
+            )
+        else:
+            result = mark_state(
+                vault_root=args.vault,
+                agent_id=args.agent_id,
+                candidate_ids=args.candidate_id,
+                status=args.status,
+                scope=args.scope,
+                note=args.note,
+                apply=args.apply,
+                operator_approved=os.environ.get("MEMORY_OPERATOR_APPROVED") == "1",
+            )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    except (promotion.ProposalError, ValueError, OSError) as exc:
+        print(f"wiki_promote error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -19,6 +19,7 @@ All run via `memory_op` (the plugin passes this agent's id automatically). Defau
 | Provenance and pre-commit RAW guard | `memory_op` raw_provenance `--no-hash` · git_raw_guard |
 | All release gates (check-all) and next checks | `memory_op` memory_gates `check-all --no-hash` · next_best_tests |
 | Drawer→wing and graph link review | `memory_op` compile_drawers `list` · graph_review `list` (`mark`/`propose` after approval) |
+| Distill memory into Core Wiki + wings + locked drawers | `memory_wiki_promote` action=`candidates` / `propose` / `mark` |
 | Session drafts, prerequisites, script hygiene | `memory_op` session_registry · operator_readiness · script_auditor |
 | Cross-device handoff lease (sync-file) | `memory_op` vault_lock `list` · `verify --name handoff:<id>` |
 | Opt-in auto-apply (config `autoApply`) | `memory_op` auto_apply `plan` · `audit` · `rollback --proposal-id P` after approval |

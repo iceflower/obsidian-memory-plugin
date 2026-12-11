@@ -38,7 +38,7 @@ Hermes 플러그인은 프로세스 안에서 도는 Python 콜백(`__init__.py`
 ## 명령·스킬
 
 - `/vault <args>`: `memory.js`를 세션 cwd에서 실행하고 출력을 돌려준다 (`/vault status`, `/vault search 키워드`, `/vault done "..."`). `/memory`는 Hermes 내장 명령이라 이름을 `/vault`로 했다.
-- 스킬: `obsidian-memory:obsidian-memory`, `:remember`, `:session-summary`, `:wiki`, `:wiki-ingest`, `:wiki-lint`, `:vault-ops` (`skill_view("obsidian-memory:wiki")`).
+- 스킬: `obsidian-memory:obsidian-memory`, `:remember`, `:session-summary`, `:wiki`, `:wiki-ingest`, `:wiki-promote`, `:wiki-lint`, `:vault-ops` (`skill_view("obsidian-memory:wiki")`).
 
 ## 참고
 

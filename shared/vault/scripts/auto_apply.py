@@ -53,8 +53,8 @@ from pathlib import Path, PurePosixPath
 import promotion
 from _operator_utils import markdown_table, vault_root
 
-DEFAULT_KINDS = ["memory_consolidate", "wiki_reconcile", "memory_activity", "graph_review", "lesson_activation"]
-DEFAULT_ALLOW = ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-{agent}/"]
+DEFAULT_KINDS = ["memory_consolidate", "wiki_reconcile", "wiki_promote", "memory_activity", "graph_review", "lesson_activation"]
+DEFAULT_ALLOW = ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-shared/wiki_promote_state.jsonl", "12-{agent}/"]
 DEFAULT_APPEND_ONLY = ["12-shared/memory_decisions.md", "*.jsonl", "wiki/log.md"]
 SECRET_PATTERNS = [
     re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----", re.IGNORECASE),
@@ -162,6 +162,32 @@ def _pending_proposals(runtime_root: Path) -> list[dict]:
     return out
 
 
+def _is_log_additive(old: str, new: str) -> bool:
+    if not old:
+        return True
+    if new.startswith(old) or new.endswith(old):
+        return True
+    match = re.search(r"^##\s+", old, re.MULTILINE)
+    if match:
+        prefix, tail = old[: match.start()], old[match.start() :]
+        return new.startswith(prefix) and new.endswith(tail)
+    return False
+
+
+def _non_empty_body_lines(text: str) -> set[str]:
+    match = re.match(r"\A---\s*\n.*?\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    body = text[match.end() :] if match else text
+    out: set[str] = set()
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped in {"-", "—"} or re.match(r"^\|\s*[—-]\s*\|", stripped):
+            continue
+        if stripped.startswith("<!--") and stripped.endswith("-->"):
+            continue
+        out.add(stripped)
+    return out
+
+
 def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, now: dt.datetime | None = None) -> list[str]:
     """Return reasons the proposal is NOT eligible (empty list = eligible)."""
     now = now or _now()
@@ -171,6 +197,19 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
         reasons.append(f"belongs to agent {proposal.get('agent_id')}")
     if proposal.get("kind") not in rules["kinds"]:
         reasons.append(f"kind {proposal.get('kind')} not allow-listed")
+    if proposal.get("kind") == "wiki_promote":
+        meta = proposal.get("metadata") or {}
+        if meta.get("mode") != "additive":
+            reasons.append(f"wiki_promote mode {meta.get('mode') or 'unknown'} requires human approval")
+        for change in proposal.get("changes", []):
+            target = str(change.get("target_path", ""))
+            if target.startswith("wiki/") and not target.startswith("wiki/drawers/"):
+                if change.get("expected_sha256") is None:
+                    reasons.append(f"{target}: new canonical wiki page requires human approval")
+                elif target not in {"wiki/index.md", "wiki/log.md"}:
+                    removed = _non_empty_body_lines(change.get("old_text", "")) - _non_empty_body_lines(change.get("new_text", ""))
+                    if removed:
+                        reasons.append(f"{target}: modifying or removing existing wiki lines requires human approval")
     try:
         expires = dt.datetime.fromisoformat(str(proposal.get("expires_at", "")).replace("Z", "+00:00"))
         if expires.tzinfo is None or expires <= now:
@@ -197,8 +236,12 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
         if (expected is None and current is not None) or (expected is not None and (current is None or _sha(current) != expected)):
             reasons.append(f"target changed since proposal {target}")
         old, new = change.get("old_text", ""), change.get("new_text", "")
-        if any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]) and not new.startswith(old):
-            reasons.append(f"append-only target rewritten {target}")
+        if any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]):
+            if target == "wiki/log.md":
+                if not _is_log_additive(old, new):
+                    reasons.append(f"append-only target rewritten {target}")
+            elif not new.startswith(old):
+                reasons.append(f"append-only target rewritten {target}")
         if any(p.search(_added_text(old, new)) for p in SECRET_PATTERNS):
             reasons.append(f"secret-like text in {target}")
         total += _changed_lines(change.get("unified_diff", ""))

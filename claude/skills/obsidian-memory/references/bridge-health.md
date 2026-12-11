@@ -30,6 +30,7 @@ Recommended bridge set:
 | `correction -> lesson` | repeated/high-impact corrections may become draft lessons | create reviewed draft lesson candidates |
 | `lesson -> gate` | lesson schema/lint should be visible in release gates | wire lint/checks into local release process |
 | `session draft -> memory_active` | non-canonical session drafts may contain closeout facts | review manually; copy only durable facts |
+| `memory -> wiki` | untriaged decisions, corrections, lessons, and queued done items may belong in Core Wiki or `wiki/wings/` | run `wiki_promote.py candidates` and propose or mark `memory_only` |
 
 ---
 

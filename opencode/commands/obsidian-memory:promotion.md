@@ -16,6 +16,9 @@ Check settings with `memory_configure`. Use only OpenCode `memory_*` tools, neve
 - `memory_op` name=memory_consolidate args="--vault <vault> --runtime <runtime> --agent-id <configured-agent> --source <session-draft-or-drawer> --json" creates a proposal. Run once for session draft→drawer and again for drawer→wing. Decisions remain `Status: review`; lessons remain unapproved drafts.
 - `memory_recall` with query and optional cwd/type/limit returns read-only JSON candidates from this agent's approved memory and Wiki. Other private roots, drafts, RAW, review, superseded, and archived entries are excluded. Read the actual pages before durable claims.
 
+## Wiki promote
+- `memory_wiki_promote` action=`candidates` scans untriaged decisions, corrections, active lessons, and queued work items; `action=propose` distills them into Core Wiki (`entities`/`concepts`/`synthesis`, generalized identifiers), `wiki/wings/`, and locked `wiki/drawers/` snapshots (or `/obsidian-memory:wiki-promote`). Non-wiki items are marked via `action=mark` with `MEMORY_OPERATOR_APPROVED=1`.
+
 ## Activity and handoff
 - `memory_op` name=memory_activity args="--vault <vault> --runtime <runtime> record ... --apply --json" with `MEMORY_OPERATOR_APPROVED=1` writes runtime-local private activity only.
 - `publish --apply` with the same approval environment creates a proposal; shared `12-shared/memory_activity.jsonl` changes only through promotion approve/apply.

@@ -57,6 +57,7 @@ ARTIFACT_CLASSES = {
     ],
     "review_state": [
         "12-shared/graph/review-state.jsonl",
+        "12-shared/wiki_promote_state.jsonl",
         "12-{agent}/session-drafts/",
     ],
 }
@@ -67,6 +68,7 @@ KNOWN_BACKLOG_BRIDGES = {
     "converted_to_summary",
     "graph_action_to_review_state",
     "session_draft_to_memory_active",
+    "memory_to_wiki",
 }
 
 
@@ -327,6 +329,40 @@ def bridge_session_draft_to_memory_active(root: Path) -> list[BridgeFinding]:
     return []
 
 
+def bridge_memory_to_wiki(root: Path) -> list[BridgeFinding]:
+    try:
+        import wiki_promote
+    except ImportError:
+        return []
+
+    private_dir = root / PRIVATE_ROOT
+    agent_id = os.environ.get("OBSIDIAN_AGENT_ID") or PRIVATE_ROOT.name.removeprefix("12-") or "codex"
+    state = wiki_promote._load_state(root)
+    items = [
+        *wiki_promote._scan_queue(root, agent_id, private_dir),
+        *wiki_promote._scan_decisions(root),
+        *wiki_promote._scan_corrections(root, agent_id, private_dir),
+        *wiki_promote._scan_lessons(root, agent_id, private_dir),
+    ]
+    untriaged_ids = {
+        item["candidate_id"]
+        for item in items
+        if (state.get(item["candidate_id"]) or {}).get("status") not in {"promoted", "skipped"}
+    }
+    if untriaged_ids:
+        return [
+            BridgeFinding(
+                "memory_to_wiki",
+                "unreviewed",
+                "info",
+                "12-shared/wiki_promote_state.jsonl",
+                f"{len(untriaged_ids)} memory item(s) have not been triaged for Wiki promotion",
+                "run wiki_promote.py candidates and propose or mark memory_only",
+            )
+        ]
+    return []
+
+
 def collect(root: Path) -> list[BridgeFinding]:
     findings: list[BridgeFinding] = []
     for bridge in (
@@ -338,6 +374,7 @@ def collect(root: Path) -> list[BridgeFinding]:
         bridge_correction_to_lesson,
         bridge_lesson_to_gate,
         bridge_session_draft_to_memory_active,
+        bridge_memory_to_wiki,
     ):
         findings.extend(bridge(root))
     return findings
@@ -356,6 +393,7 @@ def render_markdown(root: Path, findings: list[BridgeFinding]) -> str:
         "correction_to_lesson",
         "lesson_to_gate",
         "session_draft_to_memory_active",
+        "memory_to_wiki",
     ]
     unhealthy = {item.bridge for item in findings}
     healthy = [name for name in bridge_names if name not in unhealthy]

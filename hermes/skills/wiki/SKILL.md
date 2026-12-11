@@ -3,7 +3,7 @@ name: wiki
 description: Operate the Obsidian vault LLM Wiki (wiki/) — source ingest (INGEST), wiki-grounded Q&A (QUERY), checks (LINT), graph review. Use when the user says "add to the wiki", "search the wiki", "위키에 정리해", "이 문서/PDF/글을 vault에 넣어", "위키에서 찾아줘", "지식베이스", "요약 페이지", "synthesis", "wiki lint", "그래프/링크 제안". Not for everyday coding.
 ---
 
-# LLM Wiki — INGEST / QUERY / LINT / GRAPH
+# LLM Wiki — INGEST / PROMOTE / QUERY / LINT / GRAPH
 
 > The agent is the operator. Obsidian is the IDE. The wiki is the codebase.
 
@@ -43,6 +43,10 @@ When ingesting several sources, finish one completely first to settle the format
 2. Use `support` or `conflict` when no canonical edit is justified. For an update, write an exact replacement and call `wiki_reconcile propose` with path+line+verbatim evidence.
 3. Review the generated proposal with `CLI op promotion show`; only after user approval run `promotion approve` and `promotion apply` with `MEMORY_OPERATOR_APPROVED=1`.
 4. Reconcile target, index, and log move together. Supersession must preserve History or supersession metadata. Details: `../obsidian-memory/references/promotion-workflows.md`.
+
+## PROMOTE — distill agent memory into the wiki
+
+Use the `wiki-promote` skill or `CLI promote candidates [--all-agents] --json` to turn durable decisions, field pitfalls, and work discoveries into Core Wiki (`entities`/`concepts`/`synthesis`, generalized identifiers) + `wiki/wings/` + locked `wiki/drawers/` snapshots via `promotion.py` proposals.
 
 ## GRAPH — review link suggestions
 

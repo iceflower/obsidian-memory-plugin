@@ -17,13 +17,13 @@ Vault operating rules to read before wiki work (INGEST / QUERY / LINT / graph / 
 
 | Layer | Path | Content |
 |---|---|---|
-| Wiki | `wiki/` | Source-based knowledge (summaries / entities / concepts / synthesis / domains) |
+| Wiki | `wiki/` | Source-based & distilled operational knowledge (summaries / entities / concepts / synthesis / domains / wings / drawers) |
 | Converted & provenance | `raw-sources/converted/`, `raw-sources/provenance/` | Markdown converted from sources, manifest — tracked in Git |
 | RAW cache | `raw-sources/pdfs/`, `raw-sources/00 RAW INBOX/`, `raw-sources/quarantine/` | Original binaries — local only |
-| Memory | `12-shared/`, `12-{agent}/` | Agent operating context (not knowledge) |
+| Memory | `12-shared/`, `12-{agent}/` | Agent operating context (transient focus, active queue, private corrections) |
 | Tools | `12-shared/scripts/`, `12-shared/graph/` | Shared operator / graph scripts (Python 3, no external packages) |
 
-The wiki is "what we know + evidence"; memory is "how we work". Do not duplicate content between them.
+Do not copy raw operational noise into the wiki. Keep runtime habits/preferences in memory, and promote durable technical facts, field pitfalls, and architectural/project decisions via `wiki_promote.py` (`0-hop` bridge + `[실측]`/`[함정]`/`[결정]` epistemic tags + locked `[[drawer-...]]` or `12-shared/memory_decisions.md` evidence).
 
 ## Page types
 
@@ -34,8 +34,10 @@ The wiki is "what we know + evidence"; memory is "how we work". Do not duplicate
 | concept | `wiki/concepts/` | `{name}.md` | Method, framework, idea |
 | synthesis | `wiki/synthesis/` | `synthesis-{topic}.md` | Answer/analysis combining sources (create after user approval) |
 | domain | `wiki/domains/` | `domain-{name}.md` | Map of Content |
+| wing | `wiki/wings/` | `{slug}.md` | Project, environment, or person context + decisions (`index.md` & `wiki_lint` tracked) |
+| drawer | `wiki/drawers/` | `drawer-{date}-{slug}.md` | Locked shared snapshot of 1st-party session/correction/done evidence |
 
-Templates: `templates/wiki-*.md` (optional: `drawer.md`, `wing-project.md`, `wing-person.md`).
+Templates: `templates/wiki-*.md`, `drawer.md`, `wing-project.md`, `wing-person.md`.
 
 ## Required frontmatter
 
@@ -95,6 +97,10 @@ Make fixes deliberately by hand, and record meaningful LINT runs in `wiki/log.md
 
 Use `wiki_reconcile.py candidates` to focus on newer evidence. The agent reads the evidence and authors any semantic replacement; the script does not invent prose. `support` and `conflict` return a review result without a proposal. `newer_evidence` and `supersede` create an immutable runtime proposal containing the target, `wiki/index.md`, and `wiki/log.md` together. Every change needs path+line+verbatim evidence. Review with `promotion.py show`; canonical apply requires a separate approval manifest and `MEMORY_OPERATOR_APPROVED=1`. Stale targets abort the entire proposal. Supersession preserves History or supersession metadata.
 
+## PROMOTE (Memory -> LLM Wiki)
+
+Use `wiki_promote.py candidates [--all-agents] [--include-drafts] --json` to inspect unpromoted decisions, corrections, active lessons, recently done items, and queued writes (`12-{agent}/wiki-promote-queue.jsonl`). Triage each item into `core_wiki` (universal facts/pitfalls in `entities`/`concepts`/`synthesis`, internal IPs/hosts/emails generalized), `project_wing` (project/env decisions & context in `wiki/wings/`), `both` (Core Wiki summary + `[[wing-...]]` `0-hop` link), or `memory_only` (`mark --status skipped --apply` with `MEMORY_OPERATOR_APPROVED=1`). Private-origin evidence (`12-{agent}/`) must be frozen in a locked `wiki/drawers/drawer-*.md` snapshot linked from the target page, and added wiki lines must carry `[실측]`, `[함정]`, or `[결정]`. Use `wiki_promote.py propose` (`--mode additive|new_page|supersede`, `--supersede-decision-line N` for atomic `12-shared/memory_decisions.md` supersession) and apply via `promotion.py`. State is deduplicated in `12-shared/wiki_promote_state.jsonl`.
+
 ## Graph (Graphify style, derived output)
 
 ```bash
@@ -104,7 +110,7 @@ Output goes to `12-shared/graph/graphify-out/` (safe to delete and regenerate). 
 
 ## Operator tools (read-only / proposal-first)
 
-`12-shared/scripts/` — `bridge_health.py --status` (gaps between layers), `lesson_lint.py`·`lesson_review_board.py` (corrections→lessons), `decision_review_board.py` (decision candidates), `retrieval_eval.py query --query ...` (retrieval quality), `promotion.py`·`wiki_reconcile.py`·`memory_consolidate.py` (proposal-first canonical changes), `memory_recall.py` (approved scoped recall), `memory_activity.py` (private activity and approved shared publication), `multimodal_ingest.py` (allow-listed RAW conversion), `branch_close_pack.py`·`release_status.py` (close/release checks), `operation_registry.py` (command registry), `inbox_triage.py`·`raw_inbox_import.py`·`pdf_conversion_plan.py` (RAW inbox and conversion backlog), `raw_provenance.py`·`git_raw_guard.py` (provenance and pre-commit RAW guard), `memory_gates.py check-all`·`next_best_tests.py` (release gates), `compile_drawers.py`·`graph_review.py` (drawer and graph review), `session_registry.py`·`operator_readiness.py`·`script_auditor.py` (diagnostics), `vault_lock.py` (cross-device lease, sync-file mode), `auto_apply.py` (opt-in policy auto-apply, off by default).
+`12-shared/scripts/` — `bridge_health.py --status` (gaps between layers), `lesson_lint.py`·`lesson_review_board.py` (corrections→lessons), `decision_review_board.py` (decision candidates), `retrieval_eval.py query --query ...` (retrieval quality), `promotion.py`·`wiki_reconcile.py`·`wiki_promote.py`·`memory_consolidate.py` (proposal-first canonical changes), `memory_recall.py` (approved scoped recall), `memory_activity.py` (private activity and approved shared publication), `multimodal_ingest.py` (allow-listed RAW conversion), `branch_close_pack.py`·`release_status.py` (close/release checks), `operation_registry.py` (command registry), `inbox_triage.py`·`raw_inbox_import.py`·`pdf_conversion_plan.py` (RAW inbox and conversion backlog), `raw_provenance.py`·`git_raw_guard.py` (provenance and pre-commit RAW guard), `memory_gates.py check-all`·`next_best_tests.py` (release gates), `compile_drawers.py`·`graph_review.py` (drawer and graph review), `session_registry.py`·`operator_readiness.py`·`script_auditor.py` (diagnostics), `vault_lock.py` (cross-device lease, sync-file mode), `auto_apply.py` (opt-in policy auto-apply, off by default).
 Run agent-specific scripts with `OBSIDIAN_AGENT_ID=<your agentId>`. Writes that need `--apply` or `MEMORY_OPERATOR_APPROVED=1` only after user approval.
 
 ## Rules

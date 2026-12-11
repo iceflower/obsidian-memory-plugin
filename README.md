@@ -12,7 +12,7 @@ Obsidian 보관소(vault)를 AI 코딩 에이전트의 영구 메모리이자 LL
 - 압축(compaction) 전후와 세션 종료 시 세션 초안 저장. 초안은 정본이 아니며 검토한 뒤 정본으로 옮긴다
 - 메모리 기록 CLI와 OpenCode용 `memory_*` 도구, 에이전트별 개인 폴더와 공유 폴더 분리
 - 다른 에이전트의 개인 폴더, 공유 결정 로그, RAW 원본의 무단 변경을 감지하는 보호 훅. 런타임에 따라 확인을 요청하거나 변경을 거부
-- LLM Wiki의 INGEST(수집·변환·요약), QUERY(근거 확인·답변), LINT(구조 점검), RECONCILE(새 근거 반영 제안), GRAPH(링크 그래프)
+- LLM Wiki의 INGEST(수집·변환·요약), PROMOTE(메모리의 결정·실수·작업 발견을 본류 위키·`wiki/wings/`·잠금 `wiki/drawers/`로 승격), QUERY(근거 확인·답변), LINT(구조 점검), RECONCILE(새 근거 반영 제안), GRAPH(링크 그래프)
 - Markdown·텍스트뿐 아니라 PDF, DOCX·ODT, 이미지, 오디오를 RAW와 변환본으로 준비하는 수집 도구
 - 정본 변경 운영 도구의 제안 우선(proposal-first) 흐름: 변경 제안 → 사용자 승인 → 적용
 - 설정 `autoApply`로 켜는 자동 반영(기본 꺼짐): 조건을 통과한 자기 제안의 자동 적용, 기준을 넘긴 교훈의 자동 활성화(`(auto)` 표시), 회상 후보의 세션 문맥 주입. 모든 결정은 감사 기록에 남고 되돌릴 수 있다

@@ -174,10 +174,62 @@ def test_cli_plan_reads_policy_from_env_and_runtime_must_be_outside_vault() -> N
         assert bad.returncode == 1
 
 
+def test_wiki_promote_differential_auto_apply() -> None:
+    auto = load("auto_apply")
+    promotion = load("promotion")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault, runtime = setup(tmp)
+        (vault / "wiki/entities").mkdir(parents=True)
+        (vault / "wiki/wings").mkdir(parents=True)
+        (vault / "wiki/entities/Kotlin.md").write_text("---\ntitle: Kotlin\ntype: entity\ncreated: 2026-01-01\nupdated: 2026-01-01\nstatus: active\n---\n\n- Original fact\n", encoding="utf-8")
+        (vault / "wiki/index.md").write_text("---\nupdated: \"2026-01-01T00:00\"\n---\n\n| [[Kotlin]] | tool | - | 2026-01-01 |\n", encoding="utf-8")
+        (vault / "wiki/log.md").write_text("---\ntitle: Log\n---\n\n## 2026-01-01 — INIT\n- init\n", encoding="utf-8")
+        (vault / "12-shared").mkdir(parents=True)
+        (vault / "12-shared/wiki_promote_state.jsonl").write_text("", encoding="utf-8")
+
+        def mk_promote(mode: str, changes: list[tuple[str, str]]):
+            specs = []
+            for target, new_text in changes:
+                p = vault / target
+                expected = promotion._sha(p.read_bytes()) if p.exists() else None
+                specs.append(promotion.ChangeSpec(target, new_text, "test", expected_sha256=expected, expect_missing=not p.exists()))
+            return promotion.create_proposal(
+                vault_root=vault, runtime_root=runtime, kind="wiki_promote", agent_id=AGENT,
+                changes=specs, evidence=[promotion.Evidence("wiki/evidence.md", 2, "evidence line")],
+                risk="test", verification=["lint"], metadata={"mode": mode, "scope": "core_wiki"},
+            )["proposal_id"]
+
+        # 1. Additive: existing entity append + new locked drawer + index + chronological log prepend + state JSONL
+        p_ok = mk_promote("additive", [
+            ("wiki/drawers/drawer-2026-12-11-k.md", "---\ntitle: K\ntype: drawer\nstatus: locked\n---\n\nevidence\n"),
+            ("wiki/entities/Kotlin.md", "---\ntitle: Kotlin\ntype: entity\ncreated: 2026-01-01\nupdated: 2026-12-11\nstatus: active\n---\n\n- Original fact\n- [함정] New pitfall [[drawer-2026-12-11-k]]\n"),
+            ("wiki/index.md", "---\nupdated: \"2026-12-11T00:00\"\n---\n\n| [[Kotlin]] | tool | - | 2026-12-11 |\n"),
+            ("wiki/log.md", "---\ntitle: Log\n---\n\n## 2026-12-11 — PROMOTE | Kotlin\n\n## 2026-01-01 — INIT\n- init\n"),
+            ("12-shared/wiki_promote_state.jsonl", "{\"candidate_id\":\"wp-1\",\"status\":\"promoted\"}\n"),
+        ])
+        # 2. new_page blocked
+        p_new = mk_promote("new_page", [("wiki/entities/BrandNew.md", "---\ntitle: BrandNew\ntype: entity\n---\n\n- [실측] new\n")])
+        # 3. supersede blocked
+        p_sup = mk_promote("supersede", [("wiki/entities/Kotlin.md", "---\ntitle: Kotlin\ntype: entity\n---\n\n- Original fact\n- [결정] new\n")])
+        # 4. additive mode that deletes existing wiki body line blocked
+        p_del = mk_promote("additive", [("wiki/entities/Kotlin.md", "---\ntitle: Kotlin\ntype: entity\n---\n\n- [결정] replaced fact\n")])
+
+        result = auto.run(vault=vault, runtime_root=runtime, agent_id=AGENT, policy=auto.load_policy(ENABLED))
+        assert [a["proposal_id"] for a in result["applied"]] == [p_ok], result
+        reasons = {s["proposal_id"]: " ".join(s["reasons"]) for s in result["skipped"]}
+        assert "requires human approval" in reasons[p_new]
+        assert "requires human approval" in reasons[p_sup]
+        assert "removing existing wiki lines" in reasons[p_del]
+        assert (vault / "wiki/drawers/drawer-2026-12-11-k.md").is_file()
+        auto.rollback(vault=vault, runtime_root=runtime, proposal_id=p_ok, operator_approved=True)
+        assert not (vault / "wiki/drawers/drawer-2026-12-11-k.md").exists()
+
+
 if __name__ == "__main__":
     test_disabled_policy_does_nothing()
     test_eligible_proposal_is_applied_audited_and_rollbackable()
     test_ineligible_proposals_are_skipped_with_reasons()
     test_lesson_activation_only_for_thresholds_and_marks_auto()
     test_cli_plan_reads_policy_from_env_and_runtime_must_be_outside_vault()
+    test_wiki_promote_differential_auto_apply()
     print("auto_apply tests passed")

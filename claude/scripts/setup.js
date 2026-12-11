@@ -26,6 +26,8 @@ const DIRS = [
   "wiki/concepts",
   "wiki/synthesis",
   "wiki/domains",
+  "wiki/wings",
+  "wiki/drawers",
   "raw-sources/converted",
   "raw-sources/provenance",
   "raw-sources/pdfs",

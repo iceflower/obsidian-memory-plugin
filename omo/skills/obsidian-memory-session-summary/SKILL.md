@@ -17,6 +17,7 @@ Scope: what the user asked for — `current` (this conversation), `drafts`, or `
    - Improvement ideas → `backlog`
    Skip anything already in memory (check with `search`). Trivial sessions (one or two questions) promote nothing. Write entries in the configured language (`Language:` line of the injected session context).
 3. The draft's `transcript:` frontmatter points at the original session file; read parts of it only when needed.
-4. Set processed drafts' frontmatter to `status: reviewed` and add `reviewed: YYYY-MM-DD`. Suggest deleting reviewed drafts older than 30 days to the user (do not delete them yourself).
-5. If Recently Done in memory_active.md exceeds 15 lines, prune old lines.
-6. Finally, report the promoted items briefly, grouped by file.
+4. Check pending wiki promotion candidates (`CLI promote candidates --json`) and drain queued discoveries, field pitfalls, or project/architecture decisions into `wiki_promote` proposals (using `obsidian-memory-wiki-promote` rules: Core Wiki + `wiki/wings/` + locked `wiki/drawers/`, or mark trivial items `memory_only`) **before** pruning `Recently Done`.
+5. Set processed drafts' frontmatter to `status: reviewed` and add `reviewed: YYYY-MM-DD`. Suggest deleting reviewed drafts older than 30 days to the user (do not delete them yourself).
+6. If Recently Done in memory_active.md exceeds 15 lines, prune old lines.
+7. Finally, report the promoted items briefly, grouped by file.

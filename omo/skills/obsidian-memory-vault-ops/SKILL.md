@@ -18,6 +18,7 @@ Run everything as `CLI op <name> [args]` (the CLI sets `OBSIDIAN_AGENT_ID` to th
 | Command and safety-level registry | `CLI op operation_registry` | operator-runtime.md |
 | Proposal review/approve/apply | `CLI op promotion show/approve/apply/reject` | promotion-workflows.md |
 | Wiki reconcile and memory consolidation | `CLI op wiki_reconcile candidates` · `CLI op memory_consolidate ... --source <draft-or-drawer>` | promotion-workflows.md |
+| Distill memory into Core Wiki + wings + locked drawers | `CLI promote candidates [--all-agents]` · `CLI promote propose ...` · `CLI promote mark ...` | promotion-workflows.md |
 | Scoped approved-memory recall | `CLI recall "<query>" --cwd . --json` | promotion-workflows.md |
 | Shared activity and multimodal ingest | `CLI op memory_activity ...` · `CLI op multimodal_ingest ... --allow <root>` | promotion-workflows.md |
 | RAW inbox triage / import / PDF backlog | `CLI op inbox_triage` · `CLI op raw_inbox_import plan` (`apply --apply` after approval) · `CLI op pdf_conversion_plan --no-hash` | operator-runtime.md |

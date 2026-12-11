@@ -33,6 +33,7 @@ const VAULT_SUBCOMMANDS = [
   "gates",
   "auto-apply",
   "op",
+  "promote",
 ];
 
 const FILE_TOOLS = new Set(["write", "edit", "Write", "Edit", "multiedit", "MultiEdit", "NotebookEdit"]);

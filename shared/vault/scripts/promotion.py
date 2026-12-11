@@ -130,6 +130,7 @@ def create_proposal(
     verification: list[str],
     rollback: str = "restore old_text for every target and remove newly created targets",
     expires_at: str | None = None,
+    metadata: dict | None = None,
 ) -> dict:
     ensure_runtime_root(vault_root, runtime_root)
     if not kind or not agent_id:
@@ -162,6 +163,8 @@ def create_proposal(
         "rollback": rollback,
         "verification": verification,
     }
+    if metadata is not None:
+        proposal["metadata"] = metadata
     destination = runtime_root / "proposals" / f"{proposal_id}.json"
     destination.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(proposal, ensure_ascii=False, indent=2) + "\n"

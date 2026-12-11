@@ -1,5 +1,5 @@
 ---
-description: Operate the Obsidian vault LLM Wiki — INGEST / QUERY / LINT / GRAPH review
+description: Operate the Obsidian vault LLM Wiki — INGEST / PROMOTE / QUERY / LINT / GRAPH review
 ---
 
 Request: $ARGUMENTS
@@ -40,6 +40,9 @@ When ingesting multiple sources at once, finish one completely first to lock the
 2. For `support` or `conflict`, create no edit. For `newer_evidence` or `supersede`, author an exact replacement and use `wiki_reconcile propose` with path+line+verbatim evidence.
 3. Review with `memory_op` name=promotion args="show ...". Only after user approval use `promotion approve` and `promotion apply` with `MEMORY_OPERATOR_APPROVED=1`.
 4. Target, index, and log move together. Supersession preserves History or supersession metadata.
+
+## PROMOTE — distill agent memory into the wiki
+Use `/obsidian-memory:wiki-promote` or `memory_wiki_promote` action=`candidates` to distill durable decisions, field pitfalls, and work discoveries into Core Wiki (`entities`/`concepts`/`synthesis`, generalized identifiers) + `wiki/wings/` + locked `wiki/drawers/` snapshots via `promotion.py` proposals.
 
 ## GRAPH — review link suggestions
 1. `memory_graph` → `memory_read` `12-shared/graph/graphify-out/GRAPH_READY.md`.

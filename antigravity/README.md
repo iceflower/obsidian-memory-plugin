@@ -15,7 +15,7 @@ Antigravity(CLI `agy` · IDE · 2.0)용 obsidian-memory 플러그인. 설치: �
 | `scripts/guard.js` | PreToolUse(쓰기 도구·`run_command`) → 보호 경로면 `force_ask`, 아니면 `ask` |
 | `scripts/post-tool-use.js` + `pre-invocation.js` | `git push` 성공 → 다음 모델 호출 때 1회성 메모리 갱신 리마인더 |
 | `scripts/autosave.js` | Stop(매 턴 끝) → transcript로 세션 초안 갱신 |
-| `skills/` | `obsidian-memory` · `remember` · `session-summary` · `wiki` · `wiki-ingest` · `wiki-lint` · `vault-ops` |
+| `skills/` | `obsidian-memory` · `remember` · `session-summary` · `wiki` · `wiki-ingest` · `wiki-promote` · `wiki-lint` · `vault-ops` |
 | `core/`, `assets/vault/`, `skills/obsidian-memory/references/` | 설치 시 복사 (각각 `claude/scripts`, `shared/vault`, `claude/skills/obsidian-memory/references`) |
 
 ## Antigravity 훅 규격에서 확인한 점 (agy, 2026-10 실측)

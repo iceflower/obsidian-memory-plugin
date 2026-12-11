@@ -16,7 +16,7 @@ OMO native(`omo`, Senpi 엔진)용 obsidian-memory 확장이다. 설치: 저장�
 │   ├── _runtime.js              # OBSIDIAN_RUNTIME=omo 로더 (호스트 env 오염 방지)
 │   └── memory.js                # CLI 래퍼
 ├── core/                        # 공용 Node 코어 (설치 시 claude/scripts 복사 + package.json)
-├── skills/                      # resources_discover로 user 스코프 기여 (7종 + references)
+├── skills/                      # resources_discover로 user 스코프 기여 (8종 + references)
 └── assets/vault/                # vault setup 자산 (설치 시 shared/vault 복사)
 ```
 
@@ -24,7 +24,7 @@ OMO native(`omo`, Senpi 엔진)용 obsidian-memory 확장이다. 설치: 저장�
 
 | OMO(Senpi) 이벤트 | 동작 |
 |---|---|
-| `resources_discover` | 번들 `skills/` 7종(`obsidian-memory`, `obsidian-memory-remember`, `obsidian-memory-session-summary`, `obsidian-memory-vault-ops`, `obsidian-memory-wiki`, `obsidian-memory-wiki-ingest`, `obsidian-memory-wiki-lint`)을 `scope: "user"`로 등록 (`$name` / `/skill:name`) |
+| `resources_discover` | 번들 `skills/` 8종(`obsidian-memory`, `obsidian-memory-remember`, `obsidian-memory-session-summary`, `obsidian-memory-vault-ops`, `obsidian-memory-wiki`, `obsidian-memory-wiki-ingest`, `obsidian-memory-wiki-promote`, `obsidian-memory-wiki-lint`)을 `scope: "user"`로 등록 (`$name` / `/skill:name`) |
 | `session_start` / `before_agent_start` | 루트 세션에서 `memory_active` → `memory_decisions` → 최근 교정 3건 → 활성 교훈 → 저장소 관련 레지스트리 + 위키 요약을 `systemPromptCache: "volatile"`로 주입 (`preview: true`와 `worker` 하위 세션은 부작용 없이 건너뜀) |
 | `tool_call` | `write`/`edit`/`multiedit`/`apply_patch`/`bash`/`powershell`/`eval` 호출이 보호 경로(다른 에이전트 개인 폴더, `memory_decisions.md` 직접 수정, RAW 원본, `12-shared/locks/`, 공용 `.py` 도구, `obsidian-memory.json`)를 건드리면 `ctx.ui.confirm`으로 사용자 승인 요청 (비대화형 모드에서는 차단) |
 | `tool_result` | 성공한 명령·파일 변경(`details.writtenFiles` 포함)을 세션 상태에 기록하고, `git push` 뒤에 메모리 업데이트 리마인더 추가 |
@@ -33,5 +33,5 @@ OMO native(`omo`, Senpi 엔진)용 obsidian-memory 확장이다. 설치: 저장�
 ## 명령·스킬·공존
 
 - `/obsidian-memory-vault <args>`: `memory.js`를 세션 cwd에서 실행한다 (`/obsidian-memory-vault status`, `/obsidian-memory-vault search 키워드`, `/obsidian-memory-vault done "..."`). OMO 명령·스킬 목록의 가독성을 위해 `obsidian-memory-` prefix를 붙였으며 OMO 내장 `/memory`·`/remember`·`/search`와 겹치지 않는다.
-- 스킬: `$obsidian-memory`, `$obsidian-memory-remember`, `$obsidian-memory-session-summary`, `$obsidian-memory-vault-ops`, `$obsidian-memory-wiki`, `$obsidian-memory-wiki-ingest`, `$obsidian-memory-wiki-lint` (`/skill:<name>` 호환).
+- 스킬: `$obsidian-memory`, `$obsidian-memory-remember`, `$obsidian-memory-session-summary`, `$obsidian-memory-vault-ops`, `$obsidian-memory-wiki`, `$obsidian-memory-wiki-ingest`, `$obsidian-memory-wiki-promote`, `$obsidian-memory-wiki-lint` (`/skill:<name>` 호환).
 - OMO 내장 메모리(`~/.omo/memory/`)는 그대로 두고, 프로젝트 작업·결정·교정·LLM Wiki는 Obsidian vault에 기록하도록 스킬에 안내한다.
