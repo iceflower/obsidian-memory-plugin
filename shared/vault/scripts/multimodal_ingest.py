@@ -213,6 +213,7 @@ def ingest(
     planned_names: dict[str, str] = {}
     planned_hashes: dict[str, dict[str, str]] = {}
     planned_converted: dict[str, str] = {}
+    planned_known_shas: set[str] = set()
     existing_manifest = raw_intake.load_manifest(vault)
     for row in existing_manifest.values():
         if row.get("converted_path") and row.get("sha256"):
@@ -297,7 +298,7 @@ def ingest(
         existing = raw_intake.load_manifest(vault).get(scanned["source_id"], {})
         known_conv_rel = existing.get("converted_path") or scanned["converted_path"]
         known_conv_target = _destination(vault, known_conv_rel)
-        if not known_conv_target.is_file():
+        if not known_conv_target.is_file() and scanned["sha256"] not in planned_known_shas:
             collision = planned_converted.get(known_conv_rel)
             if collision is not None and collision != scanned["sha256"]:
                 raise ConflictError(f"converted path collision: {known_conv_rel}")
@@ -337,6 +338,7 @@ def ingest(
             })
             results.append(public)
             planned_converted[known_conv_rel] = scanned["sha256"]
+            planned_known_shas.add(scanned["sha256"])
             if apply:
                 pending_writes.append((None, source_bytes, known_conv_target, converted))
                 manifest_updates.append((scanned["sha256"], known_conv_rel, row.get("wiki_summary_path") or scanned["wiki_summary_path"]))

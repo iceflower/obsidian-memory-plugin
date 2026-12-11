@@ -158,15 +158,19 @@ def collect_working_tree(root: Path) -> dict[str, object]:
 
 
 def detect_surface(root: Path, repo: dict[str, object], paths: list[str]) -> dict[str, object]:
-    remote = f"{repo.get('origin_url', '')} {repo.get('upstream_url', '')}".lower()
+    remotes = [
+        str(repo.get("origin_url", "")).strip().lower(),
+        str(repo.get("upstream_url", "")).strip().lower(),
+    ]
+    remotes = [item for item in remotes if item]
     repo_name = root.name.lower()
     reasons: list[str] = []
     surface = "unknown"
 
-    if repo_name == "obsidian-vault" or "obsidian-vault" in remote:
+    if repo_name == "obsidian-vault" or any("obsidian-vault" in r for r in remotes):
         surface = "obsidian-vault"
         reasons.append("repo name or remote matches obsidian-vault")
-    elif repo_name == "obsidian-memory" or remote.rstrip("/").endswith("/obsidian-memory.git"):
+    elif repo_name == "obsidian-memory" or any(r.rstrip("/").endswith("/obsidian-memory.git") for r in remotes):
         surface = "standalone-obsidian-memory"
         reasons.append("repo name or remote matches standalone obsidian-memory")
     elif "agents" in repo_name and (

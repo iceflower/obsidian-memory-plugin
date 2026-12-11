@@ -116,14 +116,68 @@ def parse_scalar(value: str) -> Any:
         return value
 
 
+def _split_yaml_kv(text: str) -> tuple[str, str] | None:
+    quote: str | None = None
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+        elif ch == ":":
+            rest = text[idx + 1 :]
+            if not rest or rest[0] in {" ", "\t"}:
+                return text[:idx].strip(), rest.strip()
+            return None
+    return None
+
+
 def parse_simple_mapping(lines: list[str]) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    for line in lines:
-        stripped = line.strip()
-        if ":" not in stripped or stripped.startswith("- "):
+    i = 0
+    while i < len(lines):
+        raw = lines[i]
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("- "):
+            i += 1
             continue
-        key, value = stripped.split(":", 1)
-        out[key.strip()] = parse_scalar(value)
+        kv = _split_yaml_kv(stripped)
+        if kv is None:
+            i += 1
+            continue
+        key, value = kv
+        key = key.strip().strip('"').strip("'")
+        if value:
+            out[key] = parse_scalar(value)
+            i += 1
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        sub: list[str] = []
+        i += 1
+        while i < len(lines):
+            nxt = lines[i]
+            if not nxt.strip():
+                i += 1
+                continue
+            nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            if nxt_indent <= indent:
+                break
+            sub.append(nxt)
+            i += 1
+        if not sub:
+            out[key] = ""
+        elif sub[0].lstrip().startswith("- "):
+            out[key] = parse_simple_list(sub)
+        else:
+            out[key] = parse_simple_mapping(sub)
     return out
 
 
@@ -137,15 +191,18 @@ def parse_simple_list(lines: list[str]) -> list[Any]:
                 items.append(current)
                 current = None
             rest = stripped[2:].strip()
-            if ":" in rest:
-                key, value = rest.split(":", 1)
+            kv = _split_yaml_kv(rest)
+            if kv is not None:
+                key, value = kv
                 current = {key.strip(): parse_scalar(value)}
             else:
                 items.append(parse_scalar(rest))
             continue
-        if current is not None and ":" in stripped:
-            key, value = stripped.split(":", 1)
-            current[key.strip()] = parse_scalar(value)
+        if current is not None:
+            kv = _split_yaml_kv(stripped)
+            if kv is not None:
+                key, value = kv
+                current[key.strip()] = parse_scalar(value)
     if current is not None:
         items.append(current)
     return items
@@ -206,9 +263,29 @@ def lessons_dir(root: Path, agent: str) -> Path:
 
 def lesson_files(root: Path, agent: str = "agent") -> list[Path]:
     base = lessons_dir(root, agent)
-    if not base.exists():
+    if not base.exists() or base.is_symlink():
         return []
-    return [path for path in sorted(base.rglob("*.md")) if path.is_file() and path.name.lower() != "readme.md"]
+    base_res = base.resolve()
+    out: list[Path] = []
+    for path in sorted(base.rglob("*.md")):
+        if path.is_symlink() or path.name.lower() == "readme.md":
+            continue
+        cur = base
+        symlinked = False
+        for part in path.relative_to(base).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                symlinked = True
+                break
+        if symlinked:
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if (resolved == base_res or base_res in resolved.parents) and resolved.is_file():
+            out.append(path)
+    return out
 
 
 def is_blank(value: Any) -> bool:
@@ -248,17 +325,20 @@ def validate_lesson(path: Path, root: Path) -> list[Finding]:
     missing = sorted(field for field in REQUIRED_FIELDS if field not in fm)
     if missing:
         findings.append(Finding("blocker", path_rel, f"missing required fields: {', '.join(missing)}", "fill all required lesson fields before activation or promotion"))
+    for field in ("id", "type", "status", "created", "updated"):
+        if field in fm and is_blank(fm.get(field)):
+            findings.append(Finding("blocker", path_rel, f"{field} must not be empty", "fill a non-empty value for every required lesson field"))
 
-    lesson_id = str(fm.get("id", "")).strip()
+    lesson_id = str(fm.get("id") or "").strip()
     if lesson_id and not re.fullmatch(r"(case|pattern|principle)-[a-z0-9][a-z0-9-]*", lesson_id):
         findings.append(Finding("warn", path_rel, f"id has non-standard format: {lesson_id}", "use case-*, pattern-*, or principle-* slug identifiers"))
     if lesson_id and path.stem != lesson_id:
         findings.append(Finding("warn", path_rel, f"filename does not match id: {lesson_id}", "rename file or update id so stable references are unambiguous"))
 
-    lesson_type = str(fm.get("type", "")).strip()
+    lesson_type = str(fm.get("type") or "").strip()
     if lesson_type and lesson_type not in LESSON_TYPES:
         findings.append(Finding("blocker", path_rel, f"invalid type: {lesson_type}", f"use one of: {', '.join(sorted(LESSON_TYPES))}"))
-    status = str(fm.get("status", "")).strip()
+    status = str(fm.get("status") or "").strip()
     if status and status not in STATUSES:
         findings.append(Finding("blocker", path_rel, f"invalid status: {status}", f"use one of: {', '.join(sorted(STATUSES))}"))
 

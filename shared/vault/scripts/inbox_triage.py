@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from collections import Counter
 from pathlib import Path
@@ -45,7 +46,8 @@ def _next_command(bucket: str, row: dict) -> str:
         if suffix == ".pdf":
             return "op pdf_conversion_plan"
         if suffix in multimodal_ingest.SOURCE_TYPES:
-            return f"op multimodal_ingest \"'{path}' --allow '{path}'\""
+            allow_root = Path(path).parent.as_posix()
+            return f"op multimodal_ingest {shlex.quote(path)} --allow {shlex.quote(allow_root)}"
         return f"op raw_inbox_import plan '{path}'"
     if bucket == "needs_summary":
         return f"INGEST: read {row.get('converted_path', '')} and write {row.get('wiki_summary_path', '')}"

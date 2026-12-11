@@ -52,7 +52,17 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import CANONICAL_TOP_DIRS, FRONTMATTER_RE, load_json, markdown_table, resolve_private_root, vault_root
+from _operator_utils import (
+    CANONICAL_TOP_DIRS,
+    FRONTMATTER_RE,
+    _safe_private_rel,
+    load_json,
+    markdown_table,
+    resolve_private_root,
+    strip_frontmatter,
+    validate_agent_id,
+    vault_root,
+)
 
 DEFAULT_KINDS = ["memory_consolidate", "wiki_reconcile", "wiki_promote", "memory_activity", "graph_review", "lesson_activation"]
 DEFAULT_ALLOW = ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-shared/wiki_promote_state.jsonl", "12-{agent}/"]
@@ -171,6 +181,8 @@ def _pending_proposals(runtime_root: Path) -> list[dict]:
 def _is_log_additive(old: str, new: str) -> bool:
     if not old:
         return True
+    if FRONTMATTER_RE.match(old) and not FRONTMATTER_RE.match(new):
+        return False
     if new.startswith(old) or new.endswith(old):
         return True
     match = re.search(r"^##\s+", old, re.MULTILINE)
@@ -248,6 +260,7 @@ def _frontmatter_preserved(old_text: str, new_text: str) -> bool:
 
 def _other_private_prefixes(vault: Path, agent_id: str, own_private: str) -> set[str]:
     prefixes: set[str] = set()
+    canonical_casefold = {d.casefold() for d in CANONICAL_TOP_DIRS}
     routing = load_json(vault / "12-shared/memory_routing.json")
     agents_map = routing.get("agents") if isinstance(routing, dict) else None
     if isinstance(agents_map, dict):
@@ -255,8 +268,17 @@ def _other_private_prefixes(vault: Path, agent_id: str, own_private: str) -> set
             if other_aid == agent_id or not isinstance(info, dict):
                 continue
             raw = str(info.get("vault_private_root") or "").strip().strip("/")
+            if "\\" in raw:
+                continue
             pure = PurePosixPath(raw)
-            if raw and not pure.is_absolute() and ".." not in pure.parts and pure.parts[0] not in CANONICAL_TOP_DIRS:
+            if (
+                raw
+                and not pure.is_absolute()
+                and ".." not in pure.parts
+                and pure.parts
+                and pure.parts[0].casefold() not in canonical_casefold
+                and pure.as_posix().rstrip("/") != "."
+            ):
                 norm = pure.as_posix()
                 if norm != own_private:
                     prefixes.add(norm)
@@ -355,7 +377,15 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
                 if not _is_log_additive(old, new):
                     reasons.append(f"append-only target rewritten {target}")
             elif not new.startswith(old):
-                reasons.append(f"append-only target rewritten {target}")
+                if (
+                    FRONTMATTER_RE.match(old)
+                    and PurePosixPath(target).suffix == ".md"
+                    and _frontmatter_preserved(old, new)
+                    and strip_frontmatter(new).lstrip("\n").startswith(strip_frontmatter(old).strip("\n"))
+                ):
+                    pass
+                else:
+                    reasons.append(f"append-only target rewritten {target}")
         if any(p.search(_added_text(old, new)) for p in SECRET_PATTERNS):
             reasons.append(f"secret-like text in {target}")
         total += _changed_lines(change.get("unified_diff", ""))
@@ -372,17 +402,18 @@ def _lesson_module():
 
 
 def _private_root(agent_id: str, vault: Path | None = None) -> str:
-    if vault is not None:
-        try:
-            resolved = resolve_private_root(vault, agent_id)
+    try:
+        aid = validate_agent_id(agent_id)
+        if vault is not None:
+            resolved = resolve_private_root(vault, aid)
             return resolved.relative_to(vault.expanduser().resolve()).as_posix().rstrip("/")
-        except ValueError:
-            pass
-    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
-    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
-    if env_priv and (not env_agent or env_agent == agent_id):
-        return env_priv.strip("/")
-    return f"12-{agent_id}"
+        env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
+        env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+        if env_priv and env_agent and env_agent == aid:
+            return _safe_private_rel(env_priv)
+        return _safe_private_rel(f"12-{aid}")
+    except ValueError as exc:
+        raise AutoApplyError(str(exc)) from exc
 
 
 def _activate_text(text: str, today: str) -> str:
@@ -632,15 +663,22 @@ def _render(command: str, result: dict | list) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--vault", "--root", dest="vault", default=argparse.SUPPRESS)
+    common.add_argument("--runtime-root", type=Path, default=argparse.SUPPRESS)
+    common.add_argument("--agent-id", default=argparse.SUPPRESS)
+    common.add_argument("--policy", type=Path, default=argparse.SUPPRESS, help="policy JSON file (default: env OBSIDIAN_AUTO_APPLY)")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
-    ap.add_argument("--runtime-root", type=Path)
+    ap.add_argument("--runtime-root", type=Path, default=None)
     ap.add_argument("--agent-id", default=os.environ.get("OBSIDIAN_AGENT_ID", ""))
-    ap.add_argument("--policy", type=Path, help="policy JSON file (default: env OBSIDIAN_AUTO_APPLY)")
+    ap.add_argument("--policy", type=Path, default=None, help="policy JSON file (default: env OBSIDIAN_AUTO_APPLY)")
+    ap.add_argument("--json", action="store_true", default=False)
     sub = ap.add_subparsers(dest="command")
     for name in ("plan", "run", "rollback", "audit"):
-        p = sub.add_parser(name)
-        p.add_argument("--json", action="store_true")
+        p = sub.add_parser(name, parents=[common])
         if name == "rollback":
             p.add_argument("--proposal-id", required=True)
         if name == "audit":

@@ -20,7 +20,9 @@ import re
 import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+
+from _graph_utils import strip_code
 
 
 GRAPH_DIR = Path(__file__).resolve().parent
@@ -29,8 +31,6 @@ GRAPH = Path(os.environ.get("GRAPHIFY_GRAPH", OUT_DIR / "graph.json")).resolve()
 OUT = OUT_DIR / "retrieval_candidates.jsonl"
 
 FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(|.*?\r?\n)---(?=[ \t]*(?:\r?\n|\Z))", re.DOTALL)
-CODE_FENCE_RE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
-INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
 TOKEN_RE = re.compile(r"[^\W_]+")
 
@@ -125,6 +125,26 @@ def _extract_frontmatter_identity(fm_body: str) -> list[str]:
     return parts
 
 
+def _safe_vault_file(vault_root: Path, source_file: str) -> Path | None:
+    if "\\" in source_file:
+        return None
+    pure = PurePosixPath(source_file)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        return None
+    if len(pure.parts) >= 2 and pure.parts[0] == "raw-sources" and pure.parts[1] == "quarantine":
+        return None
+    cur = vault_root
+    for part in pure.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    resolved = (vault_root / Path(*pure.parts)).resolve()
+    vroot_res = vault_root.resolve()
+    if resolved != vroot_res and vroot_res not in resolved.parents:
+        return None
+    return resolved if resolved.is_file() else None
+
+
 def load_page_zones(vault_root: Path | None, node: dict) -> tuple[str, str, str, str]:
     identity_parts = [
         str(node.get(k, "") or "")
@@ -135,8 +155,8 @@ def load_page_zones(vault_root: Path | None, node: dict) -> tuple[str, str, str,
     raw_body_for_snippet = ""
     source_file = str(node.get("source_file", "") or "")
     if vault_root is not None and source_file:
-        path = vault_root / source_file
-        if path.is_file():
+        path = _safe_vault_file(vault_root, source_file)
+        if path is not None:
             try:
                 max_chars = 8192 if source_file.startswith("raw-sources/") else 32768
                 raw_text = path.read_text(encoding="utf-8", errors="replace")[:max_chars]
@@ -149,7 +169,7 @@ def load_page_zones(vault_root: Path | None, node: dict) -> tuple[str, str, str,
                     body_src = raw_text[fm_match.end():]
                 else:
                     body_src = raw_text
-                cleaned = INLINE_CODE_RE.sub(" ", CODE_FENCE_RE.sub(" ", body_src))
+                cleaned = strip_code(body_src)
                 headings = [m.group(1).strip() for m in HEADING_RE.finditer(cleaned) if m.group(1).strip()]
                 headings_text = "\n".join(headings)
                 body_text = cleaned
@@ -418,7 +438,12 @@ def main(argv: list[str] | None = None) -> int:
     graph_path = GRAPH
     out_path = OUT
     if args.vault and "GRAPHIFY_GRAPH" not in os.environ and "GRAPHIFY_OUT" not in os.environ:
-        vault_out = Path(args.vault).expanduser().resolve() / "12-shared" / "graph" / "graphify-out"
+        vroot = Path(args.vault).expanduser().resolve()
+        vault_out = vroot / "12-shared" / "graph" / "graphify-out"
+        if not (vault_out / "graph.json").is_file():
+            legacy_out = vroot / "memory" / "graph" / "graphify-out"
+            if (legacy_out / "graph.json").is_file():
+                vault_out = legacy_out
         graph_path = vault_out / "graph.json"
         out_path = vault_out / "retrieval_candidates.jsonl"
     if not graph_path.is_file():

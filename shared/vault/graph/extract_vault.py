@@ -27,6 +27,7 @@ from _graph_utils import (
     god_nodes,
     node_link_data,
     score_communities,
+    strip_code,
     suggest_questions,
     surprising_connections,
     validate_extraction,
@@ -84,25 +85,43 @@ def slugify(name: str) -> str:
     return re.sub(r"[\W_]+", "-", name.lower()).strip("-")
 
 
+def _is_safe_vault_md(path: Path, root: Path, vault_resolved: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        rel_parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    cur = root
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    resolved = path.resolve()
+    if resolved != vault_resolved and vault_resolved not in resolved.parents:
+        return False
+    try:
+        vrel = resolved.relative_to(vault_resolved).parts
+    except ValueError:
+        return False
+    if len(vrel) >= 2 and vrel[0] == "raw-sources" and vrel[1] == "quarantine":
+        return False
+    return True
+
+
 def collect_md(roots: list[Path]) -> list[Path]:
     files = []
+    vault_res = VAULT.resolve()
     for root in roots:
-        if not root.exists():
+        if not root.exists() or root.is_symlink():
             continue
         for f in sorted(root.rglob("*.md")):
             if f.name in SKIP_FILES:
                 continue
+            if not _is_safe_vault_md(f, root, vault_res):
+                continue
             files.append(f)
     return files
-
-
-CODE_FENCE_RE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
-INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
-
-
-def strip_code(text: str) -> str:
-    """코드 블록·인라인 코드 안의 `[[…]]`, `#include` 같은 문자열은 링크·태그가 아니다."""
-    return INLINE_CODE_RE.sub(" ", CODE_FENCE_RE.sub(" ", text))
 
 
 def label_of(f: Path, text: str, fm: dict[str, str] | None = None) -> str:

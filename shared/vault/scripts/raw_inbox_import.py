@@ -28,7 +28,7 @@ import os
 import re
 import sys
 from html.parser import HTMLParser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import multimodal_ingest
 import raw_intake
@@ -94,6 +94,29 @@ def _now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _safe_raw_cache_file(root: Path, rel_str: str) -> Path | None:
+    raw_val = str(rel_str or "").strip()
+    if not raw_val or "\\" in raw_val:
+        return None
+    pure = PurePosixPath(raw_val)
+    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
+        return None
+    if pure.parts[0] != "raw-sources":
+        return None
+    if len(pure.parts) >= 2 and pure.parts[1] in {"converted", "provenance", "quarantine"}:
+        return None
+    cur = root
+    for part in pure.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    raw_root = (root / "raw-sources").resolve()
+    resolved = (root / Path(*pure.parts)).resolve()
+    if resolved == raw_root or raw_root not in resolved.parents:
+        return None
+    return resolved if resolved.is_file() else None
+
+
 def plan(root: Path, paths: list[Path] | None = None) -> dict:
     root = Path(root).expanduser().resolve()
     manifest = raw_intake.load_manifest(root)
@@ -111,6 +134,9 @@ def plan(root: Path, paths: list[Path] | None = None) -> dict:
     converted_owner: dict[str, str] = dict(manifest_owners)
     for row in scanned:
         if row["status"] != "new" or row["source_id"] in seen_ids:
+            continue
+        if _safe_raw_cache_file(root, row.get("local_cache_path", "")) is None:
+            blockers.append({"item": row.get("local_cache_path", ""), "issue": "unsafe_local_cache_path"})
             continue
         seen_ids.add(row["source_id"])
         owner = converted_owner.get(row["converted_path"])
@@ -141,7 +167,9 @@ def plan(root: Path, paths: list[Path] | None = None) -> dict:
 
 def _converted_text(root: Path, item: dict) -> str:
     row = dict(item["manifest_row"])
-    source = root / row["local_cache_path"]
+    source = _safe_raw_cache_file(root, row.get("local_cache_path", ""))
+    if source is None:
+        raise ImportError_(f"unsafe local_cache_path: {row.get('local_cache_path', '')}")
     body = source.read_text(encoding="utf-8", errors="replace")
     if item["converter"] == "html-text":
         body = html_to_text(body)

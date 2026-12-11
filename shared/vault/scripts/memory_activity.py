@@ -256,10 +256,10 @@ def _proposal_is_active(runtime_root: Path, proposal: dict, current_target_sha: 
                 return False
         except ValueError:
             pass
-    if status == "pending" and current_target_sha is not None:
+    if status in {"pending", "approved"} and current_target_sha is not None:
         for change in proposal.get("changes", []):
             expected = change.get("expected_sha256")
-            if expected and expected != current_target_sha:
+            if expected != current_target_sha:
                 return False
     return True
 

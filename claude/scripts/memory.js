@@ -62,7 +62,7 @@ function parseArgs(argv) {
           flags[key] = true;
         } else {
           const next = argv[i + 1];
-          if (next === undefined) fail(`flag --${key} requires a value`);
+          if (next === undefined || next.startsWith("--")) fail(`flag --${key} requires a value`);
           flags[key] = next;
           i += 1;
         }
@@ -244,6 +244,8 @@ function backlog(text, f) {
 
 function otherPrivateRoots(settings = S) {
   const out = new Set();
+  const sharedName = settings.sharedName || "12-shared";
+  const privateNorm = String(settings.privateName || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
   try {
     for (const d of fs.readdirSync(settings.vaultPath, { withFileTypes: true })) {
       let isDir = d.isDirectory();
@@ -252,17 +254,29 @@ function otherPrivateRoots(settings = S) {
           isDir = fs.statSync(path.join(settings.vaultPath, d.name)).isDirectory();
         } catch {}
       }
-      if (isDir && /^12-/.test(d.name) && d.name !== settings.sharedName && d.name !== settings.privateName) {
+      if (isDir && /^12-/.test(d.name) && d.name !== sharedName && d.name !== privateNorm) {
         out.add(d.name);
       }
     }
   } catch {}
+  const canonicalTop = new Set(["12-shared", "wiki", "raw-sources", "templates", sharedName.toLowerCase()]);
   const routing = parseJson(readSafe(path.join(settings.sharedRoot, "memory_routing.json")), {});
   if (routing && typeof routing.agents === "object") {
     for (const [aid, info] of Object.entries(routing.agents)) {
       if (aid === settings.agentId || !info || typeof info.vault_private_root !== "string") continue;
-      const relPriv = info.vault_private_root.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
-      if (relPriv && relPriv !== settings.sharedName && relPriv !== settings.privateName && !relPriv.includes("..")) {
+      const raw = info.vault_private_root.trim();
+      if (!raw || path.isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || raw.includes("\\")) continue;
+      const relPriv = raw.replace(/^\/+|\/+$/g, "");
+      const parts = relPriv.split("/").filter(Boolean);
+      const top = (parts[0] || "").toLowerCase();
+      if (
+        relPriv &&
+        parts.length &&
+        !parts.includes(".") &&
+        !parts.includes("..") &&
+        !canonicalTop.has(top) &&
+        relPriv.toLowerCase() !== privateNorm.toLowerCase()
+      ) {
         out.add(relPriv);
       }
     }
@@ -274,7 +288,12 @@ function search(query, all) {
   requireVault();
   if (!query) fail("search needs a query");
   const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash", "--exclude-dir=graphify-out"];
-  if (!all) for (const d of otherPrivateRoots()) exclude.push(`--exclude-dir=${d}`);
+  if (!all) {
+    for (const d of otherPrivateRoots()) {
+      exclude.push(`--exclude-dir=${d}`);
+      if (d.includes("/")) exclude.push(`--exclude-dir=./${d}`);
+    }
+  }
   const check = spawnSync("grep", ["-iE", "-e", query], { input: "", encoding: "utf8" });
   if (check.error) throw check.error;
   if (check.status !== 0 && check.status !== 1) {
@@ -375,9 +394,47 @@ function status() {
   return lines.join("\n");
 }
 
+function findSubcommand(argv, subcommands, valueFlags = new Set()) {
+  let stopFlags = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (!stopFlags && a === "--") {
+      stopFlags = true;
+      continue;
+    }
+    if (!stopFlags && a.startsWith("-")) {
+      const key = a.split("=", 1)[0];
+      if (!a.includes("=") && valueFlags.has(key)) i += 1;
+      continue;
+    }
+    return subcommands.includes(a) ? a : "";
+  }
+  return "";
+}
+
+const NODE_PARSED_CMDS = new Set([
+  "status", "init", "done", "focus", "decision", "correction", "backlog",
+  "search", "drafts", "setup", "graph", "retrieve", "recall", "context",
+]);
+
+function usageText() {
+  return fs
+    .readFileSync(__filename, "utf8")
+    .split("\n")
+    .slice(3)
+    .filter((l, i, a) => a.slice(0, i + 1).every((x) => x.startsWith("//")))
+    .map((l) => l.replace(/^\/\/ ?/, ""))
+    .join("\n");
+}
+
 function main() {
   const [cmd, ...rest] = process.argv.slice(2);
-  const { positional, flags } = parseArgs(rest);
+  if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") {
+    process.stdout.write(`${usageText()}\n`);
+    return;
+  }
+  const sharedName = S.sharedName || "12-shared";
+  const { positional, flags } = NODE_PARSED_CMDS.has(cmd) ? parseArgs(rest) : { positional: [], flags: {} };
   const text = positional.join(" ");
   let out;
   switch (cmd) {
@@ -423,34 +480,42 @@ function main() {
       break;
     case "lint": {
       const lintArgs = passthroughArgs();
-      out = py("12-shared/scripts/wiki_lint.py", lintArgs, undefined, {
+      out = py(`${sharedName}/scripts/wiki_lint.py`, lintArgs, undefined, {
         propagateExit: lintArgs.includes("--json") || lintArgs.includes("--strict"),
       });
       break;
     }
-    case "intake":
-      out = py("12-shared/scripts/raw_intake.py", ["scan", ...passthroughArgs()]);
+    case "intake": {
+      const intakeRaw = passthroughArgs();
+      const sub = findSubcommand(intakeRaw, ["scan", "record"], new Set(["--vault", "--root"]));
+      const intakeArgs = sub ? intakeRaw : ["scan", ...intakeRaw];
+      out = py(`${sharedName}/scripts/raw_intake.py`, intakeArgs, undefined, { propagateExit: true });
       break;
-    case "record":
-      out = py("12-shared/scripts/raw_intake.py", ["record", ...passthroughArgs()]);
+    }
+    case "record": {
+      const recordRaw = passthroughArgs();
+      const sub = findSubcommand(recordRaw, ["record"], new Set(["--vault", "--root"]));
+      const recordArgs = sub ? recordRaw : ["record", ...recordRaw];
+      out = py(`${sharedName}/scripts/raw_intake.py`, recordArgs, undefined, { propagateExit: true });
       break;
+    }
     case "graph": {
-      const dir = path.join(S.vaultPath, "12-shared/graph");
-      out = [py("12-shared/graph/extract_vault.py", [], dir), py("12-shared/graph/suggest_wikilinks.py", [], dir)].join("\n")
-        + `\n→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md`;
+      const dir = path.join(S.vaultPath, `${sharedName}/graph`);
+      out = [py(`${sharedName}/graph/extract_vault.py`, [], dir), py(`${sharedName}/graph/suggest_wikilinks.py`, [], dir)].join("\n")
+        + `\n→ review queue: ${sharedName}/graph/graphify-out/GRAPH_READY.md`;
       break;
     }
     case "retrieve": {
       if (!text) fail("retrieve needs a query");
-      const dir = path.join(S.vaultPath, "12-shared/graph");
+      const dir = path.join(S.vaultPath, `${sharedName}/graph`);
       if (!fs.existsSync(path.join(dir, "graphify-out/graph.json")) && fs.existsSync(path.join(dir, "extract_vault.py"))) {
-        py("12-shared/graph/extract_vault.py", [], dir);
-        py("12-shared/graph/suggest_wikilinks.py", [], dir);
+        py(`${sharedName}/graph/extract_vault.py`, [], dir);
+        py(`${sharedName}/graph/suggest_wikilinks.py`, [], dir);
       }
       const retrieveArgs = [text];
       if (flags.limit !== undefined) retrieveArgs.push("--limit", String(flags.limit));
       if (flags.json) retrieveArgs.push("--json");
-      out = py("12-shared/graph/hybrid_retrieval.py", retrieveArgs, dir, { propagateExit: Boolean(flags.json) });
+      out = py(`${sharedName}/graph/hybrid_retrieval.py`, retrieveArgs, dir, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "recall": {
@@ -470,17 +535,17 @@ function main() {
       if (typeof flags.type === "string") recallArgs.push("--type", flags.type);
       if (flags.limit !== undefined) recallArgs.push("--limit", String(flags.limit));
       if (flags.json) recallArgs.push("--json");
-      out = py("12-shared/scripts/memory_recall.py", recallArgs, undefined, { propagateExit: Boolean(flags.json) });
+      out = py(`${sharedName}/scripts/memory_recall.py`, recallArgs, undefined, { propagateExit: Boolean(flags.json) });
       break;
     }
     case "op": {
       const [name, ...opArgs] = passthroughArgs();
       if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);
       const agentOps = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"];
-      if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
+      if (agentOps.includes(name) && !opArgs.some((a) => a === "--agent" || a.startsWith("--agent="))) opArgs.push("--agent", S.agentId);
       const exitOps = ["wiki_promote", "promotion", "lesson_lint", "git_raw_guard", "raw_provenance", "release_status", "release_surface_check", "memory_gates"];
       const propagateOp = opArgs.includes("--json") || opArgs.includes("--apply") || exitOps.includes(name);
-      out = py(`12-shared/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
+      out = py(`${sharedName}/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
       break;
     }
     case "promote": {
@@ -488,36 +553,40 @@ function main() {
       const sub = !rawArgs.length || rawArgs[0].startsWith("--") ? "candidates" : rawArgs[0];
       const restArgs = !rawArgs.length || rawArgs[0].startsWith("--") ? rawArgs : rawArgs.slice(1);
       const args = [sub, ...restArgs];
-      if (!args.includes("--vault")) args.push("--vault", S.vaultPath);
-      if (!args.includes("--agent-id")) args.push("--agent-id", S.agentId);
-      if (["candidates", "propose", "mark"].includes(sub) && !args.includes("--runtime-root")) {
+      if (!args.some((a) => a === "--vault" || a === "--root" || a.startsWith("--vault=") || a.startsWith("--root="))) args.push("--vault", S.vaultPath);
+      if (!args.some((a) => a === "--agent-id" || a.startsWith("--agent-id="))) args.push("--agent-id", S.agentId);
+      if (["candidates", "propose", "mark"].includes(sub) && !args.some((a) => a === "--runtime-root" || a.startsWith("--runtime-root="))) {
         args.push("--runtime-root", runtimeRoot(S.vaultPath));
       }
-      out = py("12-shared/scripts/wiki_promote.py", args, undefined, { propagateExit: true });
+      out = py(`${sharedName}/scripts/wiki_promote.py`, args, undefined, { propagateExit: true });
       break;
     }
     case "gates": {
-      const gatesArgs = ["check-all", ...passthroughArgs()];
-      out = py("12-shared/scripts/memory_gates.py", gatesArgs, undefined, { propagateExit: true });
+      const gatesRaw = passthroughArgs();
+      const sub = findSubcommand(gatesRaw, ["check-all", "list"], new Set(["--vault", "--root", "--agent", "--only", "--stale-days"]));
+      const gatesArgs = sub ? gatesRaw : ["check-all", ...gatesRaw];
+      out = py(`${sharedName}/scripts/memory_gates.py`, gatesArgs, undefined, { propagateExit: true });
       break;
     }
     case "auto-apply": {
-      const args = passthroughArgs();
-      if (!args.length || args[0].startsWith("-")) args.unshift("plan");
-      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args], undefined, { propagateExit: true });
+      const autoRaw = passthroughArgs();
+      const sub = findSubcommand(
+        autoRaw,
+        ["plan", "run", "rollback", "audit"],
+        new Set(["--vault", "--root", "--runtime-root", "--agent-id", "--policy", "--proposal-id", "--limit"])
+      );
+      const autoArgs = sub ? autoRaw : ["plan", ...autoRaw];
+      const finalArgs = [];
+      if (!autoArgs.some((a) => a === "--vault" || a === "--root" || a.startsWith("--vault=") || a.startsWith("--root="))) finalArgs.push("--vault", S.vaultPath);
+      if (!autoArgs.some((a) => a === "--agent-id" || a.startsWith("--agent-id="))) finalArgs.push("--agent-id", S.agentId);
+      out = py(`${sharedName}/scripts/auto_apply.py`, [...finalArgs, ...autoArgs], undefined, { propagateExit: true });
       break;
     }
     case "context":
       out = require("./context").buildContext(typeof flags.cwd === "string" ? flags.cwd : process.cwd());
       break;
     default:
-      out = fs
-        .readFileSync(__filename, "utf8")
-        .split("\n")
-        .slice(3)
-        .filter((l, i, a) => a.slice(0, i + 1).every((x) => x.startsWith("//")))
-        .map((l) => l.replace(/^\/\/ ?/, ""))
-        .join("\n");
+      out = usageText();
   }
   process.stdout.write(`${out}\n`);
 }

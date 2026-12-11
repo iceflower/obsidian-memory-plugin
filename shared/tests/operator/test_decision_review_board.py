@@ -9,6 +9,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+for _k in list(os.environ):
+    if _k.startswith("OBSIDIAN_") and _k != "OBSIDIAN_MEMORY_PLUGIN_REPO":
+        os.environ.pop(_k, None)
+
 
 TEST_PATH = Path(__file__).resolve()
 ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
@@ -54,7 +58,8 @@ def init_repo(root: Path, *, backup_commit: bool = False) -> None:
 
 
 def cli(root: Path, *extra: str, approved: bool = False) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("OBSIDIAN_") or k == "OBSIDIAN_MEMORY_PLUGIN_REPO"}
+    env["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = str(root.parent / f".rt-{root.name}")
     if approved:
         env["MEMORY_OPERATOR_APPROVED"] = "1"
     return subprocess.run([sys.executable, str(SCRIPT), "--root", str(root), *extra], env=env, check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -142,6 +147,7 @@ def test_review_state_hides_resolved_candidates_by_default() -> None:
         included_report = json.loads(cli(root, "--json", "--include-reviewed").stdout)
         reviewed = next(item for item in included_report["candidates"] if item["id"] == candidate_id)
         assert reviewed["review_status"] == "accepted"
+        assert list(root.rglob("*.lock")) == []
 
 
 if __name__ == "__main__":

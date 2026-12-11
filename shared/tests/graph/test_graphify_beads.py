@@ -4,6 +4,7 @@ Standalone fixture checks for Beads-inspired graphify behavior.
 Run in-place or from 12-shared/graph:
     python3 shared/tests/graph/test_graphify_beads.py
 """
+from __future__ import annotations
 
 import json
 import os
@@ -27,6 +28,7 @@ def run_script(script: Path, out_dir: Path, review_state: Path, history_limit=No
     env = os.environ.copy()
     env["GRAPHIFY_VAULT"] = str(vault)
     env["GRAPHIFY_OUT"] = str(out_dir)
+    env["GRAPHIFY_GRAPH"] = str(out_dir / "graph.json")
     env["GRAPHIFY_REVIEW_STATE"] = str(review_state)
     if history_limit is not None:
         env["GRAPHIFY_HISTORY_LIMIT"] = str(history_limit)

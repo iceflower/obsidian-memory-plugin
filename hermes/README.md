@@ -31,7 +31,7 @@ Hermes 플러그인은 프로세스 안에서 도는 Python 콜백(`__init__.py`
 | `post_compaction` | 초안 갱신 + 다음 턴에 컨텍스트 재주입. compaction으로 session id가 바뀌면 로그를 새 id로 이어 붙임 |
 | `on_session_finalize` | 초안 갱신 후 세션 로그 삭제 |
 
-세션 로그는 `${HERMES_HOME}/obsidian-memory/sessions/<session_id>.json`에 저장된다. 그래서 `hermes --resume`이나 gateway를 재시작해도 초안이 끊기지 않는다. 초안은 `12-<agentId>/session-drafts/`에 쓰며 canonical이 아니다. 프롬프트가 2개 미만이고 바뀐 파일도 없는 세션은 건너뛴다.
+세션 로그는 `${HERMES_HOME}/obsidian-memory/sessions/<session_id>.json`에 저장된다. 그래서 `hermes --resume`이나 gateway를 재시작해도 초안이 끊기지 않는다. 초안은 `12-<agentId>/session-drafts/`에 쓰며 canonical이 아니다. 프롬프트가 3개 미만이고 바뀐 파일도 없는 세션은 건너뛴다.
 
 훅이 실패하면(node 없음, 타임아웃 등) 로그만 남기고 에이전트 동작은 막지 않는다. 그래서 guard도 이때는 통과시킨다.
 

@@ -69,19 +69,20 @@ def _g_raw_provenance(root: Path, agent: str, opts: dict) -> dict:
     return _gate("raw_provenance", r.get("blockers", []), r.get("warnings", []), summary, "python3 12-shared/scripts/raw_provenance.py" + (" --no-hash" if opts.get("no_hash") else ""))
 
 
-def _lesson_agents(root: Path, agent: str) -> list[str]:
+def _lesson_agent_scan(root: Path, agent: str) -> tuple[list[str], list[str]]:
     resolved = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
     if resolved:
-        return [resolved]
+        return [resolved], []
     candidates: list[str] = []
+    routing_errors: list[str] = []
     routing_path = root / "12-shared/memory_routing.json"
     if routing_path.is_file():
         try:
             routing = json.loads(routing_path.read_text(encoding="utf-8", errors="ignore"))
             if isinstance(routing, dict) and isinstance(routing.get("agents"), dict):
                 candidates.extend(str(k).strip() for k in routing["agents"] if str(k).strip())
-        except (OSError, json.JSONDecodeError):
-            pass
+        except (OSError, json.JSONDecodeError) as exc:
+            routing_errors.append(f"12-shared/memory_routing.json: invalid JSON ({exc})")
     for item in sorted(root.glob("12-*")):
         if item.is_dir() and item.name != "12-shared" and (item / "lessons").is_dir():
             name = item.name[3:]
@@ -91,16 +92,22 @@ def _lesson_agents(root: Path, agent: str) -> list[str]:
     for name in candidates:
         try:
             priv = resolve_private_root(root, name)
-        except ValueError:
+        except ValueError as exc:
+            routing_errors.append(f"12-shared/memory_routing.json ({name}): {exc}")
             continue
         if (priv / "lessons").is_dir() and name not in seen:
             seen.append(name)
-    return seen
+    return seen, routing_errors
+
+
+def _lesson_agents(root: Path, agent: str) -> list[str]:
+    agents, _errors = _lesson_agent_scan(root, agent)
+    return agents
 
 
 def _g_lesson_lint(root: Path, agent: str, opts: dict) -> dict:
     import lesson_lint
-    agents = _lesson_agents(root, agent)
+    agents, routing_errors = _lesson_agent_scan(root, agent)
     findings = []
     if not agents:
         # Empty/unconfigured vault: run single default check only if caller named an agent.
@@ -108,9 +115,9 @@ def _g_lesson_lint(root: Path, agent: str, opts: dict) -> dict:
     else:
         for name in agents:
             findings.extend(lesson_lint.lint(root, name))
-    blockers = [f"{f.file}: {f.issue}" for f in findings if f.severity == "blocker"]
+    blockers = [*routing_errors, *(f"{f.file}: {f.issue}" for f in findings if f.severity == "blocker")]
     warnings = [f"{f.file}: {f.issue}" for f in findings if f.severity != "blocker"]
-    return _gate("lesson_lint", blockers, warnings, f"{len(findings)} finding(s)", f"python3 12-shared/scripts/lesson_lint.py --agent {agent or '<agent>'}")
+    return _gate("lesson_lint", blockers, warnings, f"{len(findings) + len(routing_errors)} finding(s)", f"python3 12-shared/scripts/lesson_lint.py --agent {agent or '<agent>'}")
 
 
 def _g_operation_registry(root: Path, agent: str, opts: dict) -> dict:
@@ -202,6 +209,7 @@ RUNNERS: dict[str, Callable[[Path, str, dict], dict]] = {
 
 
 def run_gates(root: Path, agent: str, *, only: list[str] | None = None, no_hash: bool = False, no_graph: bool = False, stale_days: int = 180) -> dict:
+    agent = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
     opts = {"no_hash": no_hash, "no_graph": no_graph, "stale_days": stale_days}
     gates = []
     for name in GATES:

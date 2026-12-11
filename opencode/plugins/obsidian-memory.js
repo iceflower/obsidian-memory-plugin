@@ -199,6 +199,13 @@ function realish(p) {
   return join(cur, ...tail)
 }
 
+function realishParent(p) {
+  const abs = resolve(p)
+  const parent = dirname(abs)
+  if (parent === abs) return abs
+  return join(realish(parent), basename(abs))
+}
+
 function escapeRegExp(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 }
@@ -225,6 +232,7 @@ function resolveMemoryRoots(vaultPath) {
 
 function otherPrivateRoots(roots) {
   const out = new Set()
+  const privateNorm = PRIVATE_NAME.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
   try {
     for (const d of readdirSync(roots.vaultPath, { withFileTypes: true })) {
       let isDir = d.isDirectory()
@@ -233,16 +241,23 @@ function otherPrivateRoots(roots) {
           isDir = statSync(join(roots.vaultPath, d.name)).isDirectory()
         } catch {}
       }
-      if (isDir && /^12-/.test(d.name) && d.name !== SHARED_NAME && d.name !== PRIVATE_NAME) out.add(d.name)
+      if (isDir && /^12-/.test(d.name) && d.name !== SHARED_NAME && d.name !== privateNorm) out.add(d.name)
     }
   } catch {}
+  const canonicalTop = new Set(["12-shared", "wiki", "raw-sources", "templates", SHARED_NAME.toLowerCase()])
   try {
     const routing = JSON.parse(readFileSync(join(roots.sharedRoot, "memory_routing.json"), "utf8"))
     if (routing && typeof routing.agents === "object") {
       for (const [aid, info] of Object.entries(routing.agents)) {
         if (aid === AGENT_ID || !info || typeof info.vault_private_root !== "string") continue
-        const clean = info.vault_private_root.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "")
-        if (clean && clean !== SHARED_NAME && clean !== PRIVATE_NAME && !clean.includes("..")) out.add(clean)
+        const raw = info.vault_private_root.trim()
+        if (!raw || isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw) || raw.includes("\\")) continue
+        const clean = raw.replace(/^\/+|\/+$/g, "")
+        const parts = clean.split("/").filter(Boolean)
+        const top = (parts[0] || "").toLowerCase()
+        if (clean && parts.length && !parts.includes(".") && !parts.includes("..") && !canonicalTop.has(top) && clean.toLowerCase() !== privateNorm.toLowerCase()) {
+          out.add(clean)
+        }
       }
     }
   } catch {}
@@ -262,9 +277,18 @@ const TEMPLATES = {
 
 function ensurePrivate(roots, name) {
   const file = join(roots.privateRoot, name)
-  if (!existsSync(file)) {
-    mkdirSync(roots.privateRoot, { recursive: true })
-    writeFileSync(file, TEMPLATES[name] ? TEMPLATES[name]() : "", "utf8")
+  try {
+    const st = lstatSync(file)
+    if (st.isSymbolicLink()) throw new Error(`refusing to initialize symlink: ${file}`)
+    return file
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err
+  }
+  mkdirSync(roots.privateRoot, { recursive: true })
+  try {
+    writeFileSync(file, TEMPLATES[name] ? TEMPLATES[name]() : "", { encoding: "utf8", flag: "wx" })
+  } catch (err) {
+    if (!err || err.code !== "EEXIST") throw err
   }
   return file
 }
@@ -433,7 +457,7 @@ function lessonRules(lessonsDir, maxChars) {
 function recallCandidates(roots, repo) {
   const policy = (CFG.autoApply && CFG.autoApply.recall) || {}
   if (policy.enabled !== true) return ""
-  const script = join(roots.vaultPath, "12-shared", "scripts", "memory_recall.py")
+  const script = join(roots.sharedRoot, "scripts", "memory_recall.py")
   // memory_recall matches ALL query terms, so run one query per repo identifier and merge.
   const queries = [...new Set([...(repo.needles || []).map((n) => String(n).split("/").pop()), repo.branch]
     .filter((n) => n && n.length >= 3 && !/^(main|master|develop|dev|trunk|HEAD)$/i.test(n)))].slice(0, 3)
@@ -503,7 +527,7 @@ function toolEnv() {
 const AUTO_APPLY_INTERVAL_MS = 10 * 60 * 1000
 function maybeAutoApply(roots) {
   if (!CFG.autoApply || CFG.autoApply.enabled !== true) return
-  const script = join(roots.vaultPath, "12-shared", "scripts", "auto_apply.py")
+  const script = join(roots.sharedRoot, "scripts", "auto_apply.py")
   if (!existsSync(script)) return
   const marker = join(runtimeRoot(roots.vaultPath), "auto-apply", `last-run-${AGENT_ID}`)
   try {
@@ -856,7 +880,7 @@ function splitArgs(raw) {
     if (quote === '"') {
       if (ch === "\\") {
         const next = s[i + 1]
-        if (next === '"' || next === "\\" || next === "$") {
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
           cur += next
           i += 1
         } else {
@@ -895,42 +919,139 @@ function splitArgs(raw) {
 
 // --- permission policy (mirrors the Claude Code guard hook) ---
 
-function permissionReason(roots, resource) {
-  if (!roots || typeof resource !== "string") return null
-  const target = realish(resource.replace(/^~(?=$|\/)/, homedir()))
-  if (target === realish(CONFIG_FILE)) {
+function permissionReasonForTarget(roots, target) {
+  if (target === realish(CONFIG_FILE) || target === realishParent(CONFIG_FILE)) {
     return "The obsidian-memory config holds the opt-in autoApply policy (automatic canonical writes). Change it only on an explicit user request."
   }
   const vault = realish(roots.vaultPath)
-  if (!isInside(target, vault)) return null
+  const lexVault = resolve(expandHome(roots.vaultPath))
+  const root = isInside(target, vault) ? vault : isInside(target, lexVault) ? lexVault : null
+  if (!root) return null
   const privReal = realish(roots.privateRoot)
-  if (!isInside(target, privReal)) {
+  const privLex = resolve(expandHome(roots.privateRoot))
+  if (!isInside(target, privReal) && !isInside(target, privLex)) {
     for (const relPriv of otherPrivateRoots(roots)) {
-      if (isInside(target, realish(resolve(vault, relPriv)))) {
+      if (isInside(target, realish(resolve(vault, relPriv))) || isInside(target, resolve(lexVault, relPriv))) {
         return `\`${relPriv}/\` is another agent's private memory (memory isolation). Only with explicit user request.`
       }
     }
   }
-  const parts = relative(vault, target).split(sep)
-  if (parts[0] === SHARED_NAME && parts[1] === "locks") {
-    return "12-shared/locks/ holds cross-device lease records — change them only through vault_lock.py / memory_activity claim/complete."
+  const parts = relative(root, target).split(sep)
+  if ((parts[0] === "12-shared" || parts[0] === SHARED_NAME) && parts[1] === "locks") {
+    return `${parts[0]}/locks/ holds cross-device lease records — change them only through vault_lock.py / memory_activity claim/complete.`
   }
-  if (/^12-/.test(parts[0]) && parts[0] !== SHARED_NAME && parts[0] !== PRIVATE_NAME) {
+  if (/^12-/.test(parts[0]) && parts[0] !== SHARED_NAME && parts[0] !== PRIVATE_NAME && !isInside(target, privReal)) {
     return `\`${parts[0]}/\` is another agent's private memory (memory isolation). Only with explicit user request.`
   }
-  if (parts[0] === SHARED_NAME && parts[1] === "memory_decisions.md") {
+  if ((parts[0] === "12-shared" || parts[0] === SHARED_NAME) && parts[1] === "memory_decisions.md") {
     return "memory_decisions.md is an append-only shared log — use memory_decision. Superseding entries needs user approval."
   }
-  if (parts[0] === SHARED_NAME && parts[1] === "wiki_promote_state.jsonl") {
+  if ((parts[0] === "12-shared" || parts[0] === SHARED_NAME) && parts[1] === "wiki_promote_state.jsonl") {
     return "wiki_promote_state.jsonl tracks memory-to-wiki promotion state — change it only through wiki_promote.py or promotion.py."
   }
   if (parts[0] === "raw-sources" && ["pdfs", "00 RAW INBOX"].includes(parts[1]) && existsSync(target)) {
     return "RAW originals are never overwritten (same name + different hash → quarantine/report)."
   }
-  if (parts[0] === SHARED_NAME && ["scripts", "graph"].includes(parts[1]) && target.endsWith(".py")) {
+  if ((parts[0] === "12-shared" || parts[0] === SHARED_NAME) && ["scripts", "graph"].includes(parts[1]) && target.endsWith(".py")) {
     return "Shared tool scripts are plugin-managed (memory_setup with updateTools=true); editing affects every agent."
   }
   return null
+}
+
+function permissionReason(roots, resource, baseDir) {
+  if (!roots || typeof resource !== "string") return null
+  const expanded = expandHome(resource)
+  const abs = resolve(baseDir || process.cwd(), expanded)
+  for (const cand of [...new Set([realishParent(abs), realish(abs), abs])]) {
+    const reason = permissionReasonForTarget(roots, cand)
+    if (reason) return reason
+  }
+  return null
+}
+
+function readIsolationReason(roots, resource, baseDir) {
+  if (!roots || typeof resource !== "string") return null
+  const abs = resolve(baseDir || process.cwd(), expandHome(resource))
+  const vault = realish(roots.vaultPath)
+  const lexVault = resolve(expandHome(roots.vaultPath))
+  const privReal = realish(roots.privateRoot)
+  const privLex = resolve(expandHome(roots.privateRoot))
+  for (const cand of [...new Set([realishParent(abs), realish(abs), abs])]) {
+    const root = isInside(cand, vault) ? vault : isInside(cand, lexVault) ? lexVault : null
+    if (!root) continue
+    if (isInside(cand, privReal) || isInside(cand, privLex)) continue
+    for (const relPriv of otherPrivateRoots(roots)) {
+      if (isInside(cand, realish(resolve(vault, relPriv))) || isInside(cand, resolve(lexVault, relPriv))) {
+        return `\`${relPriv}/\` is another agent's private memory (memory isolation). Read it only on an explicit user request.`
+      }
+    }
+    const parts = relative(root, cand).split(sep)
+    if (/^12-/.test(parts[0]) && parts[0] !== SHARED_NAME && parts[0] !== PRIVATE_NAME) {
+      return `\`${parts[0]}/\` is another agent's private memory (memory isolation). Read it only on an explicit user request.`
+    }
+  }
+  return null
+}
+
+function hasCrossAgentFlags(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = String(args[i] || "")
+    if (tok === "--private-root" || tok.startsWith("--private-root=")) {
+      return "Direct `--private-root` overrides are blocked by memory isolation."
+    }
+    if (tok === "--agent" || tok === "--agent-id") {
+      const val = String(args[i + 1] || "").trim()
+      if (val && val !== AGENT_ID) return `Cross-agent flag \`${tok} ${val}\` is blocked by memory isolation.`
+    } else if (tok.startsWith("--agent=") || tok.startsWith("--agent-id=")) {
+      const val = tok.slice(tok.indexOf("=") + 1).trim()
+      if (val && val !== AGENT_ID) return `Cross-agent flag \`${tok}\` is blocked by memory isolation.`
+    }
+  }
+  return null
+}
+
+function shellPermissionReason(roots, command, baseDir) {
+  const cmd = String(command || "")
+  if (!cmd.trim() || !roots) return null
+  if (/\b(?:OBSIDIAN_(?:AGENT_ID|PRIVATE_ROOT|SHARED_ROOT|MEMORY_CONFIG|AUTO_APPLY|RUNTIME|VAULT_PATH)|CLAUDE_PLUGIN_OPTION_(?:AGENT_ID|VAULT_PATH))\s*=/.test(cmd)) {
+    return "Overriding OBSIDIAN_* agent/root environment variables requires explicit user approval."
+  }
+  if (/\b(?:memory\.js|(?:wiki_promote|promotion|auto_apply|memory_recall|memory_activity|vault_lock|decision_review_board|retrieval_eval|memory_consolidate|bridge_health|compile_drawers|graph_review|memory_gates|operator_readiness|session_registry|lesson_lint|lesson_review_board)\.py)\b/.test(cmd)) {
+    for (const m of cmd.matchAll(/--agent(?:-id)?(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s'"`;|&]+))/g)) {
+      const id = (m[1] || m[2] || m[3] || "").trim()
+      if (id && id !== AGENT_ID) return "Running vault tools as another agent requires explicit user approval."
+    }
+    if (/--private-root(?:=|\s+)/.test(cmd)) return "Using `--private-root` overrides requires explicit user approval."
+  }
+  if (/\bMEMORY_OPERATOR_APPROVED\s*=\s*["']?1["']?/.test(cmd) || /\b(?:promotion\.py["']?\s+(?:approve|apply|reject)|auto_apply\.py["']?\s+(?:run|rollback))\b/.test(cmd) || /\b(?:decision_review_board|vault_lock|memory_consolidate|wiki_reconcile|raw_intake|compile_drawers|memory_activity|multimodal_ingest|raw_inbox_import|retrieval_eval)\.py["']?[^;\n|&]*\s--(?:apply|mark)(?:=|\b)/.test(cmd) || /\bgraph_review\.py["']?[^;\n|&]*\smark\b/.test(cmd)) {
+    return "Approval-gated canonical apply or auto-apply commands require explicit user approval."
+  }
+  const writeRe = /(^|[^<>&0-9])>>?(?!&)|\btee\b|\b(sed|perl|ruby)\b[^|;&]*\s-[a-zA-Z]*i|\b(rm|rmdir|mv|cp|touch|truncate|dd|ln|rsync|install|unlink|chmod|chown|patch|shred)\b|\bgit\s+(?:rm|mv|restore|clean|apply|checkout\s+--)\b|write_text|writeFile|writeFileSync/
+  if (writeRe.test(cmd)) {
+    const raw = []
+    for (const m of cmd.matchAll(/"([^"]+)"|'([^']+)'/g)) raw.push(m[1] || m[2])
+    raw.push(...(cmd.match(/[^\s'"`;|&<>()=]+/g) || []))
+    for (const c of raw) {
+      if (!c.includes("/") && !/^12-|memory_decisions\.md|wiki_promote_state\.jsonl|obsidian-memory\.json|^raw-sources/.test(c)) continue
+      const reason = permissionReason(roots, c.replace(/\\/g, "").trim(), baseDir)
+      if (reason) return reason
+    }
+  }
+  return null
+}
+
+function walkDataFiles(rootDir, prefix = "") {
+  const out = []
+  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+    if (entry.isSymbolicLink()) continue
+    const relPath = prefix ? `${prefix}/${entry.name}` : entry.name
+    if (entry.isDirectory()) {
+      out.push(...walkDataFiles(join(rootDir, entry.name), relPath))
+    } else if (entry.isFile() && (entry.name.endsWith(".md") || entry.name.endsWith(".json"))) {
+      out.push(relPath)
+    }
+  }
+  return out.sort()
 }
 
 // ---------------------------------------------------------------------------
@@ -993,9 +1114,31 @@ export default {
     // -----------------------------------------------------------------------
     const GUARDED_ACTIONS = new Set(["write", "edit", "multiedit", "patch", "apply_patch", "delete", "remove", "unlink", "rename", "move"])
     const permReg = await ctx.permission.hook("evaluate", async (event) => {
-      if (!GUARDED_ACTIONS.has(String(event.action || "").toLowerCase())) return
+      const action = String(event.action || "").toLowerCase()
+      const baseDir = event.cwd || cwd
+      if (action === "read") {
+        for (const r of event.resources || []) {
+          const reason = readIsolationReason(roots, r, baseDir)
+          if (reason) {
+            event.effect = "ask"
+            event.message = reason
+            return
+          }
+        }
+        return
+      }
+      if (action === "shell") {
+        const cmd = event.command || event.input?.command || (event.resources || []).join(" ")
+        const reason = shellPermissionReason(roots, cmd, baseDir)
+        if (reason) {
+          event.effect = "ask"
+          event.message = reason
+        }
+        return
+      }
+      if (!GUARDED_ACTIONS.has(action)) return
       for (const r of event.resources || []) {
-        const reason = permissionReason(roots, r)
+        const reason = permissionReason(roots, r, baseDir)
         if (reason) {
           event.effect = "ask"
           event.message = reason
@@ -1003,6 +1146,12 @@ export default {
         }
       }
     })
+
+    async function assertUserPermission(action, resource, reason, toolCtx) {
+      if (typeof ctx.permission?.assert === "function") {
+        await ctx.permission.assert({ action, resource, reason }, toolCtx)
+      }
+    }
 
     // -----------------------------------------------------------------------
     // Tools
@@ -1015,10 +1164,10 @@ export default {
           description,
           input: { type: "object", properties, ...(required.length ? { required } : {}), additionalProperties: false },
           options: { namespace: "memory" },
-          execute: async (input) => {
+          execute: async (input, toolCtx) => {
             if (!roots && name !== "configure") return noVault
             try {
-              return { content: await execute(input || {}) }
+              return { content: await execute(input || {}, toolCtx) }
             } catch (e) {
               return { content: `error: ${e.message}`, isError: true }
             }
@@ -1041,7 +1190,12 @@ export default {
 
       add("setup", "Install/repair the vault structure (wiki/, raw-sources/, templates/), the shared Python tools (12-shared/scripts, 12-shared/graph) and this agent's private memory files. Dry-run by default; existing notes are never overwritten. updateTools=true replaces outdated *.py tools (affects every agent — ask the user first).",
         { apply: { type: "boolean", description: "Actually write (default false = dry-run)." }, updateTools: { type: "boolean", description: "Replace tool scripts that differ from the bundled version." } }, [],
-        async (input) => runSetup(roots, { apply: !!input.apply, updateTools: !!input.updateTools }))
+        async (input, toolCtx) => {
+          if (input.apply && input.updateTools) {
+            await assertUserPermission("edit", roots.sharedRoot, "Updating shared Python tools affects every agent in this vault.", toolCtx)
+          }
+          return runSetup(roots, { apply: !!input.apply, updateTools: !!input.updateTools })
+        })
 
       add("read", `Read a file from the vault. Paths are vault-relative, e.g. '${PRIVATE_NAME}/memory_active.md', '12-shared/memory_decisions.md', 'wiki/AGENTS.md', 'wiki/index.md'.`,
         { path: { type: "string", description: "Vault-relative path." }, maxChars: { type: "integer", description: "Max characters (default 20000)." } }, ["path"],
@@ -1077,7 +1231,12 @@ export default {
             throw new Error((check.stderr || `invalid search regex: ${input.query}`).trim())
           }
           const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash", "--exclude-dir=graphify-out"]
-          if (!input.all) for (const d of otherPrivateRoots(roots)) exclude.push(`--exclude-dir=${d}`)
+          if (!input.all) {
+            for (const d of otherPrivateRoots(roots)) {
+              exclude.push(`--exclude-dir=${d}`)
+              if (d.includes("/")) exclude.push(`--exclude-dir=./${d}`)
+            }
+          }
           // Cap output at the SOURCE (cut + head in the pipeline), not after buffering:
           // broad queries can match tens of MB and overflow execFileSync maxBuffer (ENOBUFS).
           // Pattern goes through an env var; exclude dirs are single-quoted.
@@ -1097,8 +1256,8 @@ export default {
         for (const [label, root] of [["Private", roots.privateRoot], ["Shared", roots.sharedRoot]]) {
           out.push(`## ${label} (${root})`)
           try {
-            const files = readdirSync(root, { recursive: true, encoding: "utf8" })
-            out.push(...files.filter((f) => f.endsWith(".md") || f.endsWith(".json")).map((f) => `  ${f}`))
+            const files = walkDataFiles(root)
+            out.push(...files.map((f) => `  ${f}`))
           } catch {
             out.push("  (directory not found)")
           }
@@ -1231,7 +1390,7 @@ export default {
 
       add("wiki_lint", "Wiki LINT (canonical-read-only; also refreshes derived 12-shared/graph/graphify-out/ unless noGraph=true): broken wikilinks, orphans, frontmatter, stale pages, converted-without-summary, index drift, duplicate entities, provenance gaps.",
         { json: { type: "boolean" }, staleDays: { type: "integer" }, noGraph: { type: "boolean", description: "Skip rebuilding derived 12-shared/graph/graphify-out/." } }, [],
-        async (input) => runPy(roots, "12-shared/scripts/wiki_lint.py", [...(input.json ? ["--json"] : []), ...(input.staleDays ? ["--stale-days", String(input.staleDays)] : []), ...(input.noGraph ? ["--no-graph"] : [])]))
+        async (input) => runPy(roots, `${SHARED_NAME}/scripts/wiki_lint.py`, [...(input.json ? ["--json"] : []), ...(input.staleDays ? ["--stale-days", String(input.staleDays)] : []), ...(input.noGraph ? ["--no-graph"] : [])]))
 
       add("wiki_promote", "Discover unpromoted memory candidates or build/mark Memory -> Wiki promotion proposals (read-only candidates by default; canonical apply only after user approval).",
         {
@@ -1243,13 +1402,15 @@ export default {
           args: { type: "string", description: "Extra CLI args for propose/mark/candidates." },
           approved: { type: "boolean", description: "Set true ONLY after explicit user approval in this turn to pass MEMORY_OPERATOR_APPROVED=1 for canonical mark --apply." },
         }, [],
-        async (input) => {
+        async (input, toolCtx) => {
           const action = input.action || "candidates"
           const extra = splitArgs(input.args)
+          const crossAgentErr = hasCrossAgentFlags(extra)
+          if (crossAgentErr) throw new Error(crossAgentErr)
           const args = [action, ...extra]
-          if (!args.includes("--vault")) args.push("--vault", roots.vaultPath)
-          if (!args.includes("--agent-id")) args.push("--agent-id", AGENT_ID)
-          if (["candidates", "propose", "mark"].includes(action) && !args.includes("--runtime-root")) {
+          if (!args.some((a) => a === "--vault" || a === "--root" || a.startsWith("--vault=") || a.startsWith("--root="))) args.push("--vault", roots.vaultPath)
+          if (!args.some((a) => a === "--agent-id" || a.startsWith("--agent-id="))) args.push("--agent-id", AGENT_ID)
+          if (["candidates", "propose", "mark"].includes(action) && !args.some((a) => a === "--runtime-root" || a.startsWith("--runtime-root="))) {
             args.push("--runtime-root", runtimeRoot(roots.vaultPath))
           }
           if (action === "candidates") {
@@ -1260,29 +1421,32 @@ export default {
           } else if (input.json && !args.includes("--json")) {
             args.push("--json")
           }
+          if (input.approved === true) {
+            await assertUserPermission("edit", join(roots.sharedRoot, "wiki_promote_state.jsonl"), "Canonical wiki_promote write requires explicit user approval.", toolCtx)
+          }
           const extraEnv = input.approved === true ? { MEMORY_OPERATOR_APPROVED: "1" } : {}
-          return runPy(roots, "12-shared/scripts/wiki_promote.py", args, undefined, { throwOnError: true, extraEnv })
+          return runPy(roots, `${SHARED_NAME}/scripts/wiki_promote.py`, args, undefined, { throwOnError: true, extraEnv })
         })
 
       add("raw_intake", "INGEST step 1-3: hash RAW files in 'raw-sources/00 RAW INBOX' and 'raw-sources/pdfs' (or given vault-relative paths) and classify new/known/conflict/blocked_zero_byte. apply=true appends manifest rows for NEW files only. Never ingest conflict/zero-byte files.",
         { paths: { type: "array", items: { type: "string" } }, apply: { type: "boolean" } }, [],
-        async (input) => runPy(roots, "12-shared/scripts/raw_intake.py", ["scan", ...(input.paths || []), ...(input.apply ? ["--apply"] : [])]))
+        async (input) => runPy(roots, `${SHARED_NAME}/scripts/raw_intake.py`, ["scan", ...(input.paths || []), ...(input.apply ? ["--apply"] : [])]))
 
       add("raw_record", "After INGEST: update the provenance manifest row (by sha256) with converted/summary paths.",
         { sha: { type: "string" }, converted: { type: "string" }, summary: { type: "string" } }, ["sha"],
-        async (input) => runPy(roots, "12-shared/scripts/raw_intake.py", ["record", "--sha", input.sha,
-          ...(input.converted ? ["--converted", input.converted] : []), ...(input.summary ? ["--summary", input.summary] : [])]))
+        async (input) => runPy(roots, `${SHARED_NAME}/scripts/raw_intake.py`, ["record", "--sha", input.sha,
+          ...(input.converted ? ["--converted", input.converted] : []), ...(input.summary ? ["--summary", input.summary] : [])], undefined, { throwOnError: true }))
 
       add("graph", "Rebuild the derived knowledge graph and the GRAPH_READY review queue (12-shared/graph/graphify-out/). Suggestions are review candidates, never canonical.", {}, [],
         async () => {
-          const dir = join(roots.vaultPath, "12-shared/graph")
-          return [runPy(roots, "12-shared/graph/extract_vault.py", [], dir), runPy(roots, "12-shared/graph/suggest_wikilinks.py", [], dir),
-            "→ review queue: 12-shared/graph/graphify-out/GRAPH_READY.md"].join("\n")
+          const dir = join(roots.vaultPath, `${SHARED_NAME}/graph`)
+          return [runPy(roots, `${SHARED_NAME}/graph/extract_vault.py`, [], dir), runPy(roots, `${SHARED_NAME}/graph/suggest_wikilinks.py`, [], dir),
+            `→ review queue: ${SHARED_NAME}/graph/graphify-out/GRAPH_READY.md`].join("\n")
         })
 
       add("recall", "Read-only lexical and metadata recall over this agent's approved memory, shared active decisions, and Wiki. Other private roots, drafts, RAW, review, superseded, and archived entries are excluded. Returns JSON candidates; read the actual pages before durable claims.",
         { query: { type: "string" }, cwd: { type: "string" }, type: { type: "string", enum: ["active", "corrections", "decisions", "lessons", "wiki"] }, limit: { type: "integer" } }, ["query"],
-        async (input) => runPy(roots, "12-shared/scripts/memory_recall.py", [
+        async (input) => runPy(roots, `${SHARED_NAME}/scripts/memory_recall.py`, [
           "--query", input.query, "--vault", roots.vaultPath, "--agent-id", AGENT_ID,
           "--cwd", input.cwd || cwd, "--json",
           ...(input.type ? ["--type", input.type] : []), ...(input.limit ? ["--limit", String(input.limit)] : []),
@@ -1291,12 +1455,12 @@ export default {
       add("retrieve", "Graph-expanded hybrid retrieval over wiki/ and raw-sources/ (lexical seeds + 1-hop backlinks, outlinks, derived_from, shares_tag, and supersession ranking; auto-builds graph.json if missing). Candidates are advisory — read the actual pages before answering.",
         { query: { type: "string" }, limit: { type: "integer", description: "Max candidates to return (default 15)." }, json: { type: "boolean" } }, ["query"],
         async (input) => {
-          const dir = join(roots.vaultPath, "12-shared/graph")
+          const dir = join(roots.vaultPath, `${SHARED_NAME}/graph`)
           if (!existsSync(join(dir, "graphify-out/graph.json")) && existsSync(join(dir, "extract_vault.py"))) {
-            runPy(roots, "12-shared/graph/extract_vault.py", [], dir)
-            runPy(roots, "12-shared/graph/suggest_wikilinks.py", [], dir)
+            runPy(roots, `${SHARED_NAME}/graph/extract_vault.py`, [], dir)
+            runPy(roots, `${SHARED_NAME}/graph/suggest_wikilinks.py`, [], dir)
           }
-          return runPy(roots, "12-shared/graph/hybrid_retrieval.py", [
+          return runPy(roots, `${SHARED_NAME}/graph/hybrid_retrieval.py`, [
             input.query,
             ...(input.limit ? ["--limit", String(input.limit)] : []),
             ...(input.json ? ["--json"] : []),
@@ -1309,14 +1473,19 @@ export default {
           args: { type: "string", description: "Extra CLI args, e.g. '--status' or 'query --query \"x\"'." },
           approved: { type: "boolean", description: "Set true ONLY after explicit user approval in this turn to pass MEMORY_OPERATOR_APPROVED=1 for canonical apply/approve/rollback." },
         }, ["name"],
-        async (input) => {
+        async (input, toolCtx) => {
           if (!OPS.includes(input.name)) return `unknown op: ${input.name}`
           const args = splitArgs(input.args)
-          if (AGENT_OPS.includes(input.name) && !args.includes("--agent")) args.push("--agent", AGENT_ID)
+          const crossAgentErr = hasCrossAgentFlags(args)
+          if (crossAgentErr) throw new Error(crossAgentErr)
+          if (AGENT_OPS.includes(input.name) && !args.some((a) => a === "--agent" || a.startsWith("--agent="))) args.push("--agent", AGENT_ID)
+          if (input.approved === true) {
+            await assertUserPermission("edit", roots.sharedRoot, `Operator script '${input.name}' with approved=true requires explicit user approval.`, toolCtx)
+          }
           const exitOps = ["wiki_promote", "promotion", "lesson_lint", "git_raw_guard", "raw_provenance", "release_status", "release_surface_check", "memory_gates"]
           const throwOnError = args.includes("--json") || args.includes("--apply") || exitOps.includes(input.name)
           const extraEnv = input.approved === true ? { MEMORY_OPERATOR_APPROVED: "1" } : {}
-          return runPy(roots, `12-shared/scripts/${input.name}.py`, args, undefined, { throwOnError, extraEnv })
+          return runPy(roots, `${SHARED_NAME}/scripts/${input.name}.py`, args, undefined, { throwOnError, extraEnv })
         })
     })
 

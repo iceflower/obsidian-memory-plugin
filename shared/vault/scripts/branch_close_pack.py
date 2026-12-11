@@ -86,10 +86,23 @@ def cap(items: list[Any], verbose: bool) -> list[Any]:
 
 
 def collect_repo(root: Path) -> dict[str, Any]:
+    git_code, git_out, _ = run_git(root, ["rev-parse", "--is-inside-work-tree"])
+    if git_code != 0 or git_out.strip() != "true":
+        return {
+            "root": str(root),
+            "is_git": False,
+            "branch": "",
+            "upstream": None,
+            "head": "",
+            "remote_origin": None,
+            "ahead": None,
+            "behind": None,
+        }
     upstream = git(root, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
     ahead, behind = parse_ahead_behind(root, upstream)
     return {
         "root": str(root),
+        "is_git": True,
         "branch": git(root, ["branch", "--show-current"]),
         "upstream": upstream or None,
         "head": short_head(root),
@@ -168,13 +181,13 @@ def lesson_summary(root: Path, agent: str) -> dict[str, int]:
     out = {"draft": 0, "active": 0, "needs_review": 0}
     base = private_base(root, agent) / "lessons"
     for path in sorted(base.rglob("*.md")) if base.exists() else []:
-        if path.name.lower() == "readme.md":
+        if path.is_symlink() or path.name.lower() == "readme.md":
             continue
         fm = parse_lesson_frontmatter(path)
         status = str(fm.get("status", ""))
         if status in out:
             out[status] += 1
-        if str(fm.get("human_reviewed", "false")).lower() != "true":
+        if status != "deprecated" and str(fm.get("human_reviewed", "false")).lower() != "true":
             out["needs_review"] += 1
     return out
 
@@ -244,14 +257,17 @@ def findings(
     bridge_error: str | None = None,
 ) -> list[Finding]:
     out: list[Finding] = []
-    if working_tree["staged"]:
-        out.append(Finding("blocker", "staged_scope_present", "Staged files are present; review scope before closing the branch."))
-    if working_tree["unstaged"] or working_tree["untracked"]:
-        out.append(Finding("blocker", "dirty_worktree", "Working tree is not clean; handoff can be incomplete."))
-    if not repo.get("upstream"):
-        out.append(Finding("blocker", "missing_upstream", "Branch has no upstream; sync target is unclear."))
-    if repo.get("behind"):
-        out.append(Finding("blocker", "branch_behind_upstream", "Local branch is behind upstream."))
+    if repo.get("is_git", True):
+        if working_tree["staged"]:
+            out.append(Finding("blocker", "staged_scope_present", "Staged files are present; review scope before closing the branch."))
+        if working_tree["unstaged"] or working_tree["untracked"]:
+            out.append(Finding("blocker", "dirty_worktree", "Working tree is not clean; handoff can be incomplete."))
+        if not repo.get("upstream"):
+            out.append(Finding("blocker", "missing_upstream", "Branch has no upstream; sync target is unclear."))
+        if repo.get("behind"):
+            out.append(Finding("blocker", "branch_behind_upstream", "Local branch is behind upstream."))
+    else:
+        out.append(Finding("info", "not_a_git_repo", "Directory is not a Git repository; git handoff checks skipped."))
     lint_blockers, lint_error = lesson_lint_blockers(root, agent)
     if lint_error:
         out.append(Finding("blocker", "lesson_lint_error", f"lesson_lint failed: {lint_error}"))
@@ -267,7 +283,7 @@ def findings(
 def collect(root: Path, agent: str | None = None, verbose: bool = False) -> dict[str, Any]:
     resolved_agent = agent if agent is not None else (os.environ.get("OBSIDIAN_AGENT_ID") or "agent")
     repo = collect_repo(root)
-    working_tree = parse_status_porcelain(git(root, ["status", "--porcelain"]))
+    working_tree = parse_status_porcelain(git(root, ["status", "--porcelain"]) if repo.get("is_git", True) else "")
     init_error: str | None = None
     try:
         memory = collect_memory(root, resolved_agent, verbose)
@@ -288,9 +304,14 @@ def collect(root: Path, agent: str | None = None, verbose: bool = False) -> dict
             "staged": cap(working_tree["staged"], verbose),
             "unstaged": cap(working_tree["unstaged"], verbose),
             "untracked": cap(working_tree["untracked"], verbose),
+            "counts": {
+                "staged": len(working_tree["staged"]),
+                "unstaged": len(working_tree["unstaged"]),
+                "untracked": len(working_tree["untracked"]),
+            },
             "clean": working_tree["clean"],
         },
-        "recent_commits": cap(collect_recent_commits(root, verbose), verbose),
+        "recent_commits": cap(collect_recent_commits(root, verbose) if repo.get("is_git", True) else [], verbose),
         "memory": memory,
         "backlog": backlog,
         "handoff": {
@@ -330,7 +351,15 @@ def render_markdown(report: dict[str, Any], verbose: bool) -> str:
         ),
         "",
         "## Working Tree",
-        markdown_table(["kind", "count"], [["staged", len(wt["staged"])], ["unstaged", len(wt["unstaged"])], ["untracked", len(wt["untracked"])], ["clean", wt["clean"]]]),
+        markdown_table(
+            ["kind", "count"],
+            [
+                ["staged", wt.get("counts", {}).get("staged", len(wt["staged"]))],
+                ["unstaged", wt.get("counts", {}).get("unstaged", len(wt["unstaged"]))],
+                ["untracked", wt.get("counts", {}).get("untracked", len(wt["untracked"]))],
+                ["clean", wt["clean"]],
+            ],
+        ),
         "",
         "## Backlog",
         markdown_table(["area", "summary"], [["lessons", report["backlog"]["lessons"]], ["graph", report["backlog"]["graph"]], ["bridges", report["backlog"]["bridges"]]]),
@@ -357,7 +386,10 @@ def render_markdown(report: dict[str, Any], verbose: bool) -> str:
         "## Verification",
         "\n".join(f"- `{cmd}`" for cmd in report["verification_commands"]),
     ]
-    return "\n".join(lines if verbose else lines[:DEFAULT_MD_LINES])
+    rendered = "\n".join(lines)
+    if verbose:
+        return rendered
+    return "\n".join(rendered.splitlines()[:DEFAULT_MD_LINES])
 
 
 def main() -> None:

@@ -21,19 +21,19 @@ import os
 import re
 from pathlib import Path
 
-from _operator_utils import markdown_table, read_text, rel, resolve_private_root, vault_root
+from _operator_utils import FRONTMATTER_RE, markdown_table, read_text, rel, resolve_private_root, vault_root
 
 REQUIRED = ["type", "status", "agent_id", "session_id", "session_date", "updated"]
 DONE_RE = re.compile(r"^\s*-\s+(\d{4}-\d{2}-\d{2})\b", re.M)
 
 
 def _frontmatter(text: str) -> dict[str, str]:
-    match = re.match(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     if not match:
         return {}
     out: dict[str, str] = {}
     for line in match.group(1).splitlines():
-        if line.startswith((" ", "\t")) or ":" not in line:
+        if line.startswith((" ", "\t", "-")) or ":" not in line:
             continue
         key, value = line.split(":", 1)
         out[key.strip()] = value.strip().strip('"').strip("'")
@@ -81,6 +81,7 @@ def private_root(vault: Path, agent: str) -> Path:
 
 def session_report(vault_root: Path, agent: str, stale_days: int = 7, today: dt.date | None = None) -> dict:
     root = vault_root.expanduser().resolve()
+    agent = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
     today = today or dt.date.today()
     blockers: list[str] = []
     warnings: list[str] = []

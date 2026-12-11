@@ -15,7 +15,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-from _operator_utils import FRONTMATTER_RE, markdown_table, read_text, rel, resolve_private_root, strip_frontmatter, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    markdown_table,
+    read_text,
+    rel,
+    resolve_private_root,
+    runtime_file_lock,
+    strip_frontmatter,
+    vault_root,
+)
 
 try:
     import fcntl
@@ -412,17 +421,20 @@ def state_path(root: Path, agent: str, override: str | None = None) -> Path:
         candidate = raw if raw.is_absolute() else (base / raw)
         if raw.is_symlink() or candidate.is_symlink():
             raise ValueError(f"review_state_path must not be a symlink: {override}")
-        resolved_base = base.resolve()
-        resolved = candidate.resolve()
-        if resolved != resolved_base and resolved_base not in resolved.parents:
-            raise ValueError(f"review_state_path escapes agent private root: {override}")
-        cursor = resolved_base
-        for part in resolved.relative_to(resolved_base).parts:
-            cursor = cursor / part
-            if cursor.is_symlink():
-                raise ValueError(f"review_state_path contains a symlink: {override}")
-        return candidate
-    return default_state_path(root, agent)
+    else:
+        candidate = default_state_path(root, agent)
+        if candidate.is_symlink():
+            raise ValueError(f"review_state_path must not be a symlink: {candidate}")
+    resolved_base = base.resolve()
+    resolved = candidate.resolve()
+    if resolved != resolved_base and resolved_base not in resolved.parents:
+        raise ValueError(f"review_state_path escapes agent private root: {override or candidate}")
+    cursor = resolved_base
+    for part in resolved.relative_to(resolved_base).parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise ValueError(f"review_state_path contains a symlink: {override or candidate}")
+    return candidate
 
 
 def load_review_state(path: Path, findings: list[Finding]) -> dict[str, ReviewRecord]:
@@ -524,7 +536,7 @@ def collect(root: Path, agent: str | None = None, verbose: bool = False, include
         "mode": "dry-run",
         "agent": resolved_agent,
         "generated_at_utc": utc_now(),
-        "review_state_path": rel(resolved_state_path, root) if resolved_state_path.is_relative_to(root) else str(resolved_state_path),
+        "review_state_path": rel(resolved_state_path, root) if resolved_state_path.resolve().is_relative_to(root.resolve()) else str(resolved_state_path),
         "summary": summary(candidates, shown),
         "candidates": [asdict(item) for item in shown],
         "findings": [asdict(item) for item in findings],
@@ -556,11 +568,7 @@ def append_review_record(root: Path, args: argparse.Namespace) -> dict[str, obje
         "recommended_artifact": candidate["recommended_artifact"],
     }
     line = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
-    lock_path = path.with_suffix(".lock")
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        if fcntl is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with runtime_file_lock(root, path):
         existing = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
         if existing and not existing.endswith("\n"):
             existing += "\n"
@@ -574,14 +582,10 @@ def append_review_record(root: Path, args: argparse.Namespace) -> dict[str, obje
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
-    finally:
-        if fcntl is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
     return {
         "schema_version": "decision-review-mark.v1",
         "mode": "apply",
-        "review_state_path": rel(path, root) if path.is_relative_to(root) else str(path),
+        "review_state_path": rel(path, root) if path.resolve().is_relative_to(root.resolve()) else str(path),
         "record": record,
     }
 
@@ -608,7 +612,10 @@ def render_markdown(report: dict[str, object], verbose: bool) -> str:
         "## Findings",
         markdown_table(["severity", "code", "message"], ([item["severity"], item["code"], item["message"]] for item in findings)) if findings else "_No findings._",
     ]
-    return "\n".join(lines if verbose else lines[:DEFAULT_MARKDOWN_LINE_CAP])
+    rendered = "\n".join(lines)
+    if verbose:
+        return rendered
+    return "\n".join(rendered.splitlines()[:DEFAULT_MARKDOWN_LINE_CAP])
 
 
 def main() -> None:

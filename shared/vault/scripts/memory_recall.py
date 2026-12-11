@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 
-from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter
+from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter, validate_agent_id
 
 
 class RecallError(RuntimeError):
@@ -72,18 +72,21 @@ EXCLUDED_WIKI_FILES = {"AGENTS.md", "CLAUDE.md", "index.md", "log.md"}
 
 def candidate_paths(vault_root: Path, agent_id: str) -> list[tuple[Path, str]]:
     vault_root = vault_root.expanduser().resolve()
+    candidates: list[tuple[Path, str]] = []
     try:
         private = resolve_private_root(vault_root, agent_id)
     except ValueError:
-        private = vault_root / f"12-{agent_id}"
-    candidates = [
-        (private / "memory_active.md", "memory_active"),
-        (private / "memory_corrections.md", "corrections"),
-        (vault_root / "12-shared/memory_decisions.md", "decisions"),
-    ]
-    lessons = private / "lessons"
-    if lessons.is_dir():
-        candidates.extend((path, "lesson") for path in sorted(lessons.rglob("*.md")) if path.name.casefold() != "readme.md")
+        private = None
+    if private is not None:
+        candidates.extend([
+            (private / "memory_active.md", "memory_active"),
+            (private / "memory_corrections.md", "corrections"),
+        ])
+    candidates.append((vault_root / "12-shared/memory_decisions.md", "decisions"))
+    if private is not None:
+        lessons = private / "lessons"
+        if lessons.is_dir():
+            candidates.extend((path, "lesson") for path in sorted(lessons.rglob("*.md")) if path.name.casefold() != "readme.md")
     wiki = vault_root / "wiki"
     if wiki.is_dir():
         for path in sorted(wiki.rglob("*.md")):
@@ -145,8 +148,10 @@ def recall(
         raise RecallError("query must contain at least one lexical term")
     if limit < 1:
         raise RecallError("limit must be a positive integer")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent_id):
-        raise RecallError("agent_id must be a simple identifier")
+    try:
+        agent_id = validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise RecallError(str(exc)) from exc
     selected_type = TYPE_ALIASES.get(type) if type is not None else None
     if type is not None and selected_type is None:
         raise RecallError(f"unknown type filter: {type}; expected {', '.join(sorted(TYPE_ALIASES))}")
@@ -156,7 +161,7 @@ def recall(
             continue
         if not allowed_source(path, vault_root, agent_id, result_type) or not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
         fields = parse_frontmatter(text)
         status = fields.get("status", "active").casefold()
         if fields.get("type", "").casefold() == "drawer" or status in EXCLUDED_STATUSES:

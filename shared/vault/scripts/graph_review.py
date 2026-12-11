@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import WIKILINK_RE, load_review_state, markdown_table, read_text, vault_root
+from _operator_utils import WIKILINK_RE, load_review_state, markdown_table, read_text, strip_markdown_code, vault_root
 
 GRAPH_DIR = Path("12-shared/graph")
 READY = GRAPH_DIR / "graphify-out" / "GRAPH_READY.md"
@@ -190,7 +190,12 @@ def _safe_wiki_page(root: Path, relative: str, label: str) -> Path:
     pure = PurePosixPath(relative)
     if pure.is_absolute() or ".." in pure.parts or not pure.parts or pure.suffix != ".md":
         raise GraphReviewError(f"unsafe {label} path: {relative}")
-    if pure.parts[0].startswith("12-") or pure.parts[0] in {"raw-sources", "templates"}:
+    if pure.parts[0].startswith("12-") or pure.parts[0] == "templates":
+        raise GraphReviewError(f"unsafe {label} path: {relative}")
+    if pure.parts[0] == "raw-sources":
+        if label != "target" or (len(pure.parts) > 1 and pure.parts[1] == "quarantine"):
+            raise GraphReviewError(f"unsafe {label} path: {relative}")
+    elif pure.parts[0] != "wiki":
         raise GraphReviewError(f"unsafe {label} path: {relative}")
     cursor = root
     for part in pure.parts:
@@ -199,8 +204,11 @@ def _safe_wiki_page(root: Path, relative: str, label: str) -> Path:
             raise GraphReviewError(f"{label} contains a symlink component: {relative}")
     path = (root / Path(*pure.parts)).resolve()
     wiki_root = (root / "wiki").resolve()
-    if wiki_root not in path.parents and path.parent != wiki_root and label == "source":
+    raw_root = (root / "raw-sources").resolve()
+    if label == "source" and wiki_root not in path.parents and path.parent != wiki_root:
         raise GraphReviewError(f"unsafe {label} path escapes wiki/: {relative}")
+    if label == "target" and wiki_root not in path.parents and raw_root not in path.parents:
+        raise GraphReviewError(f"unsafe {label} path: {relative}")
     if root.resolve() not in path.parents:
         raise GraphReviewError(f"{label} escapes vault root: {relative}")
     if not path.is_file():
@@ -209,7 +217,7 @@ def _safe_wiki_page(root: Path, relative: str, label: str) -> Path:
 
 
 def _already_linked(text: str, target_stem: str) -> bool:
-    for match in WIKILINK_RE.finditer(text):
+    for match in WIKILINK_RE.finditer(strip_markdown_code(text)):
         link = match.group(1).strip()
         if link.casefold() == target_stem.casefold() or link.rsplit("/", 1)[-1].removesuffix(".md").casefold() == target_stem.casefold():
             return True

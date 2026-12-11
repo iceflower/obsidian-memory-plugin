@@ -52,6 +52,7 @@ def _runtime_default(root: Path) -> Path:
 
 def readiness_report(vault_root: Path, agent: str, runtime_root: Path | None = None) -> dict:
     root = vault_root.expanduser().resolve()
+    agent = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
     blockers: list[str] = []
     warnings: list[str] = []
     info: list[str] = []
@@ -87,16 +88,18 @@ def readiness_report(vault_root: Path, agent: str, runtime_root: Path | None = N
             check("agent id", False, "blocker", str(exc))
             private_root = None
         routing_path = root / "12-shared/memory_routing.json"
-        try:
-            routing = load_json(routing_path)
-            if routing and not isinstance(routing.get("agents", {}), dict):
-                check("routing json", False, "blocker", f"invalid {routing_path.name}: 'agents' must be an object")
-                agents_map = {}
-            else:
-                agents_map = routing.get("agents") or {}
-        except (json.JSONDecodeError, OSError, ValueError) as exc:
-            agents_map = {}
-            check("routing json", False, "blocker", f"invalid {routing_path.name}: {exc}")
+        agents_map: dict = {}
+        if routing_path.is_file():
+            try:
+                routing = json.loads(routing_path.read_text(encoding="utf-8"))
+                if not isinstance(routing, dict):
+                    check("routing json", False, "blocker", f"invalid {routing_path.name}: top-level must be an object")
+                elif routing.get("agents") is not None and not isinstance(routing.get("agents"), dict):
+                    check("routing json", False, "blocker", f"invalid {routing_path.name}: 'agents' must be an object")
+                else:
+                    agents_map = routing.get("agents") or {}
+            except (json.JSONDecodeError, OSError, ValueError) as exc:
+                check("routing json", False, "blocker", f"invalid {routing_path.name}: {exc}")
         if private_root is not None:
             check("private root", private_root.is_dir(), "blocker", private_root.name)
             missing_private = [f for f in PRIVATE_FILES if not (private_root / f).is_file()]

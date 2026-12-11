@@ -158,7 +158,7 @@ function recallSkip(privateName, sharedName) {
 function recallCandidates(S, repo) {
   const policy = (S.autoApply && S.autoApply.recall) || {};
   if (policy.enabled !== true) return "";
-  const script = path.join(S.vaultPath, "12-shared", "scripts", "memory_recall.py");
+  const script = path.join(S.vaultPath, S.sharedName || "12-shared", "scripts", "memory_recall.py");
   // memory_recall matches ALL query terms, so run one query per repo identifier and merge.
   const queries = [...new Set([...(repo.needles || []).map((n) => String(n).split("/").pop()), repo.branch]
     .filter((n) => n && n.length >= 3 && !/^(main|master|develop|dev|trunk|HEAD)$/i.test(n)))].slice(0, 3);

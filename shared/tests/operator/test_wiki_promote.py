@@ -660,6 +660,41 @@ def test_concurrent_state_ledger_append_and_mark_lock() -> None:
             vlock.release(vault, "wiki-promote-state", agent_id="other-agent", device_id="other-dev", apply=True)
 
 
+def test_resolve_private_root_rejects_shared_and_cross_agent_env_hijack() -> None:
+    wp = load("wiki_promote")
+    utils = load("_operator_utils")
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "vault"
+        vault.mkdir()
+        try:
+            utils.resolve_private_root(vault, "shared")
+        except ValueError as exc:
+            assert "shared" in str(exc)
+        else:
+            raise AssertionError("resolve_private_root('shared') must fail")
+
+        try:
+            wp._validate_agent_id("shared")
+        except wp.promotion.ProposalError as exc:
+            assert "shared" in str(exc)
+        else:
+            raise AssertionError("_validate_agent_id('shared') must fail")
+
+        old_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT")
+        old_aid = os.environ.pop("OBSIDIAN_AGENT_ID", None)
+        os.environ["OBSIDIAN_PRIVATE_ROOT"] = "12-alice"
+        try:
+            resolved = utils.resolve_private_root(vault, "bob")
+            assert resolved == (vault / "12-bob").resolve(), resolved
+        finally:
+            if old_priv is None:
+                os.environ.pop("OBSIDIAN_PRIVATE_ROOT", None)
+            else:
+                os.environ["OBSIDIAN_PRIVATE_ROOT"] = old_priv
+            if old_aid is not None:
+                os.environ["OBSIDIAN_AGENT_ID"] = old_aid
+
+
 if __name__ == "__main__":
     test_candidate_discovery_sources_and_all_agents()
     test_tiered_identifier_sanitization_and_secret_blocking()
@@ -668,4 +703,5 @@ if __name__ == "__main__":
     test_index_minimal_gfm_separator_not_overwritten()
     test_custom_private_root_discovery_and_drawer_enforcement()
     test_concurrent_state_ledger_append_and_mark_lock()
+    test_resolve_private_root_rejects_shared_and_cross_agent_env_hijack()
     print("wiki_promote tests passed")

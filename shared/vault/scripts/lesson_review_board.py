@@ -87,7 +87,7 @@ def lesson_record(path: Path, root: Path, blocked_paths: set[str]) -> dict[str, 
         reason = "review is required before further use"
 
     return {
-        "id": str(fm.get("id", path.stem)),
+        "id": str(fm.get("id") or path.stem),
         "path": path_rel,
         "type": lesson_type,
         "status": status,
@@ -110,7 +110,11 @@ def lesson_record(path: Path, root: Path, blocked_paths: set[str]) -> dict[str, 
 def promotion_groups(lessons: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for lesson in lessons:
-        if lesson["type"] != "case" or lesson.get("status") in {"deprecated", "weakened"}:
+        if (
+            lesson["type"] != "case"
+            or lesson.get("status") in {"deprecated", "weakened"}
+            or lesson.get("classification") == "deprecated_candidate"
+        ):
             continue
         anchors = lesson.get("anchors", {})
         key = "|".join([anchors.get("domain", ""), anchors.get("purpose", ""), anchors.get("method", "")])
@@ -127,6 +131,7 @@ def promotion_groups(lessons: list[dict[str, Any]]) -> list[dict[str, Any]]:
             {
                 "group_key": key,
                 "case_ids": [case["id"] for case in cases],
+                "case_paths": [case["path"] for case in cases],
                 "eligible_for_pattern_review": eligible,
                 "reason": "2+ cases share domain/purpose/method" if eligible else "group has 2+ cases but at least one case is not confirmed or is blocked",
             }
@@ -144,9 +149,11 @@ def collect(root: Path, agent: str | None = None) -> dict[str, Any]:
         files = []
     lessons = [lesson_record(path, root, blocked_paths) for path in files]
     groups = promotion_groups(lessons)
+    group_paths = {path_rel for group in groups if group["eligible_for_pattern_review"] for path_rel in group.get("case_paths", ())}
     group_ids = {lesson_id for group in groups if group["eligible_for_pattern_review"] for lesson_id in group["case_ids"]}
     for lesson in lessons:
-        if lesson["id"] in group_ids and lesson["classification"] != "blocked":
+        in_group = lesson["path"] in group_paths if group_paths else lesson["id"] in group_ids
+        if in_group and lesson["classification"] != "blocked":
             lesson["classification"] = "promotion_candidate"
             lesson["recommended_action"] = "consider_pattern"
             lesson["reason"] = "2+ similar confirmed cases are ready for human pattern review"

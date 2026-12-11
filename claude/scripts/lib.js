@@ -264,10 +264,21 @@ function isInside(target, dir) {
 }
 
 function ensureFile(filePath, initial) {
-  if (fs.existsSync(filePath)) return false;
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink()) throw new Error(`refusing to initialize symlink: ${filePath}`);
+    return false;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") throw err;
+  }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, initial, "utf8");
-  return true;
+  try {
+    fs.writeFileSync(filePath, initial, { encoding: "utf8", flag: "wx" });
+    return true;
+  } catch (err) {
+    if (err && err.code === "EEXIST") return false;
+    throw err;
+  }
 }
 
 module.exports = {

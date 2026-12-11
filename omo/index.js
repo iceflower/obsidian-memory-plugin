@@ -39,7 +39,7 @@ const VAULT_SUBCOMMANDS = [
 const FILE_TOOLS = new Set(["write", "edit", "Write", "Edit", "multiedit", "MultiEdit", "NotebookEdit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
 const EVAL_WRITE_PATTERN =
-  /\b(?:write|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|Bun\.write)\s*\(|\bshutil\.(?:copy|copy2|copytree|move|rmtree)\b|\bos\.(?:remove|unlink|rename|replace)\b|\bfs\.(?:rmSync|unlinkSync|copyFileSync|renameSync|promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile))\b/;
+  /\b(?:write|write_text|write_bytes|writeFile|writeFileSync|appendFile|appendFileSync|Bun\.write)\s*\(|\btool\.(?:write|edit|multiedit|apply_patch)\s*\(|\bshutil\.(?:copy|copy2|copytree|move|rmtree)\b|\bos\.(?:remove|unlink|rename|replace)\b|\bfs\.(?:rmSync|unlinkSync|copyFileSync|renameSync|promises\.(?:writeFile|appendFile|rm|unlink|rename|copyFile))\b/;
 
 function isChildSession(pi, ctx) {
   if (pi?.sessionKind === "worker") return true;
@@ -135,10 +135,40 @@ function extractEvalStringCandidates(code, cwd, vaultPath) {
   return [...out];
 }
 
+function unquoteEvalLiteral(lit) {
+  if (!lit || lit.length < 2) return "";
+  const inner = lit.slice(1, -1);
+  return inner.replace(/\\([\\'"`nrt$])/g, (_, ch) => {
+    if (ch === "n") return "\n";
+    if (ch === "r") return "\r";
+    if (ch === "t") return "\t";
+    return ch;
+  });
+}
+
+function extractEmbeddedShellCommands(code) {
+  const cmds = [];
+  const patterns = [
+    /\btool\.(?:bash|powershell)\s*\(\s*\{[^}]*?\bcommand\s*:\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g,
+    /\b(?:exec|execSync|execFileSync|spawn|spawnSync)\s*\(\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g,
+  ];
+  for (const re of patterns) {
+    for (const m of String(code || "").matchAll(re)) {
+      const unquoted = unquoteEvalLiteral(m[1]);
+      if (unquoted.trim()) cmds.push(unquoted);
+    }
+  }
+  return cmds;
+}
+
 function evalGuardReason(code, cwd, S) {
   const text = String(code || "");
   if (!text.trim()) return null;
   const { decide, pathReason } = core("guard.js");
+  for (const innerCmd of extractEmbeddedShellCommands(text)) {
+    const innerReason = decide({ tool_name: "Bash", tool_input: { command: innerCmd }, cwd }, S);
+    if (innerReason) return `[eval] ${innerReason.replace(/^\[Bash\]\s*/, "")}`;
+  }
   const bashReason = decide({ tool_name: "Bash", tool_input: { command: text }, cwd }, S);
   if (bashReason) return `[eval] ${bashReason.replace(/^\[Bash\]\s*/, "")}`;
   if (!EVAL_WRITE_PATTERN.test(text)) return null;
@@ -175,7 +205,7 @@ function splitArgs(raw) {
     if (quote === '"') {
       if (ch === "\\") {
         const next = s[i + 1];
-        if (next === '"' || next === "\\" || next === "$") {
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
           cur += next;
           i += 1;
         } else {

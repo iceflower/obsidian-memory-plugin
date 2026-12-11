@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import vault_lock
-from _operator_utils import CANONICAL_TOP_DIRS, load_json, resolve_private_root
+from _operator_utils import CANONICAL_TOP_DIRS, load_json, resolve_private_root, validate_agent_id
 
 try:
     import fcntl
@@ -151,6 +151,10 @@ def create_proposal(
     ensure_runtime_root(vault_root, runtime_root)
     if not kind or not agent_id:
         raise ProposalError("kind and agent_id are required")
+    try:
+        agent_id = validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise ProposalError(str(exc)) from exc
     if not changes:
         raise ProposalError("at least one canonical change is required")
     if not evidence:
@@ -404,7 +408,7 @@ def ledger_lock(
                 note=note,
                 apply=True,
             )
-            lease_acquired = lease.get("status") == "acquired"
+            lease_acquired = lease.get("status") in {"acquired", "renewed"}
         except vault_lock.LockError as exc:
             raise ProposalError(f"promotion state ledger is locked: {exc}") from exc
         yield
@@ -475,7 +479,10 @@ def apply_proposal(
 
     has_append = any(change.get("append_text") is not None for change in proposal["changes"])
     resolved_vault = vault_root.expanduser().resolve()
-    prop_agent = str(proposal["agent_id"])
+    try:
+        prop_agent = validate_agent_id(str(proposal["agent_id"]))
+    except ValueError as exc:
+        raise ProposalError(str(exc)) from exc
     allowed_prefixes = {f"12-{prop_agent}"}
     try:
         own_priv_path = resolve_private_root(resolved_vault, prop_agent)
@@ -484,6 +491,7 @@ def apply_proposal(
             allowed_prefixes.add(own_priv_rel)
     except ValueError as exc:
         raise ProposalError(str(exc)) from exc
+    canonical_casefold = {d.casefold() for d in CANONICAL_TOP_DIRS}
     other_prefixes: set[str] = set()
     routing = load_json(resolved_vault / "12-shared/memory_routing.json")
     agents_map = routing.get("agents") if isinstance(routing, dict) else None
@@ -492,8 +500,17 @@ def apply_proposal(
             if other_aid == prop_agent or not isinstance(info, dict):
                 continue
             raw_other = str(info.get("vault_private_root") or "").strip().strip("/")
+            if "\\" in raw_other:
+                continue
             other_pure = PurePosixPath(raw_other)
-            if raw_other and not other_pure.is_absolute() and ".." not in other_pure.parts and other_pure.parts[0] not in CANONICAL_TOP_DIRS:
+            if (
+                raw_other
+                and not other_pure.is_absolute()
+                and ".." not in other_pure.parts
+                and other_pure.parts
+                and other_pure.parts[0].casefold() not in canonical_casefold
+                and other_pure.as_posix().rstrip("/") != "."
+            ):
                 other_prefixes.add(other_pure.as_posix())
 
     def _matches_prefix(path_rel: str, prefix: str) -> bool:

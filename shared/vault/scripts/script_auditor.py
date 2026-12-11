@@ -26,9 +26,9 @@ from pathlib import Path
 from _operator_utils import markdown_table, vault_root
 
 FALLBACK_STDLIB = {
-    "__future__", "abc", "argparse", "ast", "base64", "bisect", "collections", "contextlib", "copy", "csv", "dataclasses",
-    "datetime", "difflib", "email", "enum", "errno", "fnmatch", "functools", "glob", "hashlib", "heapq", "html", "http",
-    "importlib", "io", "itertools", "json", "logging", "math", "mimetypes", "operator", "os", "pathlib", "platform",
+    "__future__", "abc", "argparse", "ast", "base64", "bisect", "bz2", "codecs", "collections", "contextlib", "copy", "csv", "dataclasses",
+    "datetime", "difflib", "email", "enum", "errno", "fcntl", "fnmatch", "functools", "glob", "gzip", "hashlib", "heapq", "html", "http",
+    "importlib", "io", "itertools", "json", "logging", "lzma", "math", "mimetypes", "operator", "os", "pathlib", "platform",
     "pprint", "random", "re", "shlex", "shutil", "signal", "socket", "sqlite3", "statistics", "string", "struct",
     "subprocess", "sys", "tempfile", "textwrap", "threading", "time", "traceback", "types", "typing", "unicodedata",
     "unittest", "urllib", "uuid", "warnings", "xml", "zipfile", "zlib",
@@ -40,7 +40,7 @@ DERIVED_TOKENS = ("graphify-out", "GRAPHIFY_OUT")
 WRITE_ATTRS = {"write_text", "write_bytes", "unlink", "rmdir", "rename", "replace", "touch", "symlink_to"}
 WRITE_FUNCS = {("os", "open"), ("os", "replace"), ("os", "remove"), ("os", "rename"), ("os", "unlink"), ("shutil", "move"),
                ("shutil", "rmtree"), ("shutil", "copy"), ("shutil", "copy2"), ("shutil", "copyfile"), ("shutil", "copytree")}
-OPEN_MODULE_FUNCS = {("io", "open"), ("codecs", "open"), ("gzip", "open"), ("bz2", "open"), ("lzma", "open")}
+OPEN_MODULE_FUNCS = {("io", "open"), ("codecs", "open"), ("gzip", "open"), ("bz2", "open"), ("lzma", "open"), ("os", "fdopen")}
 SKIP_PARTS = {"__pycache__", "tests", "graphify-out"}
 
 
@@ -189,6 +189,12 @@ def _writes(tree: ast.AST) -> list[str]:
                 mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
                 if _is_write_mode(mode):
                     found.append(f"{func.value.id}.{func.attr}(..., {mode.value!r}) line {node.lineno}")
+            elif isinstance(func.value, ast.Name) and (func.value.id, func.attr) in WRITE_FUNCS:
+                if (func.value.id, func.attr) == ("os", "open"):
+                    flags = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "flags"), None)
+                    if not _os_open_is_write(flags):
+                        continue
+                found.append(f"{func.value.id}.{func.attr}() line {node.lineno}")
             elif func.attr == "open":
                 mode = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "mode"), None)
                 if _is_write_mode(mode):
@@ -198,12 +204,6 @@ def _writes(tree: ast.AST) -> list[str]:
                     found.append(f".replace() line {node.lineno}")
             elif func.attr in WRITE_ATTRS:
                 found.append(f".{func.attr}() line {node.lineno}")
-            elif isinstance(func.value, ast.Name) and (func.value.id, func.attr) in WRITE_FUNCS:
-                if (func.value.id, func.attr) == ("os", "open"):
-                    flags = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "flags"), None)
-                    if not _os_open_is_write(flags):
-                        continue
-                found.append(f"{func.value.id}.{func.attr}() line {node.lineno}")
     return found
 
 

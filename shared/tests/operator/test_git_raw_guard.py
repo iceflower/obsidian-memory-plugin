@@ -71,7 +71,23 @@ def test_blocks_staged_raw_binaries_and_artifacts() -> None:
         assert len(mod.run(root, tracked=True, max_mb=1, agent_id="me")["blockers"]) == 5
 
 
+def test_tracked_detects_raw_binary_in_git_subdirectory_vault() -> None:
+    mod = load("git_raw_guard")
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp)
+        vault = repo / "nested/vault"
+        vault.mkdir(parents=True)
+        git(repo, "init", "-q")
+        write(vault / "raw-sources/pdfs/x.pdf", b"%PDF")
+        git(repo, "add", "-A")
+        git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "subvault", "--no-verify")
+        report = mod.run(vault, tracked=True, agent_id="me")
+        blocked = {b["path"] for b in report["blockers"]}
+        assert "raw-sources/pdfs/x.pdf" in blocked, report
+
+
 if __name__ == "__main__":
     test_skips_outside_git()
     test_blocks_staged_raw_binaries_and_artifacts()
+    test_tracked_detects_raw_binary_in_git_subdirectory_vault()
     print("git_raw_guard tests passed")

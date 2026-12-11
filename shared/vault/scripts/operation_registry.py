@@ -95,9 +95,11 @@ def backend_issues(scripts_dir: Path | None = None) -> list[str]:
             if hook_name not in HOOK_BACKENDS:
                 issues.append(f"{operation.name}: unknown hook backend {backend}")
             else:
-                repo_scripts = Path(__file__).resolve().parents[3] / "claude/scripts"
-                if repo_scripts.is_dir() and not (repo_scripts / hook_name).is_file():
-                    issues.append(f"{operation.name}: hook script not found: {hook_name}")
+                resolved_self = Path(__file__).resolve()
+                if len(resolved_self.parents) > 3 and (resolved_self.parents[3] / "claude" / ".claude-plugin" / "plugin.json").is_file():
+                    repo_scripts = resolved_self.parents[3] / "claude/scripts"
+                    if repo_scripts.is_dir() and not (repo_scripts / hook_name).is_file():
+                        issues.append(f"{operation.name}: hook script not found: {hook_name}")
             continue
         script = backend.split()[0]
         if not (scripts_dir / script).is_file() and not (scripts_dir.parent / script).is_file():

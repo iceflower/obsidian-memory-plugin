@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 
 import promotion
 import wiki_promote
-from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter
+from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter, validate_agent_id, vault_root
 
 
 class ConsolidationError(RuntimeError):
@@ -67,8 +67,10 @@ def _private_rel(vault_root: Path, agent_id: str, private_root: str | None = Non
 
 
 def source_path(vault_root: Path, source: str, agent_id: str, private_root: str | None = None) -> tuple[str, Path]:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent_id):
-        raise ConsolidationError("agent_id must be a simple identifier")
+    try:
+        agent_id = validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise ConsolidationError(str(exc)) from exc
     pure = PurePosixPath(source)
     if pure.is_absolute() or ".." in pure.parts:
         raise ConsolidationError("source must be a safe vault-relative path")
@@ -405,7 +407,7 @@ def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, pa
     )
 
 
-def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str) -> None:
+def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str, *, check_all_agents: bool = False) -> None:
     proposals = runtime_root / "proposals"
     if not proposals.exists():
         return
@@ -414,7 +416,7 @@ def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str
             proposal = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ConsolidationError(f"cannot validate existing proposal {path.name}: {exc}") from exc
-        if proposal.get("kind") != "memory_consolidate" or proposal.get("agent_id") != agent_id:
+        if proposal.get("kind") != "memory_consolidate" or (not check_all_agents and proposal.get("agent_id") != agent_id):
             continue
         if source_rel not in {item.get("source_path") for item in proposal.get("evidence", [])}:
             continue
@@ -444,9 +446,10 @@ def reject_duplicate_proposal(runtime_root: Path, source_rel: str, agent_id: str
 
 def consolidate(*, vault_root: Path, runtime_root: Path, source: str, agent_id: str, expected_sha256: dict[str, str | None] | None = None, private_root: str | None = None) -> dict:
     source_rel, path = source_path(vault_root, source, agent_id, private_root)
-    reject_duplicate_proposal(runtime_root, source_rel, agent_id)
     source_text = path.read_text(encoding="utf-8")
     fields = parse_frontmatter(source_text)
+    unowned_drawer = fields.get("type") == "drawer" and fields.get("agent_id", "") == ""
+    reject_duplicate_proposal(runtime_root, source_rel, agent_id, check_all_agents=unowned_drawer)
     if fields.get("type") == "drawer":
         return consolidate_drawer(vault_root, runtime_root, source_rel, path, source_text, fields, agent_id, expected_sha256, private_root)
     if fields.get("type") != "session-draft":
@@ -487,8 +490,8 @@ def consolidate(*, vault_root: Path, runtime_root: Path, source: str, agent_id: 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Create an approval-gated memory consolidation proposal")
-    parser.add_argument("--vault", "--root", dest="vault", required=True, help="vault root")
-    parser.add_argument("--runtime", "--runtime-root", dest="runtime", required=True, help="proposal runtime root")
+    parser.add_argument("--vault", "--root", dest="vault", default=str(vault_root()), help="vault root")
+    parser.add_argument("--runtime", "--runtime-root", dest="runtime", default="", help="proposal runtime root")
     parser.add_argument("--agent-id", "--agent", dest="agent_id", default=os.environ.get("OBSIDIAN_AGENT_ID", ""), help="agent identifier")
     parser.add_argument("--private-root", help="optional relative private root override")
     parser.add_argument("--source", required=True, help="vault-relative session draft or drawer")
@@ -497,10 +500,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.agent_id:
         print("memory_consolidate: --agent-id (or OBSIDIAN_AGENT_ID) is required", file=sys.stderr)
         return 2
+    vroot = Path(args.vault).expanduser().resolve()
+    rroot = Path(args.runtime).expanduser().resolve() if args.runtime else promotion.default_runtime_root(vroot)
     try:
         proposal = consolidate(
-            vault_root=Path(args.vault),
-            runtime_root=Path(args.runtime),
+            vault_root=vroot,
+            runtime_root=rroot,
             source=args.source,
             agent_id=args.agent_id,
             private_root=args.private_root,

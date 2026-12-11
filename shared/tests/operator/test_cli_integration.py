@@ -748,6 +748,123 @@ def test_guards_block_compound_commands_impersonation_and_apply_patch() -> None:
         assert ag_out["decision"] == "force_ask", ag_out
 
 
+def test_memory_js_passthrough_flags_and_missing_value_errors() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        vault = root / "vault"
+        rt = root / "runtime"
+        scripts = vault / "12-shared/scripts"
+        scripts.mkdir(parents=True)
+        for src in ROOT.glob("*.py"):
+            (scripts / src.name).write_bytes(src.read_bytes())
+        graph = vault / "12-shared/graph"
+        graph.mkdir(parents=True)
+        for src in GRAPH_SRC.glob("*.py"):
+            (graph / src.name).write_bytes(src.read_bytes())
+        (vault / "12-shared/graph/graphify-out").mkdir(parents=True)
+        (vault / "12-shared/graph/graphify-out/GRAPH_READY.md").write_text("# ready\n", encoding="utf-8")
+        (vault / "12-shared/graph/graphify-out/GRAPH_REPORT.md").write_text("# report\n", encoding="utf-8")
+        (vault / "wiki/AGENTS.md").parent.mkdir(parents=True)
+        (vault / "wiki/AGENTS.md").write_text("# agents\n", encoding="utf-8")
+        (vault / "12-shared/memory_routing.json").write_text('{"agents": {"agent-a": {"vault_private_root": "12-agent-a"}}}\n', encoding="utf-8")
+        (vault / "12-agent-a/lessons").mkdir(parents=True)
+        (vault / "12-agent-a/memory_active.md").write_text("", encoding="utf-8")
+        (vault / "12-agent-a/memory_corrections.md").write_text("", encoding="utf-8")
+        (vault / "12-agent-a/memory_improvements_backlog.md").write_text("", encoding="utf-8")
+        cfg = root / "obsidian-memory.json"
+        cfg.write_text(json.dumps({"vaultPath": str(vault), "agentId": "agent-a", "deviceId": "dev", "python": sys.executable}), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OBSIDIAN_") and k != "MEMORY_OPERATOR_APPROVED"}
+        env["OBSIDIAN_MEMORY_CONFIG"] = str(cfg)
+        env["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = str(rt)
+        cli = str(REPO / "claude/scripts/memory.js")
+
+        help_res = subprocess.run(["node", cli, "--help"], env=env, text=True, capture_output=True)
+        assert help_res.returncode == 0 and "obsidian-memory CLI" in help_res.stdout, help_res.stderr
+
+        bh_res = subprocess.run(["node", cli, "op", "bridge_health", "--status"], env=env, text=True, capture_output=True)
+        assert bh_res.returncode == 0, bh_res.stderr + bh_res.stdout
+        assert "requires a value" not in bh_res.stderr
+
+        lint_res = subprocess.run(["node", cli, "lint", "--strict", "--no-graph"], env=env, text=True, capture_output=True)
+        assert lint_res.returncode == 0, lint_res.stderr + lint_res.stdout
+
+        gates_res = subprocess.run(["node", cli, "gates", "--advisory", "--no-hash", "--no-graph"], env=env, text=True, capture_output=True)
+        assert gates_res.returncode == 0, gates_res.stderr + gates_res.stdout
+
+        bad_corr = subprocess.run(
+            ["node", cli, "correction", "--title", "--error", "boom", "--fix", "fixed"],
+            env=env, text=True, capture_output=True,
+        )
+        assert bad_corr.returncode != 0
+        assert "requires a value" in bad_corr.stderr, bad_corr.stderr + bad_corr.stdout
+
+
+def test_second_pass_guard_bypasses_false_positives_and_opencode_isolation() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        vault = root / "vault"
+        vault.mkdir()
+        (vault / "12-shared").mkdir()
+        (vault / "12-agent-a").mkdir()
+        (vault / "12-shared/memory_decisions.md").write_text("", encoding="utf-8")
+        cfg = root / "obsidian-memory.json"
+        cli = str(REPO / "claude/scripts/memory.js")
+        cfg.write_text(json.dumps({"vaultPath": str(vault), "agentId": "agent-a", "deviceId": "dev", "python": sys.executable}), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OBSIDIAN_") and k != "MEMORY_OPERATOR_APPROVED"}
+        env["OBSIDIAN_MEMORY_CONFIG"] = str(cfg)
+        guard = str(REPO / "claude/scripts/guard.js")
+
+        for bypass_cmd in (
+            'MEMORY_OPERATOR_APPROVED="1" python3 12-shared/scripts/promotion.py apply --proposal-id prop_1',
+            f"node {cli} op promotion apply --proposal-id prop_1",
+            "python3 12-shared/scripts/decision_review_board.py --mark drb-1 --status skipped --note x",
+            f"node {cli} op memory_recall --agent-id agent-b",
+        ):
+            gres = subprocess.run(
+                ["node", guard],
+                input=json.dumps({"tool_name": "Bash", "cwd": str(vault), "tool_input": {"command": bypass_cmd}}),
+                env=env, text=True, capture_output=True,
+            )
+            assert gres.returncode == 0, gres.stderr
+            gout = json.loads(gres.stdout)
+            assert gout["hookSpecificOutput"]["permissionDecision"] == "ask", (bypass_cmd, gout)
+
+        for ok_cmd in (
+            'git commit -m "update obsidian-memory.json install -> v2"',
+            f'cd {json.dumps(str(root))} && node {json.dumps(cli)} done "fixed -> bug"',
+        ):
+            gres = subprocess.run(
+                ["node", guard],
+                input=json.dumps({"tool_name": "Bash", "cwd": str(vault), "tool_input": {"command": ok_cmd}}),
+                env=env, text=True, capture_output=True,
+            )
+            assert gres.returncode == 0 and gres.stdout.strip() == "", (ok_cmd, gres.stdout, gres.stderr)
+
+        oc_cfg = root / "opencode.json"
+        oc_cfg.write_text(json.dumps({"vaultPath": str(vault), "agentId": "agent-a", "deviceId": "dev", "python": sys.executable}), encoding="utf-8")
+        oc_harness = root / "oc-isolation.mjs"
+        oc_harness.write_text(f"""
+import assert from "node:assert/strict";
+const plugin = (await import({json.dumps((REPO / 'opencode/plugins/obsidian-memory.js').as_uri())})).default;
+const tools = new Map();
+const ctx = {{
+  location: {{ directory: {json.dumps(str(vault))} }},
+  storage: {{ get: async () => ({{}}) }},
+  session: {{ hook: async () => ({{ dispose: async () => {{}} }}) }},
+  permission: {{ hook: async () => ({{ dispose: async () => {{}} }}) }},
+  tool: {{ transform: async (fn) => {{ fn({{ namespace() {{}}, add(t) {{ tools.set(t.name, t); }} }}); return {{ dispose: async () => {{}} }}; }} }},
+}};
+await plugin.setup(ctx);
+const res = await tools.get("op").execute({{ name: "bridge_health", args: "--agent agent-b" }});
+assert.equal(res.isError, true);
+assert.match(res.content, /memory isolation/i);
+console.log("OC_ISO_OK");
+""", encoding="utf-8")
+        oc_env = {**env, "OBSIDIAN_MEMORY_CONFIG": str(oc_cfg)}
+        ores = subprocess.run(["node", str(oc_harness)], env=oc_env, text=True, capture_output=True)
+        assert ores.returncode == 0 and "OC_ISO_OK" in ores.stdout, ores.stderr + ores.stdout
+
+
 if __name__ == "__main__":
     test_node_cli_exposes_promotion_and_reconcile_operator_scripts()
     test_opencode_exposes_promotion_operator_through_real_tool_registration()
@@ -759,4 +876,6 @@ if __name__ == "__main__":
     test_node_and_opencode_promote_queue_and_context_filtering()
     test_omo_guard_blocks_wiki_promote_state_eval_and_mark_apply()
     test_guards_block_compound_commands_impersonation_and_apply_patch()
+    test_memory_js_passthrough_flags_and_missing_value_errors()
+    test_second_pass_guard_bypasses_false_positives_and_opencode_isolation()
     print("CLI integration tests passed")

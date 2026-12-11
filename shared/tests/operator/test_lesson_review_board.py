@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+for _k in list(os.environ):
+    if _k.startswith("OBSIDIAN_") and _k != "OBSIDIAN_MEMORY_PLUGIN_REPO":
+        os.environ.pop(_k, None)
 
 
 TEST_PATH = Path(__file__).resolve()

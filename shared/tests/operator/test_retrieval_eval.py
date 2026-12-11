@@ -9,6 +9,10 @@ from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 
+for _k in list(os.environ):
+    if _k.startswith("OBSIDIAN_") and _k != "OBSIDIAN_MEMORY_PLUGIN_REPO":
+        os.environ.pop(_k, None)
+
 
 TEST_PATH = Path(__file__).resolve()
 ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
@@ -121,10 +125,50 @@ def test_export_baseline_dry_run_does_not_write() -> None:
         assert not (root / "12-codex/retrieval-eval/baselines/test.jsonl").exists()
 
 
+def test_apply_keeps_lock_outside_vault() -> None:
+    retrieval = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "vault"
+        rt = Path(tmp) / "runtime"
+        root.mkdir()
+        old_rt = os.environ.get("OBSIDIAN_MEMORY_RUNTIME_ROOT")
+        old_app = os.environ.get("MEMORY_OPERATOR_APPROVED")
+        os.environ["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = str(rt)
+        os.environ["MEMORY_OPERATOR_APPROVED"] = "1"
+        try:
+            with redirect_stdout(StringIO()):
+                code = retrieval.append_event(
+                    root,
+                    retrieval.MISS_LOG,
+                    {
+                        "kind": "missed-retrieval",
+                        "query": "missing term",
+                        "expected_path": "12-shared/memory_decisions.md",
+                        "reason": "fixture",
+                        "status": "active",
+                    },
+                    apply=True,
+                )
+        finally:
+            if old_rt is None:
+                os.environ.pop("OBSIDIAN_MEMORY_RUNTIME_ROOT", None)
+            else:
+                os.environ["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = old_rt
+            if old_app is None:
+                os.environ.pop("MEMORY_OPERATOR_APPROVED", None)
+            else:
+                os.environ["MEMORY_OPERATOR_APPROVED"] = old_app
+        assert code == 0
+        assert (root / retrieval.MISS_LOG).is_file()
+        assert list(root.rglob("*.lock")) == []
+        assert list((rt / "locks").glob("*.lock"))
+
+
 if __name__ == "__main__":
     test_query_returns_source_path_confidence_and_reason()
     test_record_miss_is_dry_run_without_apply()
     test_apply_requires_approval_marker()
     test_replay_reports_stable_metrics()
     test_export_baseline_dry_run_does_not_write()
+    test_apply_keeps_lock_outside_vault()
     print("retrieval_eval tests passed")

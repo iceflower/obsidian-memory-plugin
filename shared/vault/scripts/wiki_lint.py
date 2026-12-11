@@ -27,7 +27,16 @@ import sys
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
-from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, markdown_table, read_text, rel, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    WIKILINK_RE,
+    blank_inline_code,
+    markdown_table,
+    read_text,
+    rel,
+    strip_markdown_code,
+    vault_root,
+)
 
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules", "graphify-out"}
 PAGE_FOLDERS = {
@@ -68,24 +77,7 @@ def _strip_md_ext(name: str) -> str:
 
 
 def strip_code(text: str) -> str:
-    kept: list[str] = []
-    fence = ""
-    fence_len = 0
-    for line in text.splitlines():
-        stripped = _fence_content(line).lstrip()
-        fm = FENCE_OPEN_RE.match(stripped)
-        if fm:
-            marker = fm.group(1)
-            if not fence:
-                fence, fence_len = marker[0], len(marker)
-                continue
-            if marker[0] == fence and len(marker) >= fence_len and stripped[len(marker):].strip() == "":
-                fence, fence_len = "", 0
-                continue
-        if fence:
-            continue
-        kept.append(_blank_inline_code(line))
-    return "\n".join(kept)
+    return strip_markdown_code(text)
 
 
 INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
@@ -95,7 +87,7 @@ FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})")
 
 def _blank_inline_code(line: str) -> str:
     """Replace inline code spans with equal-length spaces (keeps columns)."""
-    return INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), line)
+    return blank_inline_code(line)
 
 
 def _fence_content(line: str) -> str:
@@ -323,6 +315,7 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
 
     # Provenance: converted <-> summary <-> manifest
     manifest = load_manifest(root)
+    manifest_shas = {str(row.get("sha256", "")).casefold() for row in manifest.values() if row.get("sha256")}
     summary_sources: set[str] = set()
     for path, fm in summaries:
         r = rel(path, root)
@@ -337,8 +330,9 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
             gaps.append("source_file empty")
         elif ("/" in src_target and src_target.lower() not in names and f"{src_target.lower()}.md" not in names) or ("/" not in src_target and src_key not in names and src_target.lower() not in names):
             gaps.append(f"source_file not found: {src_target}")
-        sha = fm.get("source_sha256", "")
-        if sha and manifest and not any(row.get("sha256") == sha for row in manifest.values()):
+        sha = fm.get("source_sha256", "").strip().casefold()
+        is_prefix = 12 <= len(sha) < 64 and all(c in "0123456789abcdef" for c in sha) and any(m.startswith(sha) for m in manifest_shas)
+        if sha and manifest_shas and sha not in manifest_shas and not is_prefix:
             gaps.append("source_sha256 not in manifest")
         if gaps:
             findings["provenance_gaps"].append({"item": r, "gap": "; ".join(gaps)})

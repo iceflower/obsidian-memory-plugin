@@ -22,7 +22,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from _operator_utils import markdown_table, resolve_private_root, vault_root
+from _operator_utils import FRONTMATTER_RE, markdown_table, resolve_private_root, vault_root
 
 
 def _s(priority: int, area: str, why: str, command: str) -> dict:
@@ -47,18 +47,24 @@ def _auto_lessons(root: Path, agent: str) -> list[str]:
     out = []
     if not directory.is_dir():
         return out
-    for path in sorted(directory.glob("*.md")):
-        head = path.read_text(encoding="utf-8", errors="ignore")[:4000]
-        if re.search(r"(?m)^auto_activated:\s*true\s*$", head) and not re.search(r"(?m)^human_reviewed:\s*true\s*$", head):
+    for path in sorted(directory.rglob("*.md")):
+        if path.is_symlink() or path.name.casefold() == "readme.md":
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")[:8192]
+        m = FRONTMATTER_RE.match(text)
+        if not m:
+            continue
+        fm_block = m.group(1)
+        if re.search(r"(?m)^auto_activated:\s*true\s*$", fm_block) and not re.search(r"(?m)^human_reviewed:\s*true\s*$", fm_block):
             out.append(path.stem)
     return out
 
 
-def suggest(root: Path, agent: str, gates_report: dict | None = None, runtime_root: Path | None = None, no_hash: bool = True) -> dict:
+def suggest(root: Path, agent: str, gates_report: dict | None = None, runtime_root: Path | None = None, no_hash: bool = True, no_graph: bool = True) -> dict:
     items: list[dict] = []
     if gates_report is None:
         import memory_gates
-        gates_report = memory_gates.run_gates(root, agent, no_hash=no_hash)
+        gates_report = memory_gates.run_gates(root, agent, no_hash=no_hash, no_graph=no_graph)
     for gate in gates_report.get("gates", []):
         if gate["kind"] == "blocking" and gate["status"] in {"fail", "error"}:
             items.append(_s(1, gate["gate"], f"blocking gate {gate['status']}: {gate['blockers']} blocker(s) — {gate['summary']}", gate["command"] or f"memory_gates.py --only {gate['gate']}"))
@@ -121,10 +127,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--runtime-root", type=Path)
     ap.add_argument("--hash", dest="hash", action="store_true", help="re-hash RAW files in raw_provenance (slow)")
     ap.add_argument("--no-hash", dest="hash", action="store_false", help="skip re-hashing RAW files (default)")
+    ap.add_argument("--refresh-graph", dest="no_graph", action="store_false", help="rebuild derived graph when running wiki_lint gate")
+    ap.add_argument("--no-graph", dest="no_graph", action="store_true", default=True, help="skip rebuilding derived graph (default)")
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
-    report = suggest(Path(args.vault).expanduser().resolve(), args.agent, runtime_root=args.runtime_root, no_hash=not args.hash)
+    report = suggest(Path(args.vault).expanduser().resolve(), args.agent, runtime_root=args.runtime_root, no_hash=not args.hash, no_graph=args.no_graph)
     if args.limit is not None and args.limit >= 0:
         report["suggestions"] = report["suggestions"][: args.limit]
     if args.json:

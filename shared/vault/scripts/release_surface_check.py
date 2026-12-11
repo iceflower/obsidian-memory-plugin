@@ -86,6 +86,16 @@ def check_dirty(checks: list[dict[str, str]], repo: dict[str, Any], is_git: bool
         add_check(checks, "dirty_release_surface", "pass", "release surface is clean")
 
 
+def _is_obsidian_plugin_entry(status_line: str) -> bool:
+    raw = status_line[3:].strip() if len(status_line) > 3 else status_line.strip()
+    if " -> " in raw:
+        paths = raw.split(" -> ")
+    else:
+        paths = [raw]
+    cleaned = [p.strip().strip('"') for p in paths]
+    return bool(cleaned) and all(p == ".obsidian/plugins" or p.startswith(".obsidian/plugins/") for p in cleaned)
+
+
 def vault_surface(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     checks: list[dict[str, str]] = []
     if not root.exists():
@@ -96,6 +106,10 @@ def vault_surface(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     add_check(checks, "marker_12-shared/", "pass" if (root / "12-shared/").exists() else "blocker", "required marker `12-shared/`")
     info = repo_info(root)
     is_git = repo_root(root) is not None
+    if is_git:
+        raw_status = git(root, ["status", "--porcelain"])
+        non_plugin_dirty = any(line.strip() and not _is_obsidian_plugin_entry(line) for line in raw_status.splitlines())
+        info = {**info, "dirty": non_plugin_dirty}
     check_dirty(checks, info, is_git=is_git)
     plugin_status = git(root, ["status", "--short", "--", ".obsidian/plugins"]) if is_git else ""
     add_check(checks, "obsidian_plugins_drift", "warn" if plugin_status.strip() else "pass", ".obsidian/plugins drift is warn-only")

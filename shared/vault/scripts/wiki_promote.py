@@ -12,7 +12,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, rel, vault_root
+from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, _safe_private_rel, rel, strip_markdown_code, validate_agent_id, vault_root
 
 
 CORE_FOLDERS = {"entities", "concepts", "synthesis"}
@@ -118,9 +118,10 @@ def _reject_symlink_components(vault_root: Path, relative: str, label: str) -> N
 
 
 def _validate_agent_id(agent_id: str) -> str:
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent_id or ""):
-        raise promotion.ProposalError("agent_id must be a simple identifier")
-    return agent_id
+    try:
+        return validate_agent_id(agent_id)
+    except ValueError as exc:
+        raise promotion.ProposalError(str(exc)) from exc
 
 
 def _load_state(vault_root: Path) -> dict[str, dict]:
@@ -236,14 +237,10 @@ def matching_wiki_targets(wiki_index: list[tuple[str, str, str]], text: str) -> 
 
 
 def _validate_private_rel(private_rel: str) -> str:
-    pure = PurePosixPath(str(private_rel or "").strip())
-    if pure.is_absolute() or ".." in pure.parts or not pure.parts:
-        raise promotion.ProposalError(f"unsafe private_root path: {private_rel}")
-    norm = pure.as_posix().rstrip("/")
-    top = pure.parts[0]
-    if not norm or top in {"12-shared", "wiki", "raw-sources", "templates"}:
-        raise promotion.ProposalError(f"private_root cannot point inside canonical folder: {private_rel}")
-    return norm
+    try:
+        return _safe_private_rel(private_rel)
+    except ValueError as exc:
+        raise promotion.ProposalError(str(exc)) from exc
 
 
 def _routing_private_roots(vault_root: Path) -> dict[str, str]:
@@ -272,16 +269,21 @@ def _routing_private_roots(vault_root: Path) -> dict[str, str]:
 
 
 def _resolve_private_rel(vault_root: Path, agent_id: str, private_root: str | None = None) -> str:
+    explicit_aid = _validate_agent_id(agent_id) if (agent_id or "").strip() else ""
     if private_root is not None and private_root.strip():
         return _validate_private_rel(private_root)
     env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
     env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
-    if env_priv and (not env_agent or env_agent == agent_id):
+    if env_priv and (not explicit_aid or (env_agent and env_agent == explicit_aid)):
         return _validate_private_rel(env_priv)
-    routed = _routing_private_roots(vault_root).get(agent_id)
+    aid = explicit_aid or env_agent
+    if not aid:
+        raise promotion.ProposalError("agent_id is required")
+    aid = _validate_agent_id(aid)
+    routed = _routing_private_roots(vault_root).get(aid)
     if routed:
         return routed
-    return f"12-{agent_id}"
+    return _validate_private_rel(f"12-{aid}")
 
 
 def _is_private_evidence_path(vault_root: Path, path_rel: str, own_private_rel: str) -> bool:
@@ -701,7 +703,7 @@ def _validate_target_page(vault_root: Path, relative: str, text: str) -> tuple[s
 
 
 def _linked_stems(text: str) -> set[str]:
-    cleaned = re.sub(r"```[\s\S]*?```|`[^`\n]*`", " ", text)
+    cleaned = strip_markdown_code(text)
     out: set[str] = set()
     for target in WIKILINK_RE.findall(cleaned):
         t = target.strip()
@@ -945,6 +947,8 @@ def build_proposal(
     for target_rel, replacement in targets:
         norm_rel, folder, fm = _validate_target_page(root, target_rel, replacement)
         disk_path = root / norm_rel
+        if disk_path.exists() and not disk_path.is_file():
+            raise promotion.ProposalError(f"target exists and is not a file: {norm_rel}")
         old_text = disk_path.read_text(encoding="utf-8") if disk_path.is_file() else ""
         if not disk_path.is_file():
             any_new_target = True

@@ -294,11 +294,14 @@ def _require_approval(apply: bool) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--vault", "--root", dest="vault", default=argparse.SUPPRESS)
+
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
     sub = ap.add_subparsers(dest="command", required=True)
     for cmd in ("status", "list", "acquire", "verify", "release", "complete"):
-        p = sub.add_parser(cmd)
+        p = sub.add_parser(cmd, parents=[sub_common])
         p.add_argument("--json", action="store_true")
         if cmd == "list":
             continue

@@ -131,7 +131,7 @@ function saveDraft(S, meta, t, options = {}) {
 // do not run it every turn. Never throws: a failed run only leaves a note on stderr.
 function maybeAutoApply(S, { force = false } = {}) {
   if (!S.autoApply || S.autoApply.enabled !== true) return "";
-  const script = path.join(S.vaultPath, "12-shared", "scripts", "auto_apply.py");
+  const script = path.join(S.vaultPath, S.sharedName || "12-shared", "scripts", "auto_apply.py");
   if (!fs.existsSync(script)) return "";
   const marker = path.join(runtimeRoot(S.vaultPath), "auto-apply", `last-run-${S.agentId}`);
   try {

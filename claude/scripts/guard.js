@@ -65,14 +65,21 @@ function pathReason(target, S) {
   const root = isInside(target, vault) ? vault : isInside(target, lexVault) ? lexVault : null;
   if (!root) return null;
 
+  const sharedName = S.sharedName || "12-shared";
+  const privateNorm = String(S.privateName || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  const canonicalTop = new Set(["12-shared", "wiki", "raw-sources", "templates", sharedName.toLowerCase()]);
   const ownPriv = realish(S.privateRoot);
   const ownPrivLex = path.resolve(expandHome(S.privateRoot));
   const inOwnPriv = isInside(target, ownPriv) || isInside(target, ownPrivLex);
   if (!inOwnPriv) {
     for (const [aid, info] of Object.entries(routingMap(S.sharedRoot))) {
       if (aid === S.agentId || !info || typeof info.vault_private_root !== "string") continue;
-      const cleanRel = info.vault_private_root.trim();
-      if (!cleanRel || path.isAbsolute(cleanRel) || cleanRel.split(/[\\/]/).includes("..")) continue;
+      const rawRel = info.vault_private_root.trim();
+      if (!rawRel || path.isAbsolute(rawRel) || /^[A-Za-z]:[\\/]/.test(rawRel) || rawRel.includes("\\")) continue;
+      const cleanRel = rawRel.replace(/^\/+|\/+$/g, "");
+      const cleanParts = cleanRel.split("/").filter(Boolean);
+      const topPart = (cleanParts[0] || "").toLowerCase();
+      if (!cleanRel || !cleanParts.length || cleanParts.includes(".") || cleanParts.includes("..") || canonicalTop.has(topPart) || cleanRel.toLowerCase() === privateNorm.toLowerCase()) continue;
       const otherAbs = realish(path.resolve(vault, cleanRel));
       const otherLex = path.resolve(lexVault, cleanRel);
       if (isInside(target, otherAbs) || isInside(target, otherLex)) {
@@ -83,17 +90,17 @@ function pathReason(target, S) {
 
   const relParts = path.relative(root, target).split(path.sep);
   const top = relParts[0];
-  if (/^12-/.test(top) && top !== S.sharedName && top !== S.privateName && !inOwnPriv) {
+  if (/^12-/.test(top) && top !== sharedName && top !== privateNorm && !inOwnPriv) {
     return `\`${top}/\` is another agent's private memory (memory isolation). Edit it only on an explicit user request.`;
   }
   if (relParts[0] === "raw-sources" && ["pdfs", "00 RAW INBOX"].includes(relParts[1]) && (fs.existsSync(target) || lstatExists(target))) {
     return `RAW originals (${relParts.slice(0, 2).join("/")}/) are never overwritten. Same name with different content → quarantine/report (wiki/AGENTS.md).`;
   }
-  if (relParts[0] === "12-shared" && ["scripts", "graph"].includes(relParts[1]) && target.endsWith(".py")) {
-    return "Shared tool scripts in 12-shared are plugin-managed (`memory.js setup --apply --update-tools`). Editing them affects every agent using this vault.";
+  if ((relParts[0] === "12-shared" || relParts[0] === sharedName) && ["scripts", "graph"].includes(relParts[1]) && target.endsWith(".py")) {
+    return `Shared tool scripts in ${relParts[0]} are plugin-managed (\`memory.js setup --apply --update-tools\`). Editing them affects every agent using this vault.`;
   }
-  if (relParts[0] === "12-shared" && relParts[1] === "locks") {
-    return "12-shared/locks/ holds cross-device lease records. Change them only through `vault_lock.py` or `memory_activity claim/complete`, never by hand.";
+  if ((relParts[0] === "12-shared" || relParts[0] === sharedName) && relParts[1] === "locks") {
+    return `${relParts[0]}/locks/ holds cross-device lease records. Change them only through \`vault_lock.py\` or \`memory_activity claim/complete\`, never by hand.`;
   }
   if (target === path.join(realish(S.sharedRoot), "memory_decisions.md") || target === path.join(path.resolve(expandHome(S.sharedRoot)), "memory_decisions.md")) {
     return `memory_decisions.md is an append-only shared log. Add new decisions with \`node "${S.cli}" decision "..."\`; changing or superseding an existing decision needs user approval.`;
@@ -110,7 +117,10 @@ const WRITE_PATTERN =
 const PROMOTE_STATE_APPLY_RE =
   /(?:\bmemory\.js["']?\s+(?:op\s+wiki_promote|promote)\s+mark\b|\bwiki_promote\.py["']?\s+mark\b)[^;\n|&]*\s--apply(?:=|\b)/;
 const APPROVAL_OR_AUTO_APPLY_RE =
-  /\bMEMORY_OPERATOR_APPROVED\s*=\s*1\b|\b(?:promotion\.py["']?\s+(?:approve|apply|reject)|auto_apply\.py["']?\s+(?:run|rollback))\b|\b(?:vault_lock|memory_consolidate|wiki_reconcile|raw_intake|compile_drawers|memory_activity)\.py["']?[^;\n]*\s--apply(?:=|\b)|\bmemory\.js["']?\s+(?:setup|op)\b[^;\n]*(?:--apply\b|--update-tools\b)/;
+  /\bMEMORY_OPERATOR_APPROVED\s*=\s*["']?1["']?(?=$|[\s;|&])|(?:\bpromotion\.py["']?|\bmemory\.js["']?\s+op\s+promotion)(?:\s+[^;\n|&]*)?\s+(?:approve|apply|reject)\b|(?:\bauto_apply\.py["']?|\bmemory\.js["']?\s+(?:auto-apply|op\s+auto_apply))(?:\s+[^;\n|&]*)?\s+(?:run|rollback)\b|(?:\bdecision_review_board\.py["']?|\bmemory\.js["']?\s+op\s+decision_review_board)\b[^;\n|&]*\s--mark(?:=|\b)|(?:\bgraph_review\.py["']?|\bmemory\.js["']?\s+op\s+graph_review)\b[^;\n|&]*\smark\b|\b(?:vault_lock|memory_consolidate|wiki_reconcile|raw_intake|compile_drawers|memory_activity|multimodal_ingest|raw_inbox_import|retrieval_eval)\.py["']?[^;\n|&]*\s--apply(?:=|\b)|\bmemory\.js["']?\s+(?:setup|op|intake)\b[^;\n|&]*(?:--apply(?:=|\b)|--update-tools\b)/;
+
+const AGENT_SCOPED_TOOLS_RE =
+  /\b(?:memory\.js|(?:wiki_promote|promotion|auto_apply|memory_recall|memory_activity|vault_lock|decision_review_board|retrieval_eval|memory_consolidate|bridge_health|compile_drawers|graph_review|memory_gates|operator_readiness|session_registry|lesson_lint|lesson_review_board)\.py)\b/;
 
 function stripSafeQuotes(cmd) {
   return String(cmd || "")
@@ -123,9 +133,28 @@ function hasShellControl(cmd) {
   return /[;|&<>`\n]|\$\(/.test(unquoted);
 }
 
-function hasAgentImpersonation(command, S) {
-  if (/\bOBSIDIAN_(?:AGENT_ID|PRIVATE_ROOT|SHARED_ROOT)\s*=/.test(command)) return true;
-  if (/\b(?:memory\.js|wiki_promote\.py|promotion\.py|auto_apply\.py|memory_recall\.py|memory_activity\.py|vault_lock\.py)\b/.test(command)) {
+function hasInlineInterpreter(cmd) {
+  return /\b(?:python\d*(?:\.\d+)?|node|bun|deno|ruby|perl|php|sh|bash|zsh|dash|ksh|powershell|pwsh)\b[^;\n|&]*(?:\s-(?:[A-Za-z]*[ce]|Command)\b|\s<<)|\|\s*(?:python\d*(?:\.\d+)?|node|bun|deno|ruby|perl|php|sh|bash|zsh|dash|ksh|powershell|pwsh)\b/i.test(
+    String(cmd || "")
+  );
+}
+
+function cliMatchesConfigured(cliTok, baseCwd, S) {
+  if (!cliTok || (!cliTok.includes("/") && !cliTok.includes("\\"))) return true;
+  const resolved = path.resolve(baseCwd || process.cwd(), expandHome(cliTok));
+  const configured = path.resolve(expandHome(S.cli));
+  return realish(resolved) === realish(configured) || resolved === configured;
+}
+
+function hasAgentImpersonation(command, S, baseCwd) {
+  if (/\b(?:OBSIDIAN_(?:AGENT_ID|PRIVATE_ROOT|SHARED_ROOT|MEMORY_CONFIG|AUTO_APPLY|RUNTIME|VAULT_PATH)|CLAUDE_PLUGIN_OPTION_(?:AGENT_ID|VAULT_PATH))\s*=/.test(command)) {
+    return true;
+  }
+  for (const m of command.matchAll(/(?:"([^"\n]*(?:[\\/])memory\.js)"|'([^'\n]*(?:[\\/])memory\.js)'|([^\s'"`;|&]*(?:[\\/])memory\.js))(?=$|[\s;|&])/g)) {
+    const cliTok = m[1] || m[2] || m[3] || "";
+    if (!cliMatchesConfigured(cliTok, baseCwd, S)) return true;
+  }
+  if (AGENT_SCOPED_TOOLS_RE.test(command)) {
     for (const m of command.matchAll(/--agent(?:-id)?(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s'"`;|&]+))/g)) {
       const id = (m[1] || m[2] || m[3] || "").trim();
       if (id && id !== S.agentId) return true;
@@ -133,6 +162,22 @@ function hasAgentImpersonation(command, S) {
     if (/--private-root(?:=|\s+)/.test(command)) return true;
   }
   return false;
+}
+
+function isSafeMemoryCli(command, baseCwd, S) {
+  let rest = String(command || "").trim();
+  const cdMatch = rest.match(/^cd\s+(?:"[^"\n]+"|'[^'\n]+'|[^\s;&|]+)\s*&&\s*([\s\S]+)$/);
+  if (cdMatch) rest = cdMatch[1].trim();
+  if (hasShellControl(rest)) return false;
+  const m = rest.match(
+    /^(?:node\s+)?(?:"([^"\n]*memory\.js)"|'([^'\n]*memory\.js)'|([^\s'"`;|&]*memory\.js))\s+(status|search|done|focus|decision|correction|backlog|drafts|init|context|setup|lint|intake|record|graph|retrieve|recall|gates|auto-apply|op|promote)\b([\s\S]*)$/
+  );
+  if (!m) return false;
+  const cliTok = m[1] || m[2] || m[3] || "";
+  if (!cliMatchesConfigured(cliTok, baseCwd, S)) return false;
+  const tail = m[5] || "";
+  if (/--(?:apply|update-tools)\b/.test(tail)) return false;
+  return true;
 }
 
 function checkCandidatePath(rawPath, baseCwd, S) {
@@ -174,7 +219,8 @@ function bashCandidates(command, bases) {
 function decideBash(input, S) {
   const command = String((input.tool_input || {}).command || "");
   if (!command) return null;
-  if (hasAgentImpersonation(command, S)) {
+  const cwd = input.cwd || process.cwd();
+  if (hasAgentImpersonation(command, S, cwd)) {
     return "[Bash] Overriding OBSIDIAN_AGENT_ID / private root or acting as another agent requires explicit user confirmation.";
   }
   if (PROMOTE_STATE_APPLY_RE.test(command)) {
@@ -184,15 +230,11 @@ function decideBash(input, S) {
   if (APPROVAL_OR_AUTO_APPLY_RE.test(command)) {
     return "[Bash] Approval-gated canonical apply, auto-apply, or shared tool update requires explicit user confirmation.";
   }
-  if (!WRITE_PATTERN.test(command)) return null;
-  if (
-    !hasShellControl(command) &&
-    /^\s*(?:node\s+)?["']?[^\s"']*memory\.js["']?\s+(done|focus|decision|correction|backlog|search|status|setup|promote)\b/.test(command) &&
-    !/--(?:apply|update-tools)\b/.test(command)
-  ) {
+  const inspectCmd = hasInlineInterpreter(command) ? command : stripSafeQuotes(command);
+  if (!WRITE_PATTERN.test(inspectCmd)) return null;
+  if (isSafeMemoryCli(command, cwd, S)) {
     return null;
   }
-  const cwd = input.cwd || process.cwd();
   const bases = [cwd, ...[...command.matchAll(/\bcd\s+("[^"]+"|'[^']+'|[^\s;&|]+)/g)].map((m) => path.resolve(cwd, expandHome(m[1].replace(/^["']|["']$/g, ""))))];
   for (const target of bashCandidates(command, bases)) {
     const reason = pathReason(target, S);

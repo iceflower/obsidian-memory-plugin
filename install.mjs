@@ -232,6 +232,31 @@ function writeConfig(file, wanted, explicitKeys = new Set()) {
   return { config: next, changed }
 }
 
+function stripTomlComment(line) {
+  let quote = "";
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote === '"') {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') quote = "";
+    } else if (quote === "'") {
+      if (ch === "'") quote = "";
+    } else {
+      if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "#") return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
 // Add the vault to [sandbox_workspace_write].writable_roots in Codex config.toml (minimal TOML edit).
 function codexWritableVault(vault) {
   const file = path.join(CODEX_DIR, "config.toml")
@@ -239,7 +264,6 @@ function codexWritableVault(vault) {
   try {
     toml = fs.readFileSync(file, "utf8")
   } catch {}
-  if (toml.includes(JSON.stringify(vault))) return "vault already in writable_roots"
   const lines = toml.split(/\r?\n/)
   const secStart = lines.findIndex((ln) => /^\s*\[sandbox_workspace_write\]\s*(?:#.*)?$/.test(ln))
   let next
@@ -249,18 +273,41 @@ function codexWritableVault(vault) {
     let secEnd = lines.length
     let bracketDepth = 0
     for (let i = secStart + 1; i < lines.length; i += 1) {
-      const stripped = lines[i].replace(/#.*$/, "")
-      if (bracketDepth === 0 && /^\s*\[/.test(lines[i])) {
+      const stripped = stripTomlComment(lines[i])
+      if (bracketDepth === 0 && /^\s*\[/.test(stripped)) {
         secEnd = i
         break
       }
+      let inQuote = ""
+      let esc = false
       for (const ch of stripped) {
-        if (ch === "[") bracketDepth += 1
+        if (inQuote === '"') {
+          if (esc) esc = false
+          else if (ch === "\\") esc = true
+          else if (ch === '"') inQuote = ""
+          continue
+        }
+        if (inQuote === "'") {
+          if (ch === "'") inQuote = ""
+          continue
+        }
+        if (ch === '"' || ch === "'") inQuote = ch
+        else if (ch === "[") bracketDepth += 1
         else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1
       }
     }
     const sectionLines = lines.slice(secStart, secEnd)
-    if (sectionLines.some((ln) => /^\s*writable_roots\s*=/.test(ln))) {
+    const sectionClean = sectionLines.map((ln) => stripTomlComment(ln)).join("\n")
+    const rootsMatch = sectionClean.match(/(?:^|\n)\s*writable_roots\s*=\s*(\[[\s\S]*?\])/)
+    if (rootsMatch) {
+      const arrayBody = rootsMatch[1]
+      const sqVault = `'${String(vault).replace(/'/g, "")}'`
+      if (arrayBody.includes(JSON.stringify(vault)) || (!String(vault).includes("'") && arrayBody.includes(sqVault))) {
+        return "vault already in writable_roots"
+      }
+      return `writable_roots already set in ${file} — add ${JSON.stringify(vault)} to it by hand`
+    }
+    if (sectionLines.some((ln) => /^\s*writable_roots\s*=/.test(stripTomlComment(ln)))) {
       return `writable_roots already set in ${file} — add ${JSON.stringify(vault)} to it by hand`
     }
     const before = [...lines.slice(0, secStart), ...sectionLines]
@@ -272,7 +319,7 @@ function codexWritableVault(vault) {
     if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-obsidian-memory-${stamp}`)
     fs.writeFileSync(file, next, "utf8")
   }
-  return `added ${vault} to writable_roots in ${file}`
+  return `${DRY ? "would add" : "added"} ${vault} to writable_roots in ${file}`
 }
 
 // ---------------------------------------------------------------------------
@@ -311,7 +358,7 @@ async function main() {
   const vault = await ask("Vault path", defaults.vault)
   const language = await ask("Language for vault entries", defaults.language)
   const rawDevice = await ask("Device id (short, e.g. macbook, work-laptop)", defaults.device)
-  const device = rawDevice.toLowerCase().replace(/[^a-z0-9-]+/g, "-")
+  const device = rawDevice.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "device"
   const explicitCommon = new Set()
   if (flags.vault || vault !== defaults.vault) explicitCommon.add("vaultPath")
   if (flags.language || language !== defaults.language) explicitCommon.add("language")
@@ -334,7 +381,7 @@ async function main() {
     const create = flags["create-vault"] || (rl && /^y/i.test(await ask(`Vault ${vaultAbs} does not exist. Create it? (y/n)`, "y")))
     if (create) {
       if (!DRY) fs.mkdirSync(vaultAbs, { recursive: true })
-      log(`created vault folder ${vaultAbs}`)
+      log(`${DRY ? "would create" : "created"} vault folder ${vaultAbs}`)
     } else log(`! vault ${vaultAbs} does not exist yet — create it (or open it in Obsidian) before using the plugin`)
   }
   rl?.close()
@@ -352,7 +399,7 @@ async function main() {
     const { config, changed } = writeConfig(CLAUDE_CONFIG, { ...common, agentId: claudeAgent }, explicitFor("claude-agent-id"))
     log(`✓ Claude Code plugin → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}`)
     log(`  config ${CLAUDE_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
-    installed.push({ tool: "claude", agentId: config.agentId || claudeAgent, configFile: CLAUDE_CONFIG })
+    installed.push({ tool: "claude", agentId: config.agentId || claudeAgent, configFile: CLAUDE_CONFIG, cfg: config })
   }
 
   if (want.includes("opencode")) {
@@ -371,7 +418,7 @@ async function main() {
     const { config, changed } = writeConfig(OPENCODE_CONFIG, { ...common, agentId: opencodeAgent }, explicitFor("opencode-agent-id"))
     log(`✓ OpenCode plugin → ${pluginFile} (+ commands/obsidian-memory:*.md, obsidian-memory/assets, obsidian-memory/references)${b1 ? `\n    previous install backed up under ${backups}` : ""}`)
     log(`  config ${OPENCODE_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
-    installed.push({ tool: "opencode", agentId: config.agentId || opencodeAgent, configFile: OPENCODE_CONFIG })
+    installed.push({ tool: "opencode", agentId: config.agentId || opencodeAgent, configFile: OPENCODE_CONFIG, cfg: config })
 
     // OpenCode also scans ~/.claude/skills; the Claude plugin's skills would write under the Claude agent id.
     const claudeSkills = path.join(CLAUDE_DIR, "skills", "obsidian-memory")
@@ -399,7 +446,7 @@ async function main() {
     const { config, changed } = writeConfig(ANTIGRAVITY_CONFIG, { ...common, agentId: antigravityAgent }, explicitFor("antigravity-agent-id"))
     log(`✓ Antigravity plugin → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}${isNew ? "\n    new plugin directory: restart Antigravity to load it" : ""}`)
     log(`  config ${ANTIGRAVITY_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
-    installed.push({ tool: "antigravity", agentId: config.agentId || antigravityAgent, configFile: ANTIGRAVITY_CONFIG })
+    installed.push({ tool: "antigravity", agentId: config.agentId || antigravityAgent, configFile: ANTIGRAVITY_CONFIG, cfg: config })
   }
 
   if (want.includes("codex")) {
@@ -443,7 +490,7 @@ async function main() {
     log(`  marketplace ${CODEX_MARKETPLACE} (${market.name}); codex plugin add: ${installMsg}`)
     log(`  config ${CODEX_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
     if (flags["codex-writable-vault"]) log(`  sandbox: ${codexWritableVault(vaultAbs)}`)
-    installed.push({ tool: "codex", agentId: config.agentId || codexAgent, configFile: CODEX_CONFIG })
+    installed.push({ tool: "codex", agentId: config.agentId || codexAgent, configFile: CODEX_CONFIG, cfg: config })
   }
 
   if (want.includes("hermes")) {
@@ -473,7 +520,7 @@ async function main() {
     log(`✓ Hermes Agent plugin → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}`)
     log(`  hermes plugins enable: ${enableMsg}`)
     log(`  config ${HERMES_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
-    installed.push({ tool: "hermes", agentId: config.agentId || hermesAgent, configFile: HERMES_CONFIG })
+    installed.push({ tool: "hermes", agentId: config.agentId || hermesAgent, configFile: HERMES_CONFIG, cfg: config })
   }
 
   if (want.includes("omo")) {
@@ -490,23 +537,26 @@ async function main() {
     const { config, changed } = writeConfig(OMO_CONFIG, { ...common, agentId: omoAgent }, explicitFor("omo-agent-id"))
     log(`✓ OMO extension → ${dest}${b ? `\n    previous install backed up to ${b}` : ""}`)
     log(`  config ${OMO_CONFIG}: ${changed.length ? changed.join(", ") : "unchanged"}`)
-    installed.push({ tool: "omo", agentId: config.agentId || omoAgent, configFile: OMO_CONFIG })
+    installed.push({ tool: "omo", agentId: config.agentId || omoAgent, configFile: OMO_CONFIG, cfg: config })
   }
 
   // vault structure + shared tools (one setup per vault is enough; each agent registers itself)
-  if (fs.existsSync(vaultAbs)) {
+  if (fs.existsSync(vaultAbs) || (DRY && flags["create-vault"])) {
     const todayIso = lib.today()
     for (const it of installed) {
-      const toolCfg = readJson(it.configFile) || {}
+      const toolCfg = it.cfg || readJson(it.configFile) || {}
       const privRel = toolCfg.privateRoot || `12-${it.agentId}`
       const sharedRel = toolCfg.sharedRoot || "12-shared"
+      const baseSettings = lib.loadSettings()
       const S = {
-        ...lib.loadSettings(),
+        ...baseSettings,
+        configFile: it.configFile,
         vaultPath: vaultAbs,
         vaultExists: true,
         agentId: it.agentId,
-        deviceId: device,
-        language,
+        deviceId: toolCfg.deviceId || device,
+        language: toolCfg.language || language,
+        python: toolCfg.python || baseSettings.python,
         privateName: privRel,
         sharedName: sharedRel,
         privateRoot: path.join(vaultAbs, privRel),
@@ -536,6 +586,7 @@ async function main() {
       }
     }
     if (!flags["setup-vault"]) log("\n(dry-run only — re-run with --setup-vault to write, or run setup from inside the tool)")
+    else if (DRY) log("\n(dry-run — no vault changes written)")
   }
 
   log("\nNext:")

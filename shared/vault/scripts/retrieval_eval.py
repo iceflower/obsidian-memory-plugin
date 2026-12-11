@@ -15,7 +15,17 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable
 
-from _operator_utils import FRONTMATTER_RE, approval_packet, markdown_table, read_text, rel, resolve_private_root, strip_frontmatter, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    approval_packet,
+    markdown_table,
+    read_text,
+    rel,
+    resolve_private_root,
+    runtime_file_lock,
+    strip_frontmatter,
+    vault_root,
+)
 
 try:
     import fcntl
@@ -36,11 +46,8 @@ def _resolve_agent_context(
     eff_agent = (agent or "").strip() or os.environ.get("OBSIDIAN_AGENT_ID", "").strip() or "codex"
     base_root = root.expanduser().resolve() if root is not None else vault_root()
     priv_arg = str(private_root).strip() if private_root is not None and str(private_root).strip() else None
-    try:
-        resolved = resolve_private_root(base_root, eff_agent, private_root=priv_arg)
-        priv_rel = Path(rel(resolved, base_root))
-    except ValueError:
-        priv_rel = Path(f"12-{eff_agent}")
+    resolved = resolve_private_root(base_root, eff_agent, private_root=priv_arg)
+    priv_rel = Path(resolved.relative_to(base_root))
     return eff_agent, priv_rel
 
 
@@ -141,14 +148,14 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
     return out
 
 
-def _is_safe_vault_file(path: Path, root_resolved: Path) -> bool:
+def _is_safe_vault_file(path: Path, anchor_resolved: Path) -> bool:
     if path.is_symlink():
         return False
     try:
         resolved = path.resolve()
     except OSError:
         return False
-    return resolved == root_resolved or root_resolved in resolved.parents
+    return resolved == anchor_resolved or anchor_resolved in resolved.parents
 
 
 def _eligible_file(path: Path, root: Path, priv_rel: Path, text: str) -> bool:
@@ -187,16 +194,19 @@ def _filter_candidate_text(relative: str, text: str) -> str:
 def candidate_files(root: Path, *, agent: str | None = None, private_root: str | Path | None = None) -> list[Path]:
     _, priv_rel = _resolve_agent_context(root, agent=agent, private_root=private_root)
     root_resolved = root.expanduser().resolve()
+    priv_resolved = (root_resolved / priv_rel).resolve()
+    priv_prefix = priv_rel.as_posix().rstrip("/")
     files: list[Path] = []
     for item in _search_roots(priv_rel):
         path = root / item
         if path.is_symlink():
             continue
-        if path.is_file() and _is_safe_vault_file(path, root_resolved):
+        anchor = priv_resolved if (item == priv_prefix or item.startswith(f"{priv_prefix}/")) else root_resolved
+        if path.is_file() and _is_safe_vault_file(path, anchor):
             files.append(path)
-        elif path.is_dir() and _is_safe_vault_file(path, root_resolved):
+        elif path.is_dir() and _is_safe_vault_file(path, anchor):
             for md in sorted(path.rglob("*.md")):
-                if md.is_file() and _is_safe_vault_file(md, root_resolved):
+                if md.is_file() and _is_safe_vault_file(md, anchor):
                     files.append(md)
     return sorted(set(files))
 
@@ -312,19 +322,41 @@ def event_id(prefix: str, payload: dict[str, object]) -> str:
     return f"{prefix}-{digest}"
 
 
-def _validate_write_target(target: Path, root: Path | None = None) -> Path:
+def _validate_write_target(
+    target: Path,
+    root: Path | None = None,
+    allowed_roots: Iterable[Path] | None = None,
+) -> Path:
     if target.is_symlink():
         raise ValueError(f"refusing symlink output target: {target}")
-    if root is not None:
-        root_resolved = root.expanduser().resolve()
-        cursor = root_resolved
-        resolved = target.resolve()
-        if resolved != root_resolved and root_resolved not in resolved.parents:
-            raise ValueError(f"output path escapes vault: {target}")
-        for part in resolved.relative_to(root_resolved).parts:
+    anchors: list[Path] = []
+    if allowed_roots is not None:
+        anchors = [a.expanduser().resolve() for a in allowed_roots]
+    elif root is not None:
+        anchors = [root.expanduser().resolve()]
+    parent_res = target.parent.resolve()
+    resolved = target.resolve() if target.exists() else (parent_res / target.name)
+    if anchors:
+        matched = next((anchor for anchor in anchors if resolved == anchor or anchor in resolved.parents), None)
+        if matched is None:
+            raise ValueError(f"output path is outside permitted directories: {target}")
+        cursor = matched
+        for part in resolved.relative_to(matched).parts:
             cursor = cursor / part
             if cursor.is_symlink():
                 raise ValueError(f"output path contains a symlink: {target}")
+    if root is not None:
+        root_resolved = root.expanduser().resolve()
+        try:
+            rel_parts = target.relative_to(root_resolved).parts
+        except ValueError:
+            rel_parts = ()
+        if rel_parts:
+            cursor = root_resolved
+            for part in rel_parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ValueError(f"output path contains a symlink: {target}")
     return target
 
 
@@ -355,19 +387,11 @@ def append_event(root: Path, relative_log: Path, payload: dict[str, object], app
         return 1
     _validate_write_target(target, root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = target.with_suffix(".lock")
-    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        if fcntl is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with runtime_file_lock(root, target):
         existing = target.read_text(encoding="utf-8", errors="ignore") if target.exists() else ""
         if existing and not existing.endswith("\n"):
             existing += "\n"
         _atomic_write_text(target, existing + json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
-    finally:
-        if fcntl is not None:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        os.close(lock_fd)
     print(json.dumps(event, ensure_ascii=False, indent=2))
     print(f"\nappended: {target}")
     return 0
@@ -439,7 +463,14 @@ def read_queries(path: Path) -> list[str]:
     return queries
 
 
-def write_jsonl(path: Path, rows: Iterable[dict[str, object]], apply: bool, *, root: Path | None = None) -> int:
+def write_jsonl(
+    path: Path,
+    rows: Iterable[dict[str, object]],
+    apply: bool,
+    *,
+    root: Path | None = None,
+    allowed_roots: Iterable[Path] | None = None,
+) -> int:
     rows_list = list(rows)
     if not apply:
         for row in rows_list:
@@ -449,7 +480,7 @@ def write_jsonl(path: Path, rows: Iterable[dict[str, object]], apply: bool, *, r
     if not approval_present():
         print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", file=sys.stderr)
         return 1
-    _validate_write_target(path, root)
+    _validate_write_target(path, root, allowed_roots=allowed_roots)
     payload = "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows_list)
     _atomic_write_text(path, payload)
     print(f"wrote: {path}")
@@ -628,9 +659,10 @@ def main() -> None:
     skip.add_argument("--apply", action="store_true")
     args = ap.parse_args()
     root = Path(args.vault).expanduser().resolve()
-    _, priv_rel = _resolve_agent_context(root, agent=args.agent, private_root=args.private_root)
-    eval_dir = priv_rel / "retrieval-eval"
     try:
+        _, priv_rel = _resolve_agent_context(root, agent=args.agent, private_root=args.private_root)
+        eval_dir = priv_rel / "retrieval-eval"
+        allowed_outputs = [(root / priv_rel).resolve(), (root / "output" / "memory-operator").resolve()]
         if args.mode == "query":
             candidates = query(root, args.query, args.limit, agent=args.agent, private_root=args.private_root)
             if args.json:
@@ -649,20 +681,22 @@ def main() -> None:
             return
         if args.mode == "export-baseline":
             rows = baseline_rows(root, read_queries(Path(args.queries_file)), args.limit, agent=args.agent, private_root=args.private_root)
-            out_rel = Path(args.output) if args.output else (eval_dir / "baselines" / "baseline.jsonl")
+            out_rel = Path(args.output).expanduser() if args.output else (eval_dir / "baselines" / "baseline.jsonl")
             out_path = out_rel if out_rel.is_absolute() else (root / out_rel)
-            raise SystemExit(write_jsonl(out_path, rows, args.apply, root=root if out_path.is_relative_to(root) else None))
+            _validate_write_target(out_path, root, allowed_roots=allowed_outputs)
+            raise SystemExit(write_jsonl(out_path, rows, args.apply, root=root, allowed_roots=allowed_outputs))
         if args.mode == "replay":
             if args.apply and not approval_present():
                 print("ERROR: apply mode requires MEMORY_OPERATOR_APPROVED=1", file=sys.stderr)
                 raise SystemExit(1)
             against = Path(args.against)
             baseline_path = against if against.is_absolute() else (root / against)
-            report = replay_rows(root, load_baseline(baseline_path), agent=args.agent, private_root=args.private_root)
-            out_rel = Path(args.output) if args.output else (eval_dir / "replay-reports" / "replay-report.json")
+            out_rel = Path(args.output).expanduser() if args.output else (eval_dir / "replay-reports" / "replay-report.json")
             target = out_rel if out_rel.is_absolute() else (root / out_rel)
+            _validate_write_target(target, root, allowed_roots=allowed_outputs)
+            report = replay_rows(root, load_baseline(baseline_path), agent=args.agent, private_root=args.private_root)
             if args.apply:
-                _validate_write_target(target, root if target.is_relative_to(root) else None)
+                _validate_write_target(target, root, allowed_roots=allowed_outputs)
                 _atomic_write_text(target, json.dumps(report, ensure_ascii=False, indent=2) + "\n")
             if args.json or not args.apply:
                 print(json.dumps(report, ensure_ascii=False, indent=2))

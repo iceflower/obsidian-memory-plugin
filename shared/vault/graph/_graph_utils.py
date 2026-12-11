@@ -2,9 +2,40 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from itertools import combinations
 from typing import Iterable
+
+
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_QUOTE_PREFIX_RE = re.compile(r"^\s*(?:>\s*)*")
+_FENCE_OPEN_RE = re.compile(r"^(`{3,}|~{3,})(.*)$")
+
+
+def strip_code(text: str) -> str:
+    """Strip CommonMark fenced code blocks and inline code spans line-by-line."""
+    kept: list[str] = []
+    fence = ""
+    fence_len = 0
+    for line in text.splitlines():
+        stripped = _QUOTE_PREFIX_RE.sub("", line).lstrip()
+        fm = _FENCE_OPEN_RE.match(stripped)
+        if fm:
+            marker, info = fm.group(1), fm.group(2)
+            if not fence:
+                if marker[0] == "`" and "`" in info:
+                    pass
+                else:
+                    fence, fence_len = marker[0], len(marker)
+                    continue
+            elif marker[0] == fence and len(marker) >= fence_len and info.strip() == "":
+                fence, fence_len = "", 0
+                continue
+        if fence:
+            continue
+        kept.append(_INLINE_CODE_RE.sub(" ", line))
+    return "\n".join(kept)
 
 
 class NodeView:
