@@ -28,7 +28,7 @@ OUT_DIR = Path(os.environ.get("GRAPHIFY_OUT", GRAPH_DIR / "graphify-out")).resol
 GRAPH = Path(os.environ.get("GRAPHIFY_GRAPH", OUT_DIR / "graph.json")).resolve()
 OUT = OUT_DIR / "retrieval_candidates.jsonl"
 
-FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*", re.DOTALL)
+FRONTMATTER_RE = re.compile(r"\A---[ \t]*\r?\n(|.*?\r?\n)---(?=[ \t]*(?:\r?\n|\Z))", re.DOTALL)
 CODE_FENCE_RE = re.compile(r"^(```|~~~).*?^\1", re.MULTILINE | re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$", re.MULTILINE)
@@ -54,7 +54,7 @@ def tokenize(text: str) -> set[str]:
             out.add(t)
         elif len(t) == 2 and not t.isascii():
             out.add(t)
-        elif len(t) == 2 and t.isascii() and t not in STOPWORDS_2 and not t.isdigit():
+        elif len(t) == 2 and t.isascii() and t not in STOPWORDS_2:
             out.add(t)
     return out
 
@@ -236,12 +236,16 @@ def retrieve_candidates(data: dict, query: str, *, vault_root: Path | None = Non
             if src and tgt:
                 superseded_by_map[tgt].add(src)
 
+    def _non_empty_meta(val: object) -> bool:
+        s = str(val or "").strip()
+        return bool(s) and s.lower() not in {"[]", "null", "none", "~"}
+
     superseded_flags: dict[str, bool] = {}
     for nid, node in valid_nodes.items():
         superseded_flags[nid] = (
             bool(superseded_by_map.get(nid))
-            or bool(str(node.get("superseded_by", "")).strip())
-            or bool(str(node.get("valid_to", "")).strip())
+            or _non_empty_meta(node.get("superseded_by"))
+            or _non_empty_meta(node.get("valid_to"))
         )
 
     adj_best: dict[str, dict[str, tuple[float, str]]] = defaultdict(dict)
@@ -411,13 +415,26 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     query = " ".join(args.query).strip() or os.environ.get("GRAPHIFY_QUERY", "").strip()
-    data = json.loads(GRAPH.read_text(encoding="utf-8"))
+    graph_path = GRAPH
+    out_path = OUT
+    if args.vault and "GRAPHIFY_GRAPH" not in os.environ and "GRAPHIFY_OUT" not in os.environ:
+        vault_out = Path(args.vault).expanduser().resolve() / "12-shared" / "graph" / "graphify-out"
+        graph_path = vault_out / "graph.json"
+        out_path = vault_out / "retrieval_candidates.jsonl"
+    if not graph_path.is_file():
+        msg = f"graph.json not found at {graph_path}; run extract_vault.py first"
+        if args.json:
+            print(json.dumps({"error": msg, "query": query, "total": 0, "candidates": []}, ensure_ascii=False, indent=2))
+        else:
+            print(f"hybrid_retrieval: {msg}", file=sys.stderr)
+        return 2
+    data = json.loads(graph_path.read_text(encoding="utf-8"))
     vault_root = _resolve_vault(data, args.vault)
     candidates = retrieve_candidates(data, query, vault_root=vault_root)
 
-    OUT.parent.mkdir(parents=True, exist_ok=True)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     top_jsonl = candidates[:100]
-    OUT.write_text(
+    out_path.write_text(
         "\n".join(json.dumps(c, ensure_ascii=False) for c in top_jsonl) + ("\n" if top_jsonl else ""),
         encoding="utf-8",
     )
@@ -426,7 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({"query": query, "total": len(candidates), "candidates": shown}, ensure_ascii=False, indent=2))
     else:
-        print(f"wrote {OUT} ({len(top_jsonl)} candidates)")
+        print(f"wrote {out_path} ({len(top_jsonl)} candidates)")
         for c in shown:
             tags = f"[{c.get('node_type') or 'page'}]" + (" [superseded]" if c.get("superseded") else "")
             reasons: list[str] = []

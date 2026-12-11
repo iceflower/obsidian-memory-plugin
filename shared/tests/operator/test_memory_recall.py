@@ -245,6 +245,18 @@ def test_private_root_symlink_cannot_alias_another_agents_root() -> None:
         assert recall.recall(vault_root=vault, query="needle", agent_id="agent") == []
 
 
+def test_locked_drawers_excluded_and_custom_private_root_respected() -> None:
+    recall = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "vault"
+        write(vault / "wiki/drawers/drawer-2026-12-11-secret.md", "---\ntype: drawer\nstatus: locked\nagent_id: other\n---\nneedle drawer\n")
+        write(vault / "wiki/concepts/stale-page.md", "---\ntype: concept\nstatus: stale\n---\nneedle stale\n")
+        write(vault / "12-shared/memory_routing.json", json.dumps({"agents": {"agent": {"vault_private_root": "12-custom/agent"}}}))
+        write(vault / "12-custom/agent/memory_active.md", "---\nstatus: active\n---\nneedle routed\n")
+        results = recall.recall(vault_root=vault, query="needle", agent_id="agent")
+        assert [item["path"] for item in results] == ["12-custom/agent/memory_active.md"]
+
+
 if __name__ == "__main__":
     test_recall_returns_lexical_memory_active_hit_with_explainable_fields()
     test_recall_searches_only_owned_and_approved_default_surfaces()
@@ -254,4 +266,5 @@ if __name__ == "__main__":
     test_cli_reports_invalid_query_and_limit_without_traceback()
     test_private_symlink_cannot_recall_another_agents_memory()
     test_private_root_symlink_cannot_alias_another_agents_root()
+    test_locked_drawers_excluded_and_custom_private_root_respected()
     print("memory_recall tests passed")

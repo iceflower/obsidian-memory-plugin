@@ -148,8 +148,9 @@ function recallSkip(privateName, sharedName) {
     "wiki/index.md",
     "wiki/log.md",
     "wiki/AGENTS.md",
+    "wiki/CLAUDE.md",
   ]);
-  return (p) => exact.has(p) || p.startsWith(`${privateName}/lessons/`);
+  return (p) => exact.has(p) || p.startsWith(`${privateName}/lessons/`) || p.startsWith("wiki/drawers/");
 }
 
 // Opt-in (config `autoApply.recall.enabled: true`): inject memory_recall.py candidates for the

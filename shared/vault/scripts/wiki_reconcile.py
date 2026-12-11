@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 import promotion
 import wiki_review
+from _operator_utils import FRONTMATTER_RE
 
 
 ALLOWED_TARGETS = {"entities", "concepts", "synthesis", "wings"}
@@ -36,17 +37,27 @@ def _target(vault_root: Path, relative: str) -> Path:
 
 
 def _bump_updated(text: str, today: str) -> str:
-    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
-        return re.sub(r"^updated:\s*.*$", f"updated: {today}", text, count=1, flags=re.MULTILINE)
-    if not text.startswith("---\n"):
+    match = FRONTMATTER_RE.match(text)
+    if not match:
         raise promotion.ProposalError("target frontmatter is missing")
-    return text.replace("---\n", f"---\nupdated: {today}\n", 1)
+    block = match.group(1)
+    nl = "\r\n" if "\r\n" in block or text.startswith("---\r\n") else "\n"
+    if re.search(r"(?m)^updated:[ \t]*.*$", block):
+        updated_block = re.sub(r"(?m)^updated:[ \t]*.*$", f"updated: {today}", block, count=1)
+    else:
+        stripped = block.rstrip("\r\n")
+        updated_block = (f"{stripped}{nl}" if stripped else "") + f"updated: {today}{nl}"
+    return text[: match.start(1)] + updated_block + text[match.end(1) :]
 
 
 def _update_index(text: str, stem: str, today: str) -> str:
-    if re.search(r"^updated:\s*.*$", text, re.MULTILINE):
-        text = re.sub(r"^updated:\s*.*$", f'updated: "{today}T00:00"', text, count=1, flags=re.MULTILINE)
-    pattern = re.compile(rf"^(\| \[\[{re.escape(stem)}\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
+    fm_match = FRONTMATTER_RE.match(text)
+    if fm_match:
+        block = fm_match.group(1)
+        if re.search(r"(?m)^updated:[ \t]*.*$", block):
+            updated_block = re.sub(r"(?m)^updated:[ \t]*.*$", f'updated: "{today}T00:00"', block, count=1)
+            text = text[: fm_match.start(1)] + updated_block + text[fm_match.end(1) :]
+    pattern = re.compile(rf"^(\| \[\[{re.escape(stem)}(?:\\?\|[^\]]*)?\]\].*\| )\d{{4}}-\d{{2}}-\d{{2}} \|$", re.MULTILINE)
     updated, count = pattern.subn(rf"\g<1>{today} |", text, count=1)
     if count != 1:
         raise promotion.ProposalError(f"index row not found for [[{stem}]]")
@@ -136,7 +147,7 @@ def build_proposal(
 
 
 def _parse_evidence(value: str) -> tuple[str, int, str]:
-    match = re.match(r"^(.*):(\d+):(.*)$", value)
+    match = re.match(r"^([^:]+):(\d+):(.*)$", value)
     if not match or not match.group(1) or not match.group(3):
         raise ValueError("evidence must be <vault-relative-path>:<line>:<verbatim quote>")
     return match.group(1), int(match.group(2)), match.group(3)

@@ -18,6 +18,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 import vault_lock
+from _operator_utils import CANONICAL_TOP_DIRS, load_json, resolve_private_root
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 
 SCHEMA_VERSION = 1
@@ -149,6 +155,12 @@ def create_proposal(
         raise ProposalError("at least one canonical change is required")
     if not evidence:
         raise ProposalError("at least one source evidence item is required")
+    seen_targets: set[str] = set()
+    for item in changes:
+        norm_target = PurePosixPath(str(item.target_path or "")).as_posix()
+        if norm_target in seen_targets:
+            raise ProposalError(f"duplicate target_path in proposal: {item.target_path}")
+        seen_targets.add(norm_target)
     proposal_id = f"prop_{uuid.uuid4().hex[:16]}"
     created_at = _now()
     if expires_at is None:
@@ -176,11 +188,8 @@ def create_proposal(
     if metadata is not None:
         proposal["metadata"] = metadata
     destination = runtime_root / "proposals" / f"{proposal_id}.json"
-    destination.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(proposal, ensure_ascii=False, indent=2) + "\n"
-    temporary = destination.with_suffix(".tmp")
-    temporary.write_text(payload, encoding="utf-8")
-    os.replace(temporary, destination)
+    _atomic_write(destination, payload.encode("utf-8"), proposal_id)
     destination.chmod(0o444)
     return proposal
 
@@ -203,7 +212,18 @@ def _lifecycle(runtime_root: Path, proposal_id: str) -> list[dict]:
     path = runtime_root / "promotion-records" / f"{proposal_id}.jsonl"
     if not path.exists():
         return []
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    records: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            records.append(item)
+    return records
 
 
 def _append_lifecycle(runtime_root: Path, proposal_id: str, record: dict) -> None:
@@ -242,10 +262,7 @@ def approve_proposal(
     payload = json.dumps(approval, ensure_ascii=False, indent=2) + "\n"
     approval["approval_sha256"] = _sha(payload.encode("utf-8"))
     payload = json.dumps(approval, ensure_ascii=False, indent=2) + "\n"
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(".tmp")
-    temporary.write_text(payload, encoding="utf-8")
-    os.replace(temporary, destination)
+    _atomic_write(destination, payload.encode("utf-8"), f"{proposal_id}.approve")
     destination.chmod(0o444)
     _append_lifecycle(runtime_root, proposal_id, {"status": "approved", "at": _now(), "proposal_sha256": approval["proposal_sha256"], "approval_sha256": approval["approval_sha256"]})
     return approval
@@ -277,6 +294,8 @@ def reject_proposal(
 
 
 def _atomic_write(target: Path, data: bytes, label: str) -> None:
+    if target.is_symlink():
+        raise ProposalError(f"target is a symlink: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{target.name}.{label}.", suffix=".tmp", dir=target.parent)
     temporary = Path(temporary_name)
@@ -289,6 +308,34 @@ def _atomic_write(target: Path, data: bytes, label: str) -> None:
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+    if not text:
+        return None
+    first = text.splitlines()[0].strip()
+    try:
+        return int(first)
+    except ValueError:
+        return None
 
 
 @contextlib.contextmanager
@@ -307,23 +354,48 @@ def ledger_lock(
     lock_dir = runtime / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
     local_lock = lock_dir / f"{vault_lock.lock_slug(lock_name)}.lock"
+    if local_lock.is_symlink():
+        raise ProposalError(f"promotion ledger local lock is a symlink: {local_lock}")
     deadline = time.monotonic() + timeout
     fd: int | None = None
+    used_excl = False
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     while True:
-        try:
-            fd = os.open(local_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise ProposalError(f"promotion ledger local lock timeout: {lock_name}")
-            time.sleep(0.01)
+        if fcntl is not None:
+            fd = os.open(local_lock, open_flags, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                break
+            except OSError:
+                os.close(fd)
+                fd = None
+                if time.monotonic() >= deadline:
+                    raise ProposalError(f"promotion ledger local lock timeout: {lock_name}")
+                time.sleep(0.01)
+        else:
+            try:
+                fd = os.open(local_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                used_excl = True
+                break
+            except FileExistsError:
+                pid = _read_lock_pid(local_lock)
+                if pid is not None and not _pid_alive(pid):
+                    local_lock.unlink(missing_ok=True)
+                    continue
+                if time.monotonic() >= deadline:
+                    raise ProposalError(f"promotion ledger local lock timeout: {lock_name}")
+                time.sleep(0.01)
     safe_agent = re.sub(r"[^A-Za-z0-9._-]+", "-", str(agent_id or "")).strip("-.") or "agent"
     raw_dev = os.environ.get("OBSIDIAN_DEVICE_ID") or "local"
     device_id = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_dev).strip("-.") or "local"
     lease_acquired = False
     try:
         try:
-            vault_lock.acquire(
+            lease = vault_lock.acquire(
                 resolved_vault,
                 lock_name,
                 agent_id=safe_agent,
@@ -332,7 +404,7 @@ def ledger_lock(
                 note=note,
                 apply=True,
             )
-            lease_acquired = True
+            lease_acquired = lease.get("status") == "acquired"
         except vault_lock.LockError as exc:
             raise ProposalError(f"promotion state ledger is locked: {exc}") from exc
         yield
@@ -349,8 +421,14 @@ def ledger_lock(
             except vault_lock.LockError:
                 pass
         if fd is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
             os.close(fd)
-        local_lock.unlink(missing_ok=True)
+        if used_excl:
+            local_lock.unlink(missing_ok=True)
 
 
 def apply_proposal(
@@ -396,17 +474,35 @@ def apply_proposal(
         raise ProposalError("approved lifecycle record does not match the proposal")
 
     has_append = any(change.get("append_text") is not None for change in proposal["changes"])
-    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
-    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
-    allowed_private = {f"12-{proposal['agent_id']}"}
-    if env_priv and (not env_agent or env_agent == proposal["agent_id"]):
-        priv_parts = PurePosixPath(env_priv).parts
-        if priv_parts:
-            allowed_private.add(priv_parts[0])
+    resolved_vault = vault_root.expanduser().resolve()
+    prop_agent = str(proposal["agent_id"])
+    allowed_prefixes = {f"12-{prop_agent}"}
+    try:
+        own_priv_path = resolve_private_root(resolved_vault, prop_agent)
+        own_priv_rel = own_priv_path.relative_to(resolved_vault).as_posix().rstrip("/")
+        if own_priv_rel:
+            allowed_prefixes.add(own_priv_rel)
+    except ValueError as exc:
+        raise ProposalError(str(exc)) from exc
+    other_prefixes: set[str] = set()
+    routing = load_json(resolved_vault / "12-shared/memory_routing.json")
+    agents_map = routing.get("agents") if isinstance(routing, dict) else None
+    if isinstance(agents_map, dict):
+        for other_aid, info in agents_map.items():
+            if other_aid == prop_agent or not isinstance(info, dict):
+                continue
+            raw_other = str(info.get("vault_private_root") or "").strip().strip("/")
+            other_pure = PurePosixPath(raw_other)
+            if raw_other and not other_pure.is_absolute() and ".." not in other_pure.parts and other_pure.parts[0] not in CANONICAL_TOP_DIRS:
+                other_prefixes.add(other_pure.as_posix())
+
+    def _matches_prefix(path_rel: str, prefix: str) -> bool:
+        return path_rel == prefix or path_rel.startswith(f"{prefix}/")
 
     targets = []
+    seen_apply_targets: set[str] = set()
     lock_ctx = (
-        ledger_lock(vault_root, runtime_root, agent_id=proposal["agent_id"], note=f"apply {proposal_id}")
+        ledger_lock(vault_root, runtime_root, agent_id=prop_agent, note=f"apply {proposal_id}")
         if has_append
         else contextlib.nullcontext()
     )
@@ -418,10 +514,16 @@ def apply_proposal(
                 raise ProposalError(f"unsafe canonical target: {relative}")
             parts = pure.parts
             relative = pure.as_posix()
+            if relative in seen_apply_targets:
+                raise ProposalError(f"duplicate target_path in proposal: {relative}")
+            seen_apply_targets.add(relative)
             if parts[0] == "raw-sources":
                 raise ProposalError(f"RAW paths are not canonical apply targets: {relative}")
-            if parts[0].startswith("12-") and parts[0] != "12-shared":
-                if parts[0] not in allowed_private:
+            allowed_own = any(_matches_prefix(relative, prefix) for prefix in allowed_prefixes)
+            if not allowed_own:
+                if (parts[0].startswith("12-") and parts[0] != "12-shared") or any(
+                    _matches_prefix(relative, prefix) for prefix in other_prefixes
+                ):
                     raise ProposalError(f"another agent's private path is forbidden: {relative}")
             target = _relative_file(vault_root, relative)
             current = target.read_bytes() if target.exists() else None
@@ -442,9 +544,11 @@ def apply_proposal(
                 raise ProposalError(f"target changed after proposal creation: {relative}")
             targets.append((target, current, change["new_text"].encode("utf-8")))
 
+        written_targets: list[tuple[Path, bytes | None]] = []
         try:
-            for target, _, write_bytes in targets:
+            for target, current, write_bytes in targets:
                 _atomic_write(target, write_bytes, proposal_id)
+                written_targets.append((target, current))
             record = {
                 "status": "applied",
                 "at": _now(),
@@ -454,7 +558,7 @@ def apply_proposal(
             _append_lifecycle(runtime_root, proposal_id, record)
             return record
         except Exception:
-            for target, current, _ in targets:
+            for target, current in reversed(written_targets):
                 if current is None:
                     target.unlink(missing_ok=True)
                 else:

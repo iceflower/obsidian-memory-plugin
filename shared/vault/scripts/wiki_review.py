@@ -28,7 +28,7 @@ import json
 import re
 import sys
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, markdown_table, read_text, rel, vault_root
 
@@ -71,8 +71,13 @@ def parse_date(value: str) -> dt.date | None:
 
 
 def link_key(target: str) -> str:
-    t = target.split("|", 1)[0].split("#", 1)[0].strip()
-    return Path(t).stem.lower() if t else ""
+    t = re.split(r"\\?\|", target, 1)[0].split("#", 1)[0].strip()
+    if not t:
+        return ""
+    name = PurePosixPath(t).name
+    if name.casefold().endswith(".md"):
+        name = name[:-3]
+    return name.lower()
 
 
 def bullet_sections(text: str) -> list[tuple[str, int]]:

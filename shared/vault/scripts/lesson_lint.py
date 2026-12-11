@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from _operator_utils import approval_packet, markdown_table, rel, vault_root
+from _operator_utils import FRONTMATTER_RE, approval_packet, markdown_table, rel, resolve_private_root, vault_root
 
 try:
     import yaml
@@ -17,7 +18,6 @@ except ModuleNotFoundError:  # pragma: no cover
     yaml = None
 
 
-FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 LESSON_TYPES = {"case", "pattern", "principle"}
 STATUSES = {"draft", "active", "weakened", "deprecated"}
 REQUIRED_FIELDS = {
@@ -61,15 +61,52 @@ def read_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
 
 
+def _split_flow_items(inner: str) -> list[str]:
+    items: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    for ch in inner:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if quote and ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {'"', "'"}:
+            quote = ch
+            buf.append(ch)
+        elif ch == ",":
+            items.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
 def parse_scalar(value: str) -> Any:
     value = value.strip()
-    if value in {"", "null", "None"}:
+    if value in {"", "null", "None", "~"}:
         return ""
-    if value == "[]":
-        return []
-    if value in {"true", "True"}:
+    if value.startswith("[") and value.endswith("]"):
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [parse_scalar(item) for item in _split_flow_items(inner)]
+    lowered = value.lower()
+    if lowered == "true":
         return True
-    if value in {"false", "False"}:
+    if lowered == "false":
         return False
     if (value.startswith('"') and value.endswith('"')) or (value.startswith("'") and value.endswith("'")):
         return value[1:-1]
@@ -155,13 +192,16 @@ def parse_frontmatter(text: str) -> dict[str, Any]:
         return {}
     raw = match.group(1)
     if yaml is not None:
-        loaded = yaml.safe_load(raw) or {}
+        try:
+            loaded = yaml.safe_load(raw) or {}
+        except yaml.YAMLError:
+            return {}
         return loaded if isinstance(loaded, dict) else {}
     return parse_simple_yaml(raw)
 
 
 def lessons_dir(root: Path, agent: str) -> Path:
-    return root / f"12-{agent}" / "lessons"
+    return resolve_private_root(root, agent) / "lessons"
 
 
 def lesson_files(root: Path, agent: str = "agent") -> list[Path]:
@@ -182,6 +222,8 @@ def is_blank(value: Any) -> bool:
 
 
 def as_int(value: Any) -> int | None:
+    if isinstance(value, (bool, float)):
+        return None
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -246,7 +288,14 @@ def validate_lesson(path: Path, root: Path) -> list[Finding]:
     if not isinstance(contradictions, list):
         findings.append(Finding("blocker", path_rel, "contradictions must be a list", "use contradictions: [] or a list of records"))
 
-    human_reviewed = bool(fm.get("human_reviewed", False))
+    raw_hr = fm.get("human_reviewed", False)
+    if isinstance(raw_hr, bool):
+        human_reviewed = raw_hr
+    elif isinstance(raw_hr, str) and raw_hr.strip().lower() in {"true", "false"}:
+        human_reviewed = raw_hr.strip().lower() == "true"
+    else:
+        human_reviewed = False
+        findings.append(Finding("blocker", path_rel, "human_reviewed must be a boolean", "set human_reviewed: true or false"))
     if lesson_type == "pattern" and status in {"active", "weakened", "deprecated"}:
         if len(as_list(fm.get("source_cases"))) < 2:
             findings.append(Finding("blocker", path_rel, "active pattern needs at least 2 source_cases", "keep as draft or link 2+ reviewed cases"))
@@ -262,28 +311,36 @@ def validate_lesson(path: Path, root: Path) -> list[Finding]:
     return findings
 
 
-def lint(root: Path, agent: str = "agent") -> list[Finding]:
+def lint(root: Path, agent: str | None = None) -> list[Finding]:
+    resolved_agent = agent if agent is not None else (os.environ.get("OBSIDIAN_AGENT_ID") or "agent")
     findings: list[Finding] = []
-    base = lessons_dir(root, agent)
+    try:
+        base = lessons_dir(root, resolved_agent)
+    except ValueError as exc:
+        return [Finding("blocker", str(resolved_agent or "(empty agent)"), str(exc), "pass a valid agent id or private root")]
     readme = base / "README.md"
     if not base.exists():
-        return [Finding("warn", rel(base, root), "lessons directory is missing", f"create 12-{agent}/lessons/README.md before adding operational lessons")]
+        return [Finding("warn", rel(base, root), "lessons directory is missing", f"create {rel(readme, root)} before adding operational lessons")]
     if not readme.exists():
         findings.append(Finding("warn", rel(readme, root), "lessons README is missing", "document the operational lessons schema and rollback policy"))
-    for path in lesson_files(root, agent):
+    for path in lesson_files(root, resolved_agent):
         findings.extend(validate_lesson(path, root))
     return findings
 
 
-def render_markdown(findings: list[Finding], agent: str) -> str:
+def render_markdown(findings: list[Finding], agent: str, root: Path | None = None) -> str:
     counts: dict[str, int] = {}
     for finding in findings:
         counts[finding.severity] = counts.get(finding.severity, 0) + 1
+    try:
+        scope = rel(lessons_dir(root, agent), root) if root is not None else f"12-{agent}/lessons"
+    except ValueError:
+        scope = f"12-{agent}/lessons"
     return "\n".join(
         [
             "# LESSON_LINT dry-run",
             "",
-            f"아무것도 변경하지 않음. private operational lessons 레이어만 점검: `12-{agent}/lessons`.",
+            f"아무것도 변경하지 않음. private operational lessons 레이어만 점검: `{scope}`.",
             "",
             "## Summary",
             markdown_table(["severity", "count"], ([key, counts[key]] for key in ("blocker", "warn", "info") if key in counts)) if counts else "_No findings._",
@@ -293,10 +350,10 @@ def render_markdown(findings: list[Finding], agent: str) -> str:
             "",
             approval_packet(
                 "LESSON_LINT",
-                [f"12-{agent}/lessons/"],
+                [f"{scope}/"],
                 files_to_write=[],
                 risks=["invalid lessons can cause future false activation if promoted without review"],
-                verification=["python3 assets/operator/lesson_lint.py", "git status --short"],
+                verification=["python3 12-shared/scripts/lesson_lint.py", "git status --short"],
             ),
         ]
     )
@@ -305,7 +362,7 @@ def render_markdown(findings: list[Finding], agent: str) -> str:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Dry-run lint for private agent operational lessons")
     ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
-    ap.add_argument("--agent", default="agent")
+    ap.add_argument("--agent", default=os.environ.get("OBSIDIAN_AGENT_ID") or "agent")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
@@ -314,7 +371,7 @@ def main() -> None:
     if args.json:
         print(json.dumps({"mode": "dry-run", "agent": args.agent, "findings": [asdict(item) for item in findings]}, ensure_ascii=False, indent=2))
     else:
-        print(render_markdown(findings, args.agent))
+        print(render_markdown(findings, args.agent, root=root))
     raise SystemExit(1 if any(item.severity == "blocker" for item in findings) else 0)
 
 

@@ -16,7 +16,7 @@ Codex의 전역 사용자 스킬 위치는 `~/.agents/skills` 하나뿐이고, �
 
 | 이벤트 | 스크립트 | 동작 |
 |---|---|---|
-| SessionStart | `session-start.js` | 메모리 컨텍스트를 developer context로 주입 (`additionalContextLimit` 6000) |
+| SessionStart | `session-start.js` | 메모리 컨텍스트를 developer context로 주입 (`additionalContextLimit` 20000) |
 | PreToolUse(`Bash`, `apply_patch`) | `guard.js` | 보호 경로면 **deny** + 사유. Codex PreToolUse는 `ask`를 지원하지 않는다(훅 실패로 처리되고 도구가 실행됨) |
 | UserPromptSubmit / PostToolUse / Stop / PreCompact / SessionEnd | `record.js` | 자체 세션 로그(`$PLUGIN_DATA`)에 프롬프트·명령·패치 파일 기록 → 초안 갱신. `git push` 후에는 PostToolUse `additionalContext`로 리마인더 |
 

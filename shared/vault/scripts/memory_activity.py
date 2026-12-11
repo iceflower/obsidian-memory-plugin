@@ -12,8 +12,13 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
-from promotion import ChangeSpec, Evidence, create_proposal, default_runtime_root, ensure_runtime_root
+from promotion import ChangeSpec, Evidence, create_proposal, default_runtime_root, ensure_runtime_root, proposal_status
 import vault_lock
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None
 
 
 SCHEMA_VERSION = 1
@@ -87,15 +92,66 @@ def build_event(
     }
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _acquire_lock(lock_path: Path, timeout: float = 5.0) -> int:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is not None:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise RuntimeError(f"activity lock timeout: {lock_path}")
+                time.sleep(0.01)
     deadline = time.monotonic() + timeout
     while True:
         try:
-            return os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            return fd
         except FileExistsError:
+            try:
+                raw_pid = lock_path.read_text(encoding="utf-8").strip()
+                holder_pid = int(raw_pid) if raw_pid.isdigit() else 0
+                stale_age = time.time() - lock_path.stat().st_mtime > max(timeout, 30.0)
+                if (holder_pid and not _pid_alive(holder_pid)) or (not holder_pid and stale_age):
+                    lock_path.unlink(missing_ok=True)
+                    continue
+            except OSError:
+                pass
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"activity lock timeout: {lock_path}")
             time.sleep(0.01)
+
+
+def _release_lock(descriptor: int, lock_path: Path) -> None:
+    if fcntl is not None:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+    else:
+        try:
+            os.close(descriptor)
+        finally:
+            lock_path.unlink(missing_ok=True)
 
 
 def record_event(event: dict, *, runtime_root: Path, apply: bool = False) -> dict:
@@ -125,8 +181,7 @@ def record_event(event: dict, *, runtime_root: Path, apply: bool = False) -> dic
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n")
         finally:
-            os.close(descriptor)
-            lock_path.unlink(missing_ok=True)
+            _release_lock(descriptor, lock_path)
     return event
 
 
@@ -181,17 +236,51 @@ def _evidence(vault_root: Path, refs: list[str]) -> Evidence:
     return Evidence(source_path=source_path, line=line_number, quote=quote)
 
 
-def _publication_ids(runtime_root: Path) -> set[str]:
-    ids = {
-        row["event_id"]
-        for row in _read_jsonl(runtime_root / "memory-activity/publications.jsonl")
-        if row.get("event_id")
-    }
+def _proposal_is_active(runtime_root: Path, proposal: dict, current_target_sha: str | None = None) -> bool:
+    pid = proposal.get("proposal_id")
+    if not isinstance(pid, str) or not pid:
+        return False
+    try:
+        status = proposal_status(runtime_root, pid)
+    except Exception:
+        return False
+    if status == "applied":
+        return True
+    if status not in {"pending", "approved"}:
+        return False
+    expires_raw = str(proposal.get("expires_at") or "")
+    if expires_raw:
+        try:
+            expiry = dt.datetime.fromisoformat(expires_raw.replace("Z", "+00:00"))
+            if dt.datetime.now(dt.timezone.utc) > expiry:
+                return False
+        except ValueError:
+            pass
+    if status == "pending" and current_target_sha is not None:
+        for change in proposal.get("changes", []):
+            expected = change.get("expected_sha256")
+            if expected and expected != current_target_sha:
+                return False
+    return True
+
+
+def _publication_ids(runtime_root: Path, current_target_sha: str | None = None) -> set[str]:
+    ids: set[str] = set()
+    proposal_states: dict[str, bool] = {}
     proposals = runtime_root / "proposals"
     if proposals.is_dir():
         for path in proposals.glob("*.json"):
-            proposal = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                proposal = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
             if proposal.get("kind") != "memory_activity":
+                continue
+            pid = str(proposal.get("proposal_id") or "")
+            active = _proposal_is_active(runtime_root, proposal, current_target_sha)
+            if pid:
+                proposal_states[pid] = active
+            if not active:
                 continue
             for change in proposal.get("changes", []):
                 for line in change.get("new_text", "").splitlines():
@@ -201,6 +290,16 @@ def _publication_ids(runtime_root: Path) -> set[str]:
                         continue
                     if row.get("event_id"):
                         ids.add(row["event_id"])
+    for row in _read_jsonl(runtime_root / "memory-activity/publications.jsonl"):
+        event_id = row.get("event_id")
+        if not event_id:
+            continue
+        pid = row.get("proposal_id")
+        if isinstance(pid, str) and pid in proposal_states:
+            if proposal_states[pid]:
+                ids.add(event_id)
+        elif not pid or row.get("status") == "applied":
+            ids.add(event_id)
     return ids
 
 
@@ -223,10 +322,11 @@ def publish_event(
     event = _event_by_id(runtime_root, event_id)
     if event["visibility"] != "shared":
         raise PermissionError("private events cannot be published to shared memory")
-    if event_id in _publication_ids(runtime_root):
-        raise ValueError(f"duplicate publish rejected: {event_id}")
     target = _shared_activity_target(vault_root)
     old_bytes = target.read_bytes() if target.exists() else b""
+    old_sha = hashlib.sha256(old_bytes).hexdigest() if target.exists() else None
+    if event_id in _publication_ids(runtime_root, old_sha):
+        raise ValueError(f"duplicate publish rejected: {event_id}")
     old_text = old_bytes.decode("utf-8")
     shared_ids = {row.get("event_id") for row in _read_jsonl(target)}
     if event_id in shared_ids:
@@ -237,7 +337,7 @@ def publish_event(
         target_path="12-shared/memory_activity.jsonl",
         new_text=new_text,
         description=f"append approved activity event {event_id}",
-        expected_sha256=hashlib.sha256(old_bytes).hexdigest() if target.exists() else None,
+        expected_sha256=old_sha,
         expect_missing=not target.exists(),
     )
     evidence = _evidence(vault_root, event["refs"])
@@ -247,7 +347,7 @@ def publish_event(
         "changes": [{
             "target_path": spec.target_path,
             "description": spec.description,
-            "expected_sha256": hashlib.sha256(old_bytes).hexdigest() if target.exists() else None,
+            "expected_sha256": old_sha,
             "old_text": old_text,
             "new_text": new_text,
         }],
@@ -260,7 +360,9 @@ def publish_event(
     lock_path = publication_path.with_suffix(".lock")
     descriptor = _acquire_lock(lock_path)
     try:
-        if event_id in _publication_ids(runtime_root):
+        current_bytes = target.read_bytes() if target.exists() else b""
+        current_sha = hashlib.sha256(current_bytes).hexdigest() if target.exists() else None
+        if event_id in _publication_ids(runtime_root, current_sha):
             raise ValueError(f"duplicate publish rejected: {event_id}")
         proposal = create_proposal(
             vault_root=vault_root,
@@ -277,8 +379,7 @@ def publish_event(
             handle.write(json.dumps(publication, ensure_ascii=False, sort_keys=True) + "\n")
         return {"status": "proposed", "event": event, "proposal": proposal}
     finally:
-        os.close(descriptor)
-        lock_path.unlink(missing_ok=True)
+        _release_lock(descriptor, lock_path)
 
 
 def list_events(
@@ -302,23 +403,29 @@ def handoff_lock_name(event_id: str) -> str:
 def claim_handoff(
     *, runtime_root: Path, event_id: str, agent_id: str, apply: bool = False,
     vault_root: Path | None = None, device_id: str = "", ttl: int = HANDOFF_CLAIM_TTL,
+    distributed: bool | None = None,
 ) -> dict:
     """Claim a handoff once.
 
-    Runtime-local claim-once always applies. When `vault_root` and `device_id` are given the
-    claim is also published as a cross-device lease in 12-shared/locks (vault_lock.py, sync-file
-    mode): another device that already holds or completed the claim blocks this one, and after
-    the vault syncs `vault_lock.py verify --name handoff:<id>` tells which claimant won.
+    Runtime-local claim-once always applies. When `vault_root` and `device_id` are given and
+    `distributed` is not False, the claim is also published as a cross-device lease in
+    12-shared/locks (vault_lock.py, sync-file mode).
     """
     event = _event_by_id(runtime_root, event_id, vault_root)
     if event["kind"] != "handoff":
         raise ValueError("only kind=handoff events can be claimed")
     lifecycle_path = runtime_root / "memory-activity/handoff-lifecycle.jsonl"
-    distributed = vault_root is not None and bool(device_id)
+    if distributed is None:
+        distributed = vault_root is not None and bool(device_id)
+    else:
+        distributed = bool(distributed and vault_root is not None and device_id)
     lock_name = handoff_lock_name(event_id)
 
     def existing_claim() -> dict | None:
-        return next((row for row in _read_jsonl(lifecycle_path) if row.get("event_id") == event_id), None)
+        return next(
+            (row for row in _read_jsonl(lifecycle_path) if row.get("event_id") == event_id and row.get("status") in {"claimed", "completed"}),
+            None,
+        )
 
     def remote_holder() -> str | None:
         if not distributed:
@@ -338,11 +445,11 @@ def claim_handoff(
     lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = lifecycle_path.with_suffix(".lock")
     descriptor = _acquire_lock(lock_path)
+    lease = None
     try:
         claimed = existing_claim()
         if claimed:
             raise RuntimeError(f"handoff already claimed: {event_id}")
-        lease = None
         if distributed:
             try:
                 lease = vault_lock.acquire(
@@ -362,21 +469,56 @@ def claim_handoff(
             record["device_id"] = device_id
             record["distributed_lock"] = lock_name
             record["lease_expires_at"] = lease["lease_expires_at"]
-        with lifecycle_path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        try:
+            with lifecycle_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        except Exception:
+            if lease and vault_root is not None:
+                try:
+                    vault_lock.release(vault_root, lock_name, agent_id=agent_id, device_id=device_id, apply=True)
+                except Exception:
+                    pass
+            raise
         if lease:
             record = {**record, "confirmed": False, "next": f"after sync run: vault_lock.py verify --name {lock_name}"}
         return record
     finally:
-        os.close(descriptor)
-        lock_path.unlink(missing_ok=True)
+        _release_lock(descriptor, lock_path)
 
 
 def complete_handoff(
     *, vault_root: Path, event_id: str, agent_id: str, device_id: str, apply: bool = False,
+    runtime_root: Path | None = None,
 ) -> dict:
     """Mark a claimed handoff done in the shared lease so it never expires back to free."""
-    return vault_lock.complete(vault_root, handoff_lock_name(event_id), agent_id=agent_id, device_id=device_id, apply=apply)
+    if runtime_root is not None:
+        event = _event_by_id(runtime_root, event_id, vault_root)
+    elif _shared_activity_target(vault_root).is_file():
+        event = _event_by_id(vault_root / ".no-local-runtime", event_id, vault_root)
+    else:
+        event = None
+    if event is not None and event.get("kind") != "handoff":
+        raise ValueError("only kind=handoff events can be completed")
+    result = vault_lock.complete(vault_root, handoff_lock_name(event_id), agent_id=agent_id, device_id=device_id, apply=apply)
+    if apply and runtime_root is not None:
+        lifecycle_path = runtime_root / "memory-activity/handoff-lifecycle.jsonl"
+        lifecycle_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = lifecycle_path.with_suffix(".lock")
+        descriptor = _acquire_lock(lock_path)
+        try:
+            done_record = {
+                "schema_version": SCHEMA_VERSION,
+                "event_id": event_id,
+                "status": "completed",
+                "agent_id": agent_id,
+                "device_id": device_id,
+                "completed_at": dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+            with lifecycle_path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(done_record, ensure_ascii=False, sort_keys=True) + "\n")
+        finally:
+            _release_lock(descriptor, lock_path)
+    return result
 
 
 def _require_approval(apply: bool) -> None:
@@ -401,8 +543,8 @@ def _print_result(result: dict, as_json: bool) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--vault", default=str(Path.cwd()))
-    parser.add_argument("--runtime", help="runtime-local private state directory")
+    parser.add_argument("--vault", "--root", dest="vault", default=str(Path.cwd()))
+    parser.add_argument("--runtime", "--runtime-root", dest="runtime", help="runtime-local private state directory")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     record = subparsers.add_parser("record")
@@ -477,17 +619,17 @@ def main(argv: list[str] | None = None) -> int:
             _require_approval(args.apply)
             result = complete_handoff(
                 vault_root=vault_root, event_id=args.event_id, agent_id=args.agent_id,
-                device_id=args.device_id, apply=args.apply,
+                device_id=args.device_id, apply=args.apply, runtime_root=runtime_root,
             )
         else:
             _require_approval(args.apply)
             distributed = not args.local_only and bool(args.device_id)
             result = claim_handoff(
                 runtime_root=runtime_root, event_id=args.event_id, agent_id=args.agent_id, apply=args.apply,
-                vault_root=vault_root if distributed else None, device_id=args.device_id if distributed else "",
-                ttl=args.ttl,
+                vault_root=vault_root, device_id=args.device_id if distributed else "",
+                ttl=args.ttl, distributed=distributed,
             )
-    except (ValueError, PermissionError, RuntimeError) as exc:
+    except (ValueError, PermissionError, RuntimeError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     _print_result(result, args.json)

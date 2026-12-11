@@ -44,10 +44,10 @@ For wiki work use the `wiki` skill (`/obsidian-memory:wiki-ingest`, `/obsidian-m
 
 | Event | Action |
 |---|---|
-| SessionStart (startup/resume/clear/compact) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools |
+| SessionStart (startup/resume/clear/compact) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active `lessons` rules (`human_reviewed: true` or `auto_activated: true`) → repo-relevant sections of projects/repos/tools |
 | PreCompact / SessionEnd | Extract user prompts, edited files, commands from the transcript into a **draft** in `12-<agentId>/session-drafts/` (not canonical) |
 | PostToolUse(`git push`) | Inject a memory-update reminder |
-| PreToolUse(Write/Edit) | Ask the user before editing another agent's private folder or `memory_decisions.md` directly |
+| PreToolUse(`Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `Bash`) | Ask the user before touching another agent's private folder, direct edits of `memory_decisions.md`, RAW originals, `12-shared/locks/`, shared tool scripts, `wiki_promote_state.jsonl`, or `obsidian-memory.json` |
 
 ## Writing — use the CLI (handles format, date, attribution)
 

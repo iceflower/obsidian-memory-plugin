@@ -52,7 +52,7 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import markdown_table, vault_root
+from _operator_utils import CANONICAL_TOP_DIRS, FRONTMATTER_RE, load_json, markdown_table, resolve_private_root, vault_root
 
 DEFAULT_KINDS = ["memory_consolidate", "wiki_reconcile", "wiki_promote", "memory_activity", "graph_review", "lesson_activation"]
 DEFAULT_ALLOW = ["wiki/", "12-shared/memory_activity.jsonl", "12-shared/memory_decisions.md", "12-shared/wiki_promote_state.jsonl", "12-{agent}/"]
@@ -129,7 +129,10 @@ def _sha(data: bytes) -> str:
 
 # --- proposal eligibility -----------------------------------------------------------------
 
-def _pattern_match(target: str, pattern: str, agent_id: str) -> bool:
+def _pattern_match(target: str, pattern: str, agent_id: str, own_private: str | None = None) -> bool:
+    if own_private and pattern == "12-{agent}/":
+        if target.startswith(f"{own_private.rstrip('/')}/"):
+            return True
     pattern = pattern.replace("{agent}", agent_id)
     if pattern.endswith("/"):
         return target.startswith(pattern)
@@ -156,9 +159,11 @@ def _pending_proposals(runtime_root: Path) -> list[dict]:
     for path in sorted(directory.glob("prop_*.json")):
         try:
             proposal = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            pid = str(proposal.get("proposal_id", ""))
+            status = promotion.proposal_status(runtime_root, pid) if pid else ""
+        except (OSError, json.JSONDecodeError, promotion.ProposalError):
             continue
-        if promotion.proposal_status(runtime_root, proposal.get("proposal_id", "")) == "pending":
+        if status == "pending":
             out.append(proposal)
     return out
 
@@ -176,7 +181,7 @@ def _is_log_additive(old: str, new: str) -> bool:
 
 
 def _non_empty_body_lines(text: str) -> list[str]:
-    match = re.match(r"\A---\s*\n.*?\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     body = text[match.end() :] if match else text
     out: list[str] = []
     for line in body.splitlines():
@@ -198,6 +203,79 @@ def _is_body_subsequence(old_text: str, new_text: str) -> bool:
     return all(line in new_iter for line in old_lines)
 
 
+_INDEX_DATE_TAIL_RE = re.compile(r"\|\s*\d{4}-\d{2}-\d{2}\s*\|$")
+
+
+def _is_index_additive(old_text: str, new_text: str) -> bool:
+    old_lines = [_INDEX_DATE_TAIL_RE.sub("| <DATE> |", ln) for ln in _non_empty_body_lines(old_text)]
+    if not old_lines:
+        return True
+    new_lines = [_INDEX_DATE_TAIL_RE.sub("| <DATE> |", ln) for ln in _non_empty_body_lines(new_text)]
+    new_iter = iter(new_lines)
+    return all(line in new_iter for line in old_lines)
+
+
+def _parse_fm(text: str) -> dict[str, str]:
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        return {}
+    out: dict[str, str] = {}
+    for line in match.group(1).splitlines():
+        if line.startswith((" ", "\t", "-")) or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def _frontmatter_preserved(old_text: str, new_text: str) -> bool:
+    old_m = FRONTMATTER_RE.match(old_text)
+    if not old_m:
+        return True
+    if not FRONTMATTER_RE.match(new_text):
+        return False
+    old_fm, new_fm = _parse_fm(old_text), _parse_fm(new_text)
+    for k, v in old_fm.items():
+        if k == "updated":
+            continue
+        if new_fm.get(k) != v:
+            return False
+    for protected in ("status", "type", "created", "title"):
+        if protected not in old_fm and protected in new_fm:
+            return False
+    return True
+
+
+def _other_private_prefixes(vault: Path, agent_id: str, own_private: str) -> set[str]:
+    prefixes: set[str] = set()
+    routing = load_json(vault / "12-shared/memory_routing.json")
+    agents_map = routing.get("agents") if isinstance(routing, dict) else None
+    if isinstance(agents_map, dict):
+        for other_aid, info in agents_map.items():
+            if other_aid == agent_id or not isinstance(info, dict):
+                continue
+            raw = str(info.get("vault_private_root") or "").strip().strip("/")
+            pure = PurePosixPath(raw)
+            if raw and not pure.is_absolute() and ".." not in pure.parts and pure.parts[0] not in CANONICAL_TOP_DIRS:
+                norm = pure.as_posix()
+                if norm != own_private:
+                    prefixes.add(norm)
+    return prefixes
+
+
+def _is_other_private_path(target: str, agent_id: str, own_private: str, other_prefixes: set[str]) -> bool:
+    pure = PurePosixPath(target)
+    if not pure.parts:
+        return False
+    top = pure.parts[0]
+    norm = pure.as_posix().rstrip("/")
+    if norm == own_private or norm.startswith(f"{own_private}/"):
+        return False
+    if top.startswith("12-") and top not in {"12-shared", f"12-{agent_id}"}:
+        return True
+    return any(norm == p or norm.startswith(f"{p}/") for p in other_prefixes)
+
+
 def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, now: dt.datetime | None = None) -> list[str]:
     """Return reasons the proposal is NOT eligible (empty list = eligible)."""
     now = now or _now()
@@ -207,6 +285,12 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
         reasons.append(f"belongs to agent {proposal.get('agent_id')}")
     if proposal.get("kind") not in rules["kinds"]:
         reasons.append(f"kind {proposal.get('kind')} not allow-listed")
+    own_private = _private_root(agent_id, vault)
+    other_prefixes = _other_private_prefixes(vault, agent_id, own_private)
+    for ev in proposal.get("evidence", []):
+        src = str(ev.get("source_path", ""))
+        if _is_other_private_path(src, agent_id, own_private, other_prefixes):
+            reasons.append(f"other agent's private evidence requires human approval: {src}")
     if proposal.get("kind") == "wiki_promote":
         meta = proposal.get("metadata") or {}
         if meta.get("mode") != "additive":
@@ -216,8 +300,15 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
             if target.startswith("wiki/") and not target.startswith("wiki/drawers/"):
                 if change.get("expected_sha256") is None:
                     reasons.append(f"{target}: new canonical wiki page requires human approval")
-                elif target not in {"wiki/index.md", "wiki/log.md"}:
-                    if not _is_body_subsequence(change.get("old_text", ""), change.get("new_text", "")):
+                    continue
+                old_t, new_t = change.get("old_text", ""), change.get("new_text", "")
+                if not _frontmatter_preserved(old_t, new_t):
+                    reasons.append(f"{target}: modifying frontmatter fields other than updated requires human approval")
+                if target == "wiki/index.md":
+                    if not _is_index_additive(old_t, new_t):
+                        reasons.append(f"{target}: modifying, reordering, or removing existing wiki lines requires human approval")
+                elif target != "wiki/log.md":
+                    if not _is_body_subsequence(old_t, new_t):
                         reasons.append(f"{target}: modifying, reordering, or removing existing wiki lines requires human approval")
     try:
         expires = dt.datetime.fromisoformat(str(proposal.get("expires_at", "")).replace("Z", "+00:00"))
@@ -225,7 +316,6 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
             reasons.append("expired")
     except ValueError:
         reasons.append("invalid expires_at")
-    own_private = _private_root(agent_id)
     total = 0
     for change in proposal.get("changes", []):
         target = str(change.get("target_path", ""))
@@ -236,13 +326,18 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
         top = pure.parts[0]
         if top == "raw-sources":
             reasons.append(f"RAW target {target}")
-        if top.startswith("12-") and top not in {"12-shared", f"12-{agent_id}", own_private}:
+        if _is_other_private_path(target, agent_id, own_private, other_prefixes):
             reasons.append(f"other agent's private target {target}")
-        if not any(_pattern_match(target, p, agent_id) for p in rules["allowTargets"]):
+        if not any(_pattern_match(target, p, agent_id, own_private) for p in rules["allowTargets"]):
             reasons.append(f"target not allow-listed {target}")
+        try:
+            path = promotion._relative_file(vault, target)
+        except promotion.ProposalError as exc:
+            reasons.append(str(exc))
+            continue
         append_chunk = change.get("append_text")
         if append_chunk is not None:
-            if not any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]):
+            if not any(_pattern_match(target, p, agent_id, own_private) for p in rules["appendOnly"]):
                 reasons.append(f"append-only target required for append_text {target}")
             if not isinstance(append_chunk, str) or not append_chunk:
                 reasons.append(f"invalid append_text in {target}")
@@ -250,13 +345,12 @@ def check_proposal(proposal: dict, *, vault: Path, agent_id: str, policy: dict, 
                 reasons.append(f"secret-like text in {target}")
             total += len(str(append_chunk).splitlines())
             continue
-        path = vault / target
         current = path.read_bytes() if path.is_file() else None
         expected = change.get("expected_sha256")
         if (expected is None and current is not None) or (expected is not None and (current is None or _sha(current) != expected)):
             reasons.append(f"target changed since proposal {target}")
         old, new = change.get("old_text", ""), change.get("new_text", "")
-        if any(_pattern_match(target, p, agent_id) for p in rules["appendOnly"]):
+        if any(_pattern_match(target, p, agent_id, own_private) for p in rules["appendOnly"]):
             if target == "wiki/log.md":
                 if not _is_log_additive(old, new):
                     reasons.append(f"append-only target rewritten {target}")
@@ -277,26 +371,40 @@ def _lesson_module():
     return lesson_lint
 
 
-def _private_root(agent_id: str) -> str:
-    return os.environ.get("OBSIDIAN_PRIVATE_ROOT") or f"12-{agent_id}"
+def _private_root(agent_id: str, vault: Path | None = None) -> str:
+    if vault is not None:
+        try:
+            resolved = resolve_private_root(vault, agent_id)
+            return resolved.relative_to(vault.expanduser().resolve()).as_posix().rstrip("/")
+        except ValueError:
+            pass
+    env_priv = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip()
+    env_agent = os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+    if env_priv and (not env_agent or env_agent == agent_id):
+        return env_priv.strip("/")
+    return f"12-{agent_id}"
 
 
 def _activate_text(text: str, today: str) -> str:
-    match = re.match(r"\A---\n(.*?)\n---", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     if not match:
         raise AutoApplyError("lesson has no frontmatter")
-    fm = match.group(1)
+    nl = "\r\n" if "\r\n" in text[: match.end()] else "\n"
+    fm = match.group(1).replace("\r\n", "\n")
     fm = re.sub(r"(?m)^status:[ \t]*draft[ \t]*$", "status: active", fm, count=1)
     fm = re.sub(r"(?m)^updated:.*$", f"updated: {today}", fm, count=1)
     fm = re.sub(r"(?m)^auto_activated(_at)?:.*\n?", "", fm)
-    fm = fm.rstrip("\n") + f"\nauto_activated: true\nauto_activated_at: {today}"
-    return f"---\n{fm}\n---" + text[match.end():]
+    stripped = fm.rstrip("\n")
+    fm = (f"{stripped}\n" if stripped else "") + f"auto_activated: true\nauto_activated_at: {today}\n"
+    if nl == "\r\n":
+        fm = fm.replace("\n", "\r\n")
+    return text[: match.start(1)] + fm + text[match.end(1) :]
 
 
 def lesson_candidates(vault: Path, agent_id: str, policy: dict) -> list[dict]:
     lint = _lesson_module()
     rules = policy["lessons"]
-    directory = vault / _private_root(agent_id) / "lessons"
+    directory = vault / _private_root(agent_id, vault) / "lessons"
     out = []
     if not directory.is_dir():
         return out
@@ -372,8 +480,18 @@ def read_audit(runtime_root: Path, limit: int = 50) -> list[dict]:
     path = runtime_root / "auto-apply" / "audit.jsonl"
     if not path.is_file():
         return []
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    return rows[-limit:]
+    rows: list[dict] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(item, dict):
+            rows.append(item)
+    return rows[-limit:] if limit > 0 else []
 
 
 def plan(*, vault: Path, runtime_root: Path, agent_id: str, policy: dict) -> dict:
@@ -459,7 +577,16 @@ def rollback(*, vault: Path, runtime_root: Path, proposal_id: str, operator_appr
                     raise AutoApplyError(f"target changed after apply, roll back by hand: {change['target_path']}")
                 current_text = current.decode("utf-8")
                 chunk = str(append_chunk) if str(append_chunk).endswith("\n") else f"{append_chunk}\n"
-                idx = current_text.rfind(chunk)
+                search_end = len(current_text)
+                idx = -1
+                while search_end >= len(chunk):
+                    candidate_idx = current_text.rfind(chunk, 0, search_end)
+                    if candidate_idx == -1:
+                        break
+                    if candidate_idx == 0 or current_text[candidate_idx - 1] == "\n":
+                        idx = candidate_idx
+                        break
+                    search_end = candidate_idx + len(chunk) - 1
                 if idx == -1:
                     raise AutoApplyError(f"target changed after apply, roll back by hand: {change['target_path']}")
                 restored = current_text[:idx] + current_text[idx + len(chunk) :]

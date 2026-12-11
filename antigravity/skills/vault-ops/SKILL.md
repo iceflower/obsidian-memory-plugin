@@ -12,7 +12,7 @@ Run everything as `CLI op <name> [args]` (the CLI sets `OBSIDIAN_AGENT_ID` to th
 | Gaps between layers (raw→converted→summary→domain→graph, correction→lesson, draft→active) | `CLI op bridge_health --status` | references/bridge-health.md |
 | Lesson candidates from corrections | `CLI op lesson_review_board` · `CLI op lesson_lint` | workflow-discipline.md |
 | Route decision candidates → shared decision / synthesis / lesson | `CLI op decision_review_board` (`--mark ID --status accepted` after approval) | workflow-discipline.md |
-| Retrieval quality (QUALIFY) | `CLI op retrieval_eval query --query "..."` · `export`/`replay` | memory-qualification.md |
+| Retrieval quality (QUALIFY) | `CLI op retrieval_eval query --query "..."` · `export-baseline`/`replay` | memory-qualification.md |
 | Branch/work close handoff | `CLI op branch_close_pack --md` | workflow-discipline.md |
 | Pre-`git push` check | `CLI op release_status --repo <path>` | release-safety.md |
 | Command and safety-level registry | `CLI op operation_registry` | operator-runtime.md |

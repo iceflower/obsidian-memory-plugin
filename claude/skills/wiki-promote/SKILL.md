@@ -1,14 +1,14 @@
 ---
 name: wiki-promote
 description: Promote durable user decisions, process corrections/lessons, and work discoveries from agent memory into the LLM Wiki (Core Wiki + wiki/wings + locked wiki/drawers). Use for "/wiki-promote", "메모리를 위키로 승격", "결정사항 위키 반영", "실수 위키에 정리", "promote memory to wiki".
-argument-hint: "[--all-agents] [--include-drafts] [candidates|propose|mark]"
+argument-hint: "[--all-agents] [--include-drafts]"
 ---
 
 # Wiki PROMOTE (Memory → LLM Wiki)
 
-Scope: `$ARGUMENTS` (default = scan untriaged items for the current agent + `12-shared/`)
+Scope: `$ARGUMENTS` (default = `candidates --json` for the current agent + `12-shared/`)
 
-1. Read `<vault>/wiki/AGENTS.md` (especially `PROMOTE`) and run `CLI promote candidates $ARGUMENTS --json` (`--all-agents` scans all `12-*/` folders read-only; `--include-drafts` also includes unreviewed session drafts).
+1. Read `<vault>/wiki/AGENTS.md` (especially `PROMOTE`) and run `CLI promote candidates --json` (pass `$ARGUMENTS` flags directly such as `--all-agents` or `--include-drafts`, or run `CLI promote $ARGUMENTS --json` if `$ARGUMENTS` already starts with `candidates`, `propose`, or `mark`).
 2. Triage each candidate into one of four scopes:
    - `core_wiki`: universal technical facts or tool pitfalls → `wiki/entities/`, `wiki/concepts/`, or `wiki/synthesis/`. **Generalize** internal IPs, `*.ts.net` hosts, and emails before writing here.
    - `project_wing`: project-, repo-, or environment-specific decisions & deployment context → `wiki/wings/<slug>.md`.

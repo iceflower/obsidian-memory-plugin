@@ -1,7 +1,7 @@
 """obsidian-memory plugin for Hermes Agent.
 
 Obsidian vault as persistent memory + LLM wiki, sharing the vault, tools and rules (wiki/AGENTS.md) with the
-Claude Code / OpenCode / Antigravity / Codex plugins. Hermes hooks are in-process Python callbacks; the memory
+Claude Code / OpenCode / Antigravity / Codex / OMO plugins. Hermes hooks are in-process Python callbacks; the memory
 logic lives in the shared Node core, reached through ``scripts/hook.js`` (one short subprocess per call):
 
   pre_llm_call          first turn (and first turn after a compaction) → inject the memory context; record the prompt
@@ -137,13 +137,24 @@ def _update(session_id: Any, fn) -> dict:
         return log
 
 
-def _draft(session_id: Any, trigger: str) -> None:
+def _draft(session_id: Any, trigger: str, *, require_threshold: bool = True, skip_auto_apply: bool = False) -> None:
     if not session_id:
         return
     with _lock:
         log = _load(session_id)
     if log["prompts"]:
-        _call("draft", {"session_id": session_id, "cwd": log.get("cwd") or _cwd(), "trigger": trigger, "log": log}, timeout=15)
+        _call(
+            "draft",
+            {
+                "session_id": session_id,
+                "cwd": log.get("cwd") or _cwd(),
+                "trigger": trigger,
+                "log": log,
+                "require_threshold": require_threshold,
+                "skip_auto_apply": skip_auto_apply,
+            },
+            timeout=20 if not skip_auto_apply else 10,
+        )
 
 
 def _clip(text: Any, n: int) -> str:
@@ -181,14 +192,30 @@ def _terminal(args: dict) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 
 
+def _extract_user_text(user_message: Any) -> str:
+    if isinstance(user_message, str):
+        return user_message
+    if isinstance(user_message, list):
+        parts: list[str] = []
+        for item in user_message:
+            if isinstance(item, dict) and item.get("type") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    if isinstance(user_message, dict) and isinstance(user_message.get("text"), str):
+        return user_message["text"]
+    return ""
+
+
 def _on_pre_llm_call(session_id: str = "", user_message: Any = "", is_first_turn: bool = False, **_: Any):
     cwd = _cwd()
-    text = user_message if isinstance(user_message, str) else json.dumps(user_message, ensure_ascii=False)
+    text = _extract_user_text(user_message)
 
     def rec(log: dict) -> None:
         log["cwd"] = cwd
         if text.strip():
-            log["prompts"].append(_clip(text, _PROMPT_CLIP))
+            clipped = _clip(text, _PROMPT_CLIP)
+            if clipped and (not log["prompts"] or log["prompts"][-1] != clipped):
+                log["prompts"].append(clipped)
 
     if session_id:
         _update(session_id, rec)
@@ -268,7 +295,7 @@ def _on_post_compaction(session_id: str = "", old_session_id: str = "", kind: st
             log = _load(old_session_id)
             if log["prompts"] or log["files"]:
                 _save(session_id, log)
-    _draft(session_id, f"compaction ({kind or 'auto'})")
+    _draft(session_id, f"compaction ({kind or 'auto'})", require_threshold=False, skip_auto_apply=False)
     if session_id:
         with _lock:
             _reinject.add(session_id)
@@ -278,7 +305,7 @@ def _on_post_compaction(session_id: str = "", old_session_id: str = "", kind: st
 def _on_session_finalize(session_id: Optional[str] = None, reason: str = "", **_: Any):
     if not session_id:
         return None
-    _draft(session_id, f"session-end ({reason or 'finalize'})")
+    _draft(session_id, f"session-end ({reason or 'finalize'})", require_threshold=True, skip_auto_apply=True)
     with _lock:
         _log_file(session_id).unlink(missing_ok=True)
         _reinject.discard(session_id)
@@ -299,6 +326,10 @@ def _vault_command(raw_args: str = "", **_: Any) -> str:
         argv = shlex.split(raw_args or "status")
     except ValueError as e:
         return f"obsidian-memory: {e}"
+    cmd_env = _env()
+    if argv and argv[0] == "MEMORY_OPERATOR_APPROVED=1":
+        argv = argv[1:] or ["status"]
+        cmd_env["MEMORY_OPERATOR_APPROVED"] = "1"
     try:
         from agent.runtime_cwd import resolve_agent_cwd
 
@@ -307,7 +338,7 @@ def _vault_command(raw_args: str = "", **_: Any) -> str:
         cwd = _cwd()
     try:
         proc = subprocess.run(
-            [node, str(SCRIPTS / "memory.js"), *argv], capture_output=True, text=True, timeout=120, cwd=cwd, env=_env()
+            [node, str(SCRIPTS / "memory.js"), *argv], capture_output=True, text=True, timeout=120, cwd=cwd, env=cmd_env
         )
     except Exception as e:
         return f"obsidian-memory: {e}"

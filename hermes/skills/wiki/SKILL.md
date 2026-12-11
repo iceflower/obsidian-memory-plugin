@@ -57,7 +57,7 @@ Use the `wiki-promote` skill or `CLI promote candidates [--all-agents] --json` t
 
 ## Safety rules
 
-- Never overwrite RAW files (`raw-sources/pdfs`, `00 RAW INBOX`) — the guard hook blocks it.
+- Never overwrite RAW files (`raw-sources/pdfs`, `00 RAW INBOX`) — the guard hook asks for user approval before proceeding.
 - Synthesis pages and bulk changes only after user approval.
 - Do not create a wiki in any other vault or notes folder. Use only the configured vault.
 - Details: `../obsidian-memory/references/wiki-schema.md`, `graphify.md`, `setup.md`.

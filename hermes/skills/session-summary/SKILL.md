@@ -16,7 +16,7 @@ Scope: what the user asked for — `current` (this conversation), `drafts`, or `
    - **My process mistakes** → `correction`
    - Improvement ideas → `backlog`
    Skip anything already in memory (check with `search`). Trivial sessions (one or two questions) promote nothing. Write entries in the configured language (`Language:` line of the session-start context).
-3. The draft's `transcript:` frontmatter points at the original transcript; read parts of it only when needed.
+3. Hermes drafts normally leave `transcript:` empty; if non-empty read parts of it only when needed, otherwise use the draft sections and current conversation directly.
 4. Check pending wiki promotion candidates (`CLI promote candidates --json`) and drain queued discoveries, field pitfalls, or project/architecture decisions into `wiki_promote` proposals (using `wiki-promote` rules: Core Wiki + `wiki/wings/` + locked `wiki/drawers/`, or mark trivial items `memory_only`) **before** pruning `Recently Done`.
 5. Set processed drafts' frontmatter to `status: reviewed` and add `reviewed: YYYY-MM-DD`. Suggest deleting reviewed drafts older than 30 days to the user (do not delete them yourself).
 6. If Recently Done in memory_active.md exceeds 15 lines, prune old lines.

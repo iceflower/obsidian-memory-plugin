@@ -48,11 +48,11 @@ node install.mjs all --yes --vault "~/Documents/agent-memory" --language Korean 
 | [보관소 구조](https://github.com/iceflower/obsidian-memory-plugin/wiki/보관소-구조) | 폴더 구성, 페이지 유형, 머리말(frontmatter), Git 정책 |
 | [기능 상세](https://github.com/iceflower/obsidian-memory-plugin/wiki/기능-상세) | 훅, CLI, 위키 작업, 그래프, 운영 도구, 보호 장치 |
 | [제안 우선 작업 흐름](https://github.com/iceflower/obsidian-memory-plugin/wiki/제안-우선-작업-흐름) | 변경 제안·승인·적용, 회상, 활동 기록, 다중 형식 수집 |
-| [런타임별 통합](https://github.com/iceflower/obsidian-memory-plugin/wiki/런타임별-통합) | 다섯 런타임의 훅 규격과 동작 차이 |
+| [런타임별 통합](https://github.com/iceflower/obsidian-memory-plugin/wiki/런타임별-통합) | 여섯 런타임의 훅 규격과 동작 차이 |
 | [설치와 설정](https://github.com/iceflower/obsidian-memory-plugin/wiki/설치와-설정) | 전체 설치 옵션, 설정 파일과 키, 보관소 공유, 업데이트 |
 | [개발 가이드](https://github.com/iceflower/obsidian-memory-plugin/wiki/개발-가이드) | 저장소 구조, 코어 공유 방식, 검사와 테스트 |
 
-런타임별 세부 사항은 [Claude Code](claude/README.md), [Antigravity](antigravity/README.md), [Codex](codex/README.md), [Hermes Agent](hermes/README.md), [OMO](omo/README.md) 안내에 있다.
+런타임별 세부 사항은 [Claude Code](claude/README.md), [OpenCode](opencode/README.md), [Antigravity](antigravity/README.md), [Codex](codex/README.md), [Hermes Agent](hermes/README.md), [OMO](omo/README.md) 안내에 있다.
 
 ## 출처와 라이선스
 

@@ -11,7 +11,7 @@
             "commandWindows": "node \"%PLUGIN_ROOT%\\scripts\\session-start.js\"",
             "timeout": 15,
             "statusMessage": "Loading Obsidian memory",
-            "additionalContextLimit": 6000
+            "additionalContextLimit": 20000
           }
         ]
       }

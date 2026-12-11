@@ -17,8 +17,8 @@ if (!CORE) throw new Error("obsidian-memory core not found (reinstall with insta
 
 function withOmoEnv(fn) {
   if (process.env.OBSIDIAN_KEEP_RUNTIME_ENV === "1") {
-    process.env.OBSIDIAN_RUNTIME = process.env.OBSIDIAN_RUNTIME || "omo";
-    process.env.OBSIDIAN_CLI = process.env.OBSIDIAN_CLI || CLI;
+    process.env.OBSIDIAN_RUNTIME = "omo";
+    process.env.OBSIDIAN_CLI = CLI;
     return fn();
   }
   const prevRuntime = process.env.OBSIDIAN_RUNTIME;

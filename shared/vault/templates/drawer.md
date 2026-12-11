@@ -6,6 +6,7 @@ updated: {{date}}
 session_date: {{date}}
 agent_id: ""
 compiled: false
+wing_target: ""
 wings_updated: []
 domain: []
 tags:
@@ -46,6 +47,9 @@ source: "conversation/session"
 -
 
 ## Follow-up Tasks
+-
+
+## Lesson Candidates
 -
 
 ## Artifacts

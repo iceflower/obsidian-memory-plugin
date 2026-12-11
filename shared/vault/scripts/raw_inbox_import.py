@@ -25,6 +25,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -95,6 +96,11 @@ def _now() -> str:
 
 def plan(root: Path, paths: list[Path] | None = None) -> dict:
     root = Path(root).expanduser().resolve()
+    manifest = raw_intake.load_manifest(root)
+    manifest_owners: dict[str, str] = {}
+    for mrow in manifest.values():
+        if mrow.get("converted_path") and mrow.get("sha256"):
+            manifest_owners.setdefault(mrow["converted_path"], mrow["sha256"])
     scanned = raw_intake.scan(root, paths or [INBOX])
     blockers = [
         {"item": r["local_cache_path"], "issue": r["status"]}
@@ -102,7 +108,7 @@ def plan(root: Path, paths: list[Path] | None = None) -> dict:
     ]
     items: list[dict] = []
     seen_ids: set[str] = set()
-    converted_owner: dict[str, str] = {}
+    converted_owner: dict[str, str] = dict(manifest_owners)
     for row in scanned:
         if row["status"] != "new" or row["source_id"] in seen_ids:
             continue
@@ -112,7 +118,16 @@ def plan(root: Path, paths: list[Path] | None = None) -> dict:
             blockers.append({"item": row["local_cache_path"], "issue": f"converted path collision: {row['converted_path']}"})
         converted_owner[row["converted_path"]] = row["sha256"]
         converter = converter_for(row["local_cache_path"])
-        converted_exists = (root / row["converted_path"]).exists()
+        converted_file = root / row["converted_path"]
+        converted_exists = converted_file.exists()
+        if converted_exists and converted_file.is_file():
+            existing_sha = ""
+            txt = converted_file.read_text(encoding="utf-8", errors="ignore")
+            m = re.search(r"^source_sha256:[ \t]*(.+)$", txt, re.M)
+            if m:
+                existing_sha = m.group(1).strip().strip('"').strip("'")
+            if existing_sha and existing_sha != row["sha256"]:
+                blockers.append({"item": row["local_cache_path"], "issue": f"converted path collision: {row['converted_path']}"})
         items.append({
             "manifest_row": {k: v for k, v in row.items() if k != "status"},
             "local_cache_path": row["local_cache_path"],

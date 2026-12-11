@@ -80,8 +80,24 @@ def test_repo_scripts_audit_clean() -> None:
     assert report["blockers"] == [], report["blockers"]
 
 
+def test_docstring_gate_token_does_not_bypass_write_warning() -> None:
+    mod = load_module("script_auditor")
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "scripts"
+        write(
+            d / "spoof.py",
+            '"""Fake docstring mentioning MEMORY_OPERATOR_APPROVED and --apply."""\n'
+            "from pathlib import Path\n"
+            "Path('x').write_text('y')\n",
+        )
+        report = mod.audit_scripts([d])
+        by = {Path(s["script"]).name: s for s in report["scripts"]}
+        assert any("approval gate" in w for w in by["spoof.py"]["warnings"]), by
+
+
 if __name__ == "__main__":
     test_audit_flags_risks_and_accepts_clean_scripts()
     test_asset_drift_is_reported()
     test_repo_scripts_audit_clean()
+    test_docstring_gate_token_does_not_bypass_write_warning()
     print("script_auditor tests passed")

@@ -37,9 +37,9 @@ CLI promote propose \
   --candidate-id wp-... \
   --scope both --mode additive \
   --target wiki/entities/Kotlin.md --replacement /tmp/kotlin.md \
-  --target wiki/wings/upsight-server.md --replacement /tmp/wing.md \
+  --target wiki/wings/example-service.md --replacement /tmp/wing.md \
   --drawer-slug kotlin-kover --auto-drawer \
-  --evidence '12-claude-macbook/memory_corrections.md:10:## 2026-12-10 — Kotlin Kover issue' \
+  --evidence '12-<agentId>/memory_corrections.md:10:## 2026-12-10 — Kotlin Kover issue' \
   --json
 ```
 

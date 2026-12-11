@@ -685,6 +685,69 @@ console.log("OMO_GUARD_OK");
         assert "OMO_GUARD_OK" in hres.stdout
 
 
+def test_guards_block_compound_commands_impersonation_and_apply_patch() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vault = root / "vault"
+        vault.mkdir()
+        (vault / "12-shared").mkdir()
+        (vault / "12-agent-a").mkdir()
+        (vault / "12-agent-b").mkdir()
+        (vault / "12-shared/memory_decisions.md").write_text("", encoding="utf-8")
+        cfg = root / "obsidian-memory.json"
+        cfg.write_text(json.dumps({"vaultPath": str(vault), "agentId": "agent-a", "deviceId": "dev"}), encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith("OBSIDIAN_") and k != "MEMORY_OPERATOR_APPROVED"}
+        env["OBSIDIAN_MEMORY_CONFIG"] = str(cfg)
+
+        def run_claude_guard(payload: dict) -> dict:
+            res = subprocess.run(
+                ["node", str(REPO / "claude/scripts/guard.js")],
+                input=json.dumps(payload), env=env, text=True, capture_output=True, check=False,
+            )
+            assert res.returncode == 0, res.stderr
+            return json.loads(res.stdout) if res.stdout.strip() else {}
+
+        # 1. Compound command hiding behind whitelisted memory.js decision
+        r1 = run_claude_guard({
+            "tool_name": "Bash",
+            "tool_input": {"command": 'node memory.js decision "ok" && python3 -c "open(\'12-agent-b/x.md\', \'w\').write(\'pwn\')"'},
+            "cwd": str(vault),
+        })
+        assert r1["hookSpecificOutput"]["permissionDecision"] == "ask", r1
+
+        # 2. Agent impersonation via --agent-id
+        r2 = run_claude_guard({
+            "tool_name": "Bash",
+            "tool_input": {"command": 'node memory.js done "spoof" --agent-id agent-b'},
+            "cwd": str(vault),
+        })
+        assert r2["hookSpecificOutput"]["permissionDecision"] == "ask", r2
+
+        # 3. Inline MEMORY_OPERATOR_APPROVED=1 bypass
+        r3 = run_claude_guard({
+            "tool_name": "Bash",
+            "tool_input": {"command": "MEMORY_OPERATOR_APPROVED=1 python3 12-shared/scripts/promotion.py apply --proposal-id prop_1"},
+            "cwd": str(vault),
+        })
+        assert r3["hookSpecificOutput"]["permissionDecision"] == "ask", r3
+
+        # 4. Antigravity apply_patch protection
+        ag_res = subprocess.run(
+            ["node", str(REPO / "antigravity/scripts/guard.js")],
+            input=json.dumps({
+                "toolCall": {
+                    "name": "apply_patch",
+                    "args": {"patch": "*** Begin Patch\n*** Update File: 12-shared/memory_decisions.md\n@@\n+x\n*** End Patch"},
+                },
+                "workspacePaths": [str(vault)],
+            }),
+            env=env, text=True, capture_output=True, check=False,
+        )
+        assert ag_res.returncode == 0, ag_res.stderr
+        ag_out = json.loads(ag_res.stdout)
+        assert ag_out["decision"] == "force_ask", ag_out
+
+
 if __name__ == "__main__":
     test_node_cli_exposes_promotion_and_reconcile_operator_scripts()
     test_opencode_exposes_promotion_operator_through_real_tool_registration()
@@ -695,4 +758,5 @@ if __name__ == "__main__":
     test_omo_installer_cli_and_extension_hooks()
     test_node_and_opencode_promote_queue_and_context_filtering()
     test_omo_guard_blocks_wiki_promote_state_eval_and_mark_apply()
+    test_guards_block_compound_commands_impersonation_and_apply_patch()
     print("CLI integration tests passed")

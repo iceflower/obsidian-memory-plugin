@@ -9,18 +9,20 @@ import re
 import sys
 from pathlib import Path
 
+from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter
+
 
 class RecallError(RuntimeError):
     """Recall arguments or vault discovery are invalid."""
 
 
 def parse_frontmatter(text: str) -> dict[str, str]:
-    match = re.match(r"\A---\s*\n(.*?)\n---(?:\s*\n|\Z)", text, re.DOTALL)
+    match = FRONTMATTER_RE.match(text)
     if not match:
         return {}
     fields: dict[str, str] = {}
     for line in match.group(1).splitlines():
-        if line.startswith((" ", "\t")) or ":" not in line:
+        if line.startswith((" ", "\t", "-")) or ":" not in line:
             continue
         key, value = line.split(":", 1)
         fields[key.strip()] = value.strip().strip('"').strip("'")
@@ -64,11 +66,16 @@ TYPE_ALIASES = {
     "wiki": "wiki",
 }
 SOURCE_PRIORITY = {"memory_active": 50, "corrections": 40, "decisions": 30, "lesson": 20, "wiki": 10}
-EXCLUDED_STATUSES = {"superseded", "archived", "review", "draft", "pending"}
+EXCLUDED_STATUSES = {"superseded", "archived", "review", "draft", "pending", "locked", "stale", "weakened", "deprecated"}
+EXCLUDED_WIKI_FILES = {"AGENTS.md", "CLAUDE.md", "index.md", "log.md"}
 
 
 def candidate_paths(vault_root: Path, agent_id: str) -> list[tuple[Path, str]]:
-    private = vault_root / f"12-{agent_id}"
+    vault_root = vault_root.expanduser().resolve()
+    try:
+        private = resolve_private_root(vault_root, agent_id)
+    except ValueError:
+        private = vault_root / f"12-{agent_id}"
     candidates = [
         (private / "memory_active.md", "memory_active"),
         (private / "memory_corrections.md", "corrections"),
@@ -79,17 +86,34 @@ def candidate_paths(vault_root: Path, agent_id: str) -> list[tuple[Path, str]]:
         candidates.extend((path, "lesson") for path in sorted(lessons.rglob("*.md")) if path.name.casefold() != "readme.md")
     wiki = vault_root / "wiki"
     if wiki.is_dir():
-        candidates.extend((path, "wiki") for path in sorted(wiki.rglob("*.md")))
+        for path in sorted(wiki.rglob("*.md")):
+            wiki_rel = path.relative_to(wiki)
+            if wiki_rel.parts[0] == "drawers" or wiki_rel.as_posix() in EXCLUDED_WIKI_FILES:
+                continue
+            candidates.append((path, "wiki"))
     return candidates
 
 
 def allowed_source(path: Path, vault_root: Path, agent_id: str, result_type: str) -> bool:
+    vault_root = vault_root.expanduser().resolve()
     if result_type in {"memory_active", "corrections", "lesson"}:
-        allowed_root = vault_root / f"12-{agent_id}"
+        try:
+            allowed_root = resolve_private_root(vault_root, agent_id)
+        except ValueError:
+            return False
     elif result_type == "decisions":
         allowed_root = vault_root / "12-shared"
     else:
         allowed_root = vault_root / "wiki"
+        try:
+            wiki_rel = path.resolve().relative_to(allowed_root)
+        except (OSError, ValueError):
+            try:
+                wiki_rel = path.relative_to(allowed_root)
+            except ValueError:
+                return False
+        if wiki_rel.parts and (wiki_rel.parts[0] == "drawers" or wiki_rel.as_posix() in EXCLUDED_WIKI_FILES):
+            return False
     try:
         root_relative = allowed_root.relative_to(vault_root)
     except ValueError:
@@ -115,6 +139,7 @@ def recall(
     type: str | None = None,
     limit: int = 10,
 ) -> list[dict[str, object]]:
+    vault_root = vault_root.expanduser().resolve()
     query_terms = tokens(query)
     if not query_terms:
         raise RecallError("query must contain at least one lexical term")
@@ -134,14 +159,17 @@ def recall(
         text = path.read_text(encoding="utf-8")
         fields = parse_frontmatter(text)
         status = fields.get("status", "active").casefold()
-        if status in EXCLUDED_STATUSES:
+        if fields.get("type", "").casefold() == "drawer" or status in EXCLUDED_STATUSES:
             continue
         if result_type == "lesson" and (status != "active" or fields.get("human_reviewed", "false").casefold() != "true"):
             continue
+        body = strip_frontmatter(text)
+        fm_match = FRONTMATTER_RE.match(text)
+        fm_lines = len(text[: fm_match.end()].splitlines()) if fm_match else 0
         if result_type == "decisions":
             entries = []
             for line_number, line in enumerate(text.splitlines(), 1):
-                if not line.strip().startswith("- "):
+                if line_number <= fm_lines or not line.strip().startswith("- "):
                     continue
                 status_match = re.search(r"\bStatus:\s*([A-Za-z_-]+)", line, flags=re.IGNORECASE)
                 date_match = re.match(r"\s*-\s*(\d{4}-\d{2}-\d{2})", line)
@@ -154,13 +182,14 @@ def recall(
                     )
                 )
         else:
-            entries = [(text, status, fields.get("updated") or fields.get("created") or fields.get("session_date", ""), None)]
+            entries = [(body, status, fields.get("updated") or fields.get("created") or fields.get("session_date", ""), None)]
         relative = path.relative_to(vault_root).as_posix()
+        title_hint = fields.get("title", "")
         for entry_text, entry_status, entry_updated, line_number in entries:
             if entry_status in EXCLUDED_STATUSES:
                 continue
-            lowered = entry_text.casefold()
-            if not all(term in lowered for term in query_terms):
+            searchable = f"{relative}\n{title_hint}\n{entry_text}".casefold()
+            if not all(term in searchable for term in query_terms):
                 continue
             hits.append(
                 {

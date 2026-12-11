@@ -96,20 +96,21 @@ def owner_key(agent_id: str, device_id: str) -> str:
 
 
 def _lock_dir(root: Path, name: str) -> Path:
-    base = root / LOCKS_DIR
     cursor = root
-    for part in LOCKS_DIR.parts:
+    for part in (*LOCKS_DIR.parts, lock_slug(name)):
         cursor = cursor / part
         if cursor.is_symlink():
             raise LockError("lock directory path contains a symlink")
-    return base / lock_slug(name)
+    return cursor
 
 
 def _read_records(directory: Path) -> list[dict]:
     records = []
-    if not directory.is_dir():
+    if directory.is_symlink() or not directory.is_dir():
         return records
     for path in sorted(directory.glob("*.json")):
+        if path.is_symlink():
+            continue
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -135,20 +136,24 @@ def _sort_key(record: dict) -> tuple:
     return (acquired, record.get("owner", ""))
 
 
-def lock_state(root: Path, name: str, now: dt.datetime | None = None) -> dict:
-    now = now or _now()
-    records = _read_records(_lock_dir(root, name))
+def _evaluate_records(name: str, slug: str, records: list[dict], now: dt.datetime) -> dict:
     live = sorted((r for r in records if _is_live(r, now)), key=_sort_key)
     winner = live[0] if live else None
     return {
         "name": name,
-        "slug": lock_slug(name),
+        "slug": slug,
         "holder": winner.get("owner") if winner else None,
         "winner": {k: v for k, v in winner.items() if not k.startswith("_")} if winner else None,
         "contenders": [r.get("owner") for r in live[1:]],
         "records": [{k: v for k, v in r.items() if not k.startswith("_")} for r in records],
         "state": "free" if not winner else winner.get("status"),
     }
+
+
+def lock_state(root: Path, name: str, now: dt.datetime | None = None) -> dict:
+    now = now or _now()
+    records = _read_records(_lock_dir(root, name))
+    return _evaluate_records(name, lock_slug(name), records, now)
 
 
 def _write_record(root: Path, name: str, record: dict) -> Path:
@@ -171,6 +176,8 @@ def _write_record(root: Path, name: str, record: dict) -> Path:
 
 def _own_record(root: Path, name: str, owner: str) -> dict | None:
     path = _lock_dir(root, name) / f"{owner}.json"
+    if path.is_symlink():
+        raise LockError("lock record is a symlink")
     if not path.is_file():
         return None
     try:
@@ -227,6 +234,8 @@ def _finish(root: Path, name: str, *, agent_id: str, device_id: str, status: str
     mine = _own_record(root, name, owner)
     if not mine or mine.get("status") not in LIVE:
         raise LockError(f"no live record of {owner} for lock {name!r}")
+    if status == "released" and mine.get("status") == "completed":
+        raise LockError(f"lock {name!r} is completed and cannot be released")
     if status == "completed":
         state = lock_state(root, name, now)
         if state["holder"] != owner:
@@ -267,14 +276,14 @@ def list_locks(root: Path, now: dt.datetime | None = None) -> list[dict]:
     now = now or _now()
     base = root / LOCKS_DIR
     out = []
-    if not base.is_dir():
+    if base.is_symlink() or not base.is_dir():
         return out
-    for directory in sorted(p for p in base.iterdir() if p.is_dir()):
+    for directory in sorted(p for p in base.iterdir() if not p.is_symlink() and p.is_dir()):
         records = _read_records(directory)
         if not records:
             continue
-        name = records[0].get("lock") or directory.name
-        state = lock_state(root, name, now)
+        name = next((str(r.get("lock")) for r in records if r.get("lock")), directory.name)
+        state = _evaluate_records(name, directory.name, records, now)
         out.append({"name": name, "state": state["state"], "holder": state["holder"], "contenders": state["contenders"], "records": len(records)})
     return out
 

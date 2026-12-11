@@ -8,7 +8,15 @@
 const fs = require("fs");
 const { argValue, core, out, readStdinJson } = require("./_runtime");
 
-const WRITE_TOOLS = /^(write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|delete_file|move_file|edit_notebook)$/;
+const WRITE_TOOLS = /^(write_file|write_to_file|create_file|edit_file|replace_file_content|multi_replace_file_content|apply_patch|delete_file|move_file|edit_notebook)$/;
+
+function patchPaths(patch) {
+  const paths = [];
+  for (const m of String(patch || "").matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to):\s*(.+?)\s*$/gm)) {
+    if (m[1]) paths.push(m[1].trim());
+  }
+  return paths;
+}
 
 function parseTranscript(file) {
   const { clip } = core("autosave.js");
@@ -38,7 +46,10 @@ function parseTranscript(file) {
         const args = {};
         for (const [k, v] of Object.entries(c.args || {})) args[k] = argValue(v);
         if (WRITE_TOOLS.test(c.name)) {
-          const p = args.Path || args.TargetFile || args.AbsolutePath || args.FilePath;
+          if (c.name === "apply_patch") {
+            for (const pp of patchPaths(args.patch || args.patchText || args.input || args.Patch)) t.files.add(pp);
+          }
+          const p = args.Path || args.TargetFile || args.AbsolutePath || args.FilePath || args.path || args.file_path || args.target_file;
           if (p) t.files.add(String(p));
         }
         if (c.name === "run_command" && args.CommandLine) {

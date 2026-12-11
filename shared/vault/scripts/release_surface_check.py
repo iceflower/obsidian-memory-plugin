@@ -23,7 +23,10 @@ class Finding:
 
 
 def run_git(path: Path, args: list[str]) -> tuple[int, str, str]:
-    result = subprocess.run(["git", "-C", str(path), *args], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        result = subprocess.run(["git", "-C", str(path), *args], check=False, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except FileNotFoundError:
+        return 127, "", "git executable not found"
     return result.returncode, result.stdout.rstrip("\n"), result.stderr.strip()
 
 
@@ -74,8 +77,10 @@ def check_remote(checks: list[dict[str, str]], repo: dict[str, Any], expected: s
         add_check(checks, "expected_remote", "blocker", f"remote does not contain `{expected}`")
 
 
-def check_dirty(checks: list[dict[str, str]], repo: dict[str, Any]) -> None:
-    if repo.get("dirty"):
+def check_dirty(checks: list[dict[str, str]], repo: dict[str, Any], is_git: bool = True) -> None:
+    if not is_git:
+        add_check(checks, "dirty_release_surface", "not_applicable", "directory is not a git repository")
+    elif repo.get("dirty"):
         add_check(checks, "dirty_release_surface", "blocker", "release surface has dirty/staged files")
     else:
         add_check(checks, "dirty_release_surface", "pass", "release surface is clean")
@@ -83,11 +88,16 @@ def check_dirty(checks: list[dict[str, str]], repo: dict[str, Any]) -> None:
 
 def vault_surface(root: Path) -> tuple[list[dict[str, Any]], list[str]]:
     checks: list[dict[str, str]] = []
-    for marker in ("wiki/CLAUDE.md", "12-shared/"):
-        add_check(checks, f"marker_{marker}", "pass" if (root / marker).exists() else "blocker", f"required marker `{marker}`")
+    if not root.exists():
+        add_check(checks, "surface_exists", "blocker", "vault path does not exist")
+        return [surface("vault", root, checks)], ["verify vault path before release check"]
+    has_wiki_schema = (root / "wiki/AGENTS.md").is_file() or (root / "wiki/CLAUDE.md").is_file()
+    add_check(checks, "marker_wiki_schema", "pass" if has_wiki_schema else "blocker", "required marker `wiki/AGENTS.md` or `wiki/CLAUDE.md`")
+    add_check(checks, "marker_12-shared/", "pass" if (root / "12-shared/").exists() else "blocker", "required marker `12-shared/`")
     info = repo_info(root)
-    check_dirty(checks, info)
-    plugin_status = git(root, ["status", "--short", "--", ".obsidian/plugins"])
+    is_git = repo_root(root) is not None
+    check_dirty(checks, info, is_git=is_git)
+    plugin_status = git(root, ["status", "--short", "--", ".obsidian/plugins"]) if is_git else ""
     add_check(checks, "obsidian_plugins_drift", "warn" if plugin_status.strip() else "pass", ".obsidian/plugins drift is warn-only")
     return [surface("vault", root, checks)], ["git status --short --branch", "run local wiki/provenance/bridge checks"]
 
@@ -101,14 +111,18 @@ def public_skill_surface(standalone: Path, monorepo: Path | None) -> tuple[list[
     surfaces: list[dict[str, Any]] = []
     for name, path, expected in (("standalone", standalone, "obsidian-memory"), ("monorepo", monorepo, "agents")):
         checks: list[dict[str, str]] = []
-        if path is None or not path.exists():
-            add_check(checks, "surface_exists", "not_applicable", "surface path does not exist")
-            surfaces.append(surface(name, path or Path("(not configured)"), checks))
+        if path is None:
+            add_check(checks, "surface_exists", "not_applicable", "surface path is not configured")
+            surfaces.append(surface(name, Path("(not configured)"), checks))
+            continue
+        if not path.exists():
+            add_check(checks, "surface_exists", "blocker", "surface path does not exist")
+            surfaces.append(surface(name, path, checks))
             continue
         info = repo_info(path)
         add_check(checks, "surface_exists", "pass", "surface path exists")
         check_remote(checks, info, expected)
-        check_dirty(checks, info)
+        check_dirty(checks, info, is_git=repo_root(path) is not None)
         readme = read_text(path / "README.md")
         first = "\n".join(readme.splitlines()[:160])
         has_core = readme_has(first, ["memory", "obsidian"])
@@ -116,7 +130,7 @@ def public_skill_surface(standalone: Path, monorepo: Path | None) -> tuple[list[
         has_graph = readme_has(first, ["graph", "bridge"])
         has_control_tower = readme_has(first, ["control tower", "workflow discipline", "release status"])
         has_quick_start = readme_has(first, ["quick start", "smoke start", "install", "установка"])
-        has_license = (path / "LICENSE").exists()
+        has_license = (path / "LICENSE").exists() or (path / "LICENSE.upstream").exists()
         has_agents = (path / "AGENTS.md").exists()
         add_check(checks, "readme_core_system", "pass" if has_core else "blocker", "README first 160 lines mention core system" if has_core else "README first 160 lines do not mention core system")
         add_check(checks, "readme_hooks", "pass" if has_hooks else "warn", "README mentions hooks" if has_hooks else "README does not mention hooks")
@@ -191,7 +205,7 @@ def main() -> None:
     fmt = ap.add_mutually_exclusive_group()
     fmt.add_argument("--md", action="store_true")
     fmt.add_argument("--json", action="store_true")
-    ap.add_argument("--root", default=str(vault_root()))
+    ap.add_argument("--root", "--vault", dest="root", default=str(vault_root()))
     ap.add_argument("--standalone", default=".")
     ap.add_argument("--monorepo", default="")
     args = ap.parse_args()

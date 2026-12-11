@@ -129,10 +129,11 @@ def propose(vault_root: Path, runtime_root: Path, source: str, agent_id: str) ->
     promotion.ensure_runtime_root(root, runtime_root)
     if not source.startswith(DRAWERS.as_posix() + "/"):
         raise memory_consolidate.ConsolidationError("compile_drawers only accepts sources under wiki/drawers/")
-    fields = memory_consolidate.parse_frontmatter((root / source).read_text(encoding="utf-8")) if (root / source).is_file() else {}
-    if fields and fields.get("type") != "drawer":
+    source_rel, resolved_source = memory_consolidate.source_path(root, source, agent_id)
+    fields = memory_consolidate.parse_frontmatter(resolved_source.read_text(encoding="utf-8"))
+    if not fields or fields.get("type") != "drawer":
         raise memory_consolidate.ConsolidationError("source is not type: drawer")
-    return memory_consolidate.consolidate(vault_root=root, runtime_root=runtime_root, source=source, agent_id=agent_id)
+    return memory_consolidate.consolidate(vault_root=root, runtime_root=runtime_root, source=source_rel, agent_id=agent_id)
 
 
 def render_md(report: dict) -> str:
@@ -162,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Review drawer-to-wing compile candidates")
     parser.add_argument("command", nargs="?", choices=["list", "propose"], default="list")
     parser.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
-    parser.add_argument("--runtime-root", type=Path)
+    parser.add_argument("--runtime-root", "--runtime", dest="runtime_root", type=Path)
     parser.add_argument("--agent-id", "--agent", dest="agent_id", default=os.environ.get("OBSIDIAN_AGENT_ID", ""))
     parser.add_argument("--source", help="vault-relative drawer path for propose")
     parser.add_argument("--json", action="store_true")

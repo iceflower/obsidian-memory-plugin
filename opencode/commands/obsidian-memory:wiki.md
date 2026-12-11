@@ -3,7 +3,7 @@ description: Operate the Obsidian vault LLM Wiki — INGEST / PROMOTE / QUERY / 
 ---
 
 Request: $ARGUMENTS
-(If empty, ask in one sentence what to do — ingest / query / lint / graph review.)
+(If empty, ask in one sentence what to do — ingest / promote / query / lint / graph review.)
 
 > The agent is the operator. Obsidian is the IDE. The wiki is the codebase.
 
@@ -30,7 +30,7 @@ When ingesting multiple sources at once, finish one completely first to lock the
 4. If 3+ sources were woven together or the question recurs, **propose** creating `wiki/synthesis/synthesis-{topic}.md` (create + index + log only after approval).
 5. If the wiki lacks the content, say so. When filling in with general knowledge, clearly distinguish it from wiki evidence.
 6. Write vault entries and respond to the user in the configured language (`Language:` line of the memory context).
-7. If search missed a page that turned out to answer the question, propose recording it: `memory_op` name=retrieval_eval args="record-miss --query … --expected-path <page> --reason …" (dry-run; `--apply` with `MEMORY_OPERATOR_APPROVED=1` after approval).
+7. If search missed a page that turned out to answer the question, propose recording it: `memory_op` name=retrieval_eval args="record-miss --query … --expected-path <page> --reason …" (dry-run; `--apply` and `approved=true` after user approval).
 
 ## LINT — check
 `memory_wiki_lint` (canonical-read-only; json, staleDays, noGraph; also refreshes derived `12-shared/graph/graphify-out/`) for structure, `memory_op` name=wiki_review for semantic-review candidates. Summarize and report the results; agree on the scope with the user before fixing anything directly. Record meaningful LINT runs and fixes in `wiki/log.md` as a `LINT` entry.
@@ -38,7 +38,7 @@ When ingesting multiple sources at once, finish one completely first to lock the
 ## RECONCILE — review newer evidence
 1. `memory_op` name=wiki_reconcile args="candidates --vault <vault>" and read the source and target pages.
 2. For `support` or `conflict`, create no edit. For `newer_evidence` or `supersede`, author an exact replacement and use `wiki_reconcile propose` with path+line+verbatim evidence.
-3. Review with `memory_op` name=promotion args="show ...". Only after user approval use `promotion approve` and `promotion apply` with `MEMORY_OPERATOR_APPROVED=1`.
+3. Review with `memory_op` name=promotion args="show ...". Only after user approval run `memory_op` `promotion approve` and `promotion apply` with `approved=true`.
 4. Target, index, and log move together. Supersession preserves History or supersession metadata.
 
 ## PROMOTE — distill agent memory into the wiki

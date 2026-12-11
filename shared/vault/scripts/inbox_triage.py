@@ -41,8 +41,11 @@ def _next_command(bucket: str, row: dict) -> str:
     if bucket == "needs_intake":
         return f"op raw_inbox_import plan '{path}'"
     if bucket == "needs_conversion":
-        if Path(path).suffix.lower() == ".pdf":
+        suffix = Path(path).suffix.lower()
+        if suffix == ".pdf":
             return "op pdf_conversion_plan"
+        if suffix in multimodal_ingest.SOURCE_TYPES:
+            return f"op multimodal_ingest \"'{path}' --allow '{path}'\""
         return f"op raw_inbox_import plan '{path}'"
     if bucket == "needs_summary":
         return f"INGEST: read {row.get('converted_path', '')} and write {row.get('wiki_summary_path', '')}"

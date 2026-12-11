@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,10 @@ def lesson_record(path: Path, root: Path, blocked_paths: set[str]) -> dict[str, 
         classification = "blocked"
         action = "resolve_blocker"
         reason = "lesson_lint contains a blocker finding"
+    elif status == "deprecated":
+        classification = "deprecated"
+        action = "none"
+        reason = "lesson is already deprecated"
     elif contradicted > confirmed or status == "weakened":
         classification = "deprecated_candidate"
         action = "consider_deprecate"
@@ -61,10 +66,23 @@ def lesson_record(path: Path, root: Path, blocked_paths: set[str]) -> dict[str, 
         reason = "draft case needs review before promotion"
     elif lesson_type == "case" and status == "active":
         classification = "active_case"
+        action = "human_review" if not human_reviewed else "monitor"
+        reason = "active case requires review" if not human_reviewed else "active case is monitored (not promoted automatically)"
+    elif lesson_type in {"pattern", "principle"} and status == "active":
+        if not human_reviewed:
+            classification = "blocked"
+            action = "human_review"
+            reason = f"active {lesson_type} requires human_reviewed: true"
+        else:
+            classification = f"active_{lesson_type}"
+            action = "none"
+            reason = f"active {lesson_type} is human-reviewed"
+    elif lesson_type in {"pattern", "principle"} and status == "draft":
+        classification = f"draft_{lesson_type}"
         action = "human_review" if not human_reviewed else "keep_draft"
-        reason = "active case is not promoted automatically"
+        reason = f"draft {lesson_type} needs review before activation"
     else:
-        classification = "blocked" if not human_reviewed and lesson_type in {"pattern", "principle"} and status == "active" else "draft_case"
+        classification = "draft_case"
         action = "human_review" if not human_reviewed else "keep_draft"
         reason = "review is required before further use"
 
@@ -92,7 +110,7 @@ def lesson_record(path: Path, root: Path, blocked_paths: set[str]) -> dict[str, 
 def promotion_groups(lessons: list[dict[str, Any]]) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = {}
     for lesson in lessons:
-        if lesson["type"] != "case":
+        if lesson["type"] != "case" or lesson.get("status") in {"deprecated", "weakened"}:
             continue
         anchors = lesson.get("anchors", {})
         key = "|".join([anchors.get("domain", ""), anchors.get("purpose", ""), anchors.get("method", "")])
@@ -116,10 +134,15 @@ def promotion_groups(lessons: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def collect(root: Path, agent: str = "agent") -> dict[str, Any]:
-    lint_findings = lint(root, agent)
+def collect(root: Path, agent: str | None = None) -> dict[str, Any]:
+    resolved_agent = agent if agent is not None else (os.environ.get("OBSIDIAN_AGENT_ID") or "agent")
+    lint_findings = lint(root, resolved_agent)
     blocked_paths = {item.file for item in lint_findings if item.severity == "blocker"}
-    lessons = [lesson_record(path, root, blocked_paths) for path in lesson_files(root, agent)]
+    try:
+        files = lesson_files(root, resolved_agent)
+    except ValueError:
+        files = []
+    lessons = [lesson_record(path, root, blocked_paths) for path in files]
     groups = promotion_groups(lessons)
     group_ids = {lesson_id for group in groups if group["eligible_for_pattern_review"] for lesson_id in group["case_ids"]}
     for lesson in lessons:
@@ -138,16 +161,24 @@ def collect(root: Path, agent: str = "agent") -> dict[str, Any]:
         "lint_blockers": len(blocked_paths),
     }
     findings: list[Finding] = []
+    reviewed_blocker_paths: set[str] = set()
     for item in lint_findings:
         if item.severity == "blocker":
             findings.append(Finding("blocker", "lesson_lint_blocker", f"{item.file}: {item.issue}"))
+            if "human_reviewed" in item.issue:
+                reviewed_blocker_paths.add(item.file)
     for lesson in lessons:
-        if lesson["type"] in {"pattern", "principle"} and lesson["status"] == "active" and not lesson["human_reviewed"]:
+        if (
+            lesson["type"] in {"pattern", "principle"}
+            and lesson["status"] == "active"
+            and not lesson["human_reviewed"]
+            and lesson["path"] not in reviewed_blocker_paths
+        ):
             findings.append(Finding("blocker", "active_unreviewed_lesson", f"{lesson['id']} active without human_reviewed:true"))
     return {
         "schema_version": SCHEMA_VERSION,
         "mode": "dry-run",
-        "agent": agent,
+        "agent": resolved_agent,
         "summary": summary,
         "lessons": lessons,
         "promotion_groups": groups,
@@ -189,7 +220,7 @@ def main() -> None:
     fmt.add_argument("--md", action="store_true")
     fmt.add_argument("--json", action="store_true")
     ap.add_argument("--root", "--vault", dest="root", default=str(vault_root()))
-    ap.add_argument("--agent", default="agent")
+    ap.add_argument("--agent", default=os.environ.get("OBSIDIAN_AGENT_ID") or "agent")
     args = ap.parse_args()
 
     report = collect(Path(args.root).resolve(), args.agent)

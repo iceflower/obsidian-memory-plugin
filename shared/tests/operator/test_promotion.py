@@ -195,15 +195,19 @@ def test_default_runtime_root_is_outside_vault_and_honors_override() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         vault = root / "vault"
-        runtime = promotion.default_runtime_root(vault)
-        assert vault.resolve() not in runtime.resolve().parents
-        assert ".obsidian-memory" in runtime.parts
-        override = root / "custom-runtime"
-        os.environ["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = str(override)
+        prev = os.environ.pop("OBSIDIAN_MEMORY_RUNTIME_ROOT", None)
         try:
+            runtime = promotion.default_runtime_root(vault)
+            assert vault.resolve() not in runtime.resolve().parents
+            assert ".obsidian-memory" in runtime.parts
+            override = root / "custom-runtime"
+            os.environ["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = str(override)
             assert promotion.default_runtime_root(vault) == override.resolve()
         finally:
-            del os.environ["OBSIDIAN_MEMORY_RUNTIME_ROOT"]
+            if prev is None:
+                os.environ.pop("OBSIDIAN_MEMORY_RUNTIME_ROOT", None)
+            else:
+                os.environ["OBSIDIAN_MEMORY_RUNTIME_ROOT"] = prev
 
 
 def test_stale_target_aborts_every_canonical_change() -> None:

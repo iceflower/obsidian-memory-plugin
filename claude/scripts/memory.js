@@ -29,23 +29,43 @@
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
-const { execFileSync } = require("child_process");
-const { ensureFile, isInside, loadSettings, parseJson, readSafe, runtimeRoot, today, toolEnv } = require("./lib");
+const { execFileSync, spawnSync } = require("child_process");
+const { ensureFile, isInside, loadSettings, parseJson, readExisting, readSafe, runtimeRoot, today, toolEnv, writeAtomic } = require("./lib");
 
 const S = loadSettings();
+
+const BOOL_FLAGS = new Set(["all", "no-promote", "apply", "update-tools", "json", "no-graph", "no-hash"]);
 
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
+  let stopFlags = false;
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
+    if (stopFlags) {
+      positional.push(a);
+      continue;
+    }
+    if (a === "--") {
+      stopFlags = true;
+      continue;
+    }
     if (a.startsWith("--")) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (next === undefined || next.startsWith("--")) flags[key] = true;
-      else {
-        flags[key] = next;
-        i += 1;
+      const eq = a.indexOf("=");
+      if (eq !== -1) {
+        const key = a.slice(2, eq);
+        const val = a.slice(eq + 1);
+        flags[key] = BOOL_FLAGS.has(key) ? !/^(false|0|no)$/i.test(val) : val;
+      } else {
+        const key = a.slice(2);
+        if (BOOL_FLAGS.has(key)) {
+          flags[key] = true;
+        } else {
+          const next = argv[i + 1];
+          if (next === undefined) fail(`flag --${key} requires a value`);
+          flags[key] = next;
+          i += 1;
+        }
       }
     } else positional.push(a);
   }
@@ -95,10 +115,9 @@ function oneLine(text) {
 }
 
 function bumpUpdated(md) {
-  if (/^---\n[\s\S]*?\n---/.test(md) && /^updated:.*$/m.test(md)) {
-    return md.replace(/^updated:.*$/m, `updated: ${today()}`);
-  }
-  return md;
+  return md.replace(/^(---\r?\n[\s\S]*?\r?\n---(?=\r?\n|$))/, (fm) =>
+    /^updated:[ \t]*.*$/m.test(fm) ? fm.replace(/^updated:[ \t]*.*$/m, `updated: ${today()}`) : fm
+  );
 }
 
 // Insert `line` at the end of the `## heading` section (before the next ## or EOF).
@@ -160,7 +179,7 @@ function writeActive(heading, text, flags = {}) {
   const day = today();
   const clean = oneLine(text);
   const line = heading === "Recently Done" ? `- ${day}: ${clean}` : `- ${clean}`;
-  fs.writeFileSync(file, bumpUpdated(appendToSection(readSafe(file), heading, line)), "utf8");
+  writeAtomic(file, bumpUpdated(appendToSection(readExisting(file), heading, line)));
   const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
   if (heading === "Recently Done") enqueuePromote("done", relFile, day, clean.slice(0, 80), clean, flags);
   return `${path.relative(S.vaultPath, file)} [${heading}] ← ${line}`;
@@ -168,34 +187,37 @@ function writeActive(heading, text, flags = {}) {
 
 function decision(text, by, flags = {}) {
   init();
+  if (by !== undefined && (typeof by !== "string" || !by.trim())) fail("flag --by requires a string value (user|agent|source)");
   const attribution = ["user", "agent", "source"].includes(by) ? by : "agent";
   const day = today();
   const clean = oneLine(text);
   const body = clean.replace(/\s*\.?$/, ".");
   const line = `- ${day}: ${body} Attribution: ${attribution} (${S.agentId}). Status: active.`;
   const file = P.decisions();
-  const current = readSafe(file);
-  fs.writeFileSync(file, `${bumpUpdated(current)}${current.endsWith("\n") ? "" : "\n"}${line}\n`, "utf8");
+  const current = readExisting(file);
+  writeAtomic(file, `${bumpUpdated(current)}${current.endsWith("\n") ? "" : "\n"}${line}\n`);
   const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
   enqueuePromote("decision", relFile, day, clean.slice(0, 80), clean, flags);
   return `${path.relative(S.vaultPath, file)} ← ${line}`;
 }
 
 function correction(f) {
-  if (!f.title || !f.error || !f.fix) fail("correction needs --title, --error and --fix (plus optional --context, --cause)");
+  if (typeof f.title !== "string" || !f.title.trim() || typeof f.error !== "string" || !f.error.trim() || typeof f.fix !== "string" || !f.fix.trim()) {
+    fail("correction needs string values for --title, --error and --fix (plus optional --context, --cause)");
+  }
   init();
   const day = today();
   const title = oneLine(f.title);
   const entry = [
     `## ${day} — ${title}`,
     `- Error: ${oneLine(f.error)}`,
-    `- Context: ${oneLine(f.context || "-")}`,
-    `- Root cause: ${oneLine(f.cause || "-")}`,
+    `- Context: ${oneLine(typeof f.context === "string" ? f.context : "-")}`,
+    `- Root cause: ${oneLine(typeof f.cause === "string" ? f.cause : "-")}`,
     `- Fix: ${oneLine(f.fix)}`,
     "",
   ].join("\n");
   const file = P.corrections();
-  const md = readSafe(file);
+  const md = readExisting(file);
   const marker = "<!-- entries below -->\n";
   let next;
   if (md.includes(marker)) next = md.replace(marker, `${marker}\n${entry}`);
@@ -203,7 +225,7 @@ function correction(f) {
     const idx = md.search(/^##\s+/m);
     next = idx === -1 ? `${md.replace(/\s*$/, "")}\n\n${entry}` : `${md.slice(0, idx)}${entry}\n${md.slice(idx)}`;
   }
-  fs.writeFileSync(file, next, "utf8");
+  writeAtomic(file, next);
   const relFile = path.relative(S.vaultPath, file).replace(/\\/g, "/");
   enqueuePromote("correction", relFile, day, title, `${title} | Error: ${oneLine(f.error)} | Fix: ${oneLine(f.fix)}`, f);
   return `${path.relative(S.vaultPath, file)} ← prepended "${title}"`;
@@ -211,37 +233,59 @@ function correction(f) {
 
 function backlog(text, f) {
   init();
-  const imp = f.impact || "M";
-  const eff = f.effort || "M";
-  const src = f.source || "session";
+  const imp = typeof f.impact === "string" ? f.impact : "M";
+  const eff = typeof f.effort === "string" ? f.effort : "M";
+  const src = typeof f.source === "string" ? f.source : "session";
   const line = `- [ ] ${oneLine(text)} — Impact: ${imp} | Effort: ${eff} | Source: ${src} | Added: ${today()}`;
   const file = P.backlog();
-  fs.writeFileSync(file, appendToSection(readSafe(file), "Active", line), "utf8");
+  writeAtomic(file, appendToSection(readExisting(file), "Active", line));
   return `${path.relative(S.vaultPath, file)} [Active] ← ${line}`;
 }
 
 function otherPrivateRoots(settings = S) {
+  const out = new Set();
   try {
-    return fs
-      .readdirSync(settings.vaultPath, { withFileTypes: true })
-      .filter((d) => d.isDirectory() && /^12-/.test(d.name) && d.name !== settings.sharedName && d.name !== settings.privateName)
-      .map((d) => d.name);
-  } catch {
-    return [];
+    for (const d of fs.readdirSync(settings.vaultPath, { withFileTypes: true })) {
+      let isDir = d.isDirectory();
+      if (!isDir && d.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(path.join(settings.vaultPath, d.name)).isDirectory();
+        } catch {}
+      }
+      if (isDir && /^12-/.test(d.name) && d.name !== settings.sharedName && d.name !== settings.privateName) {
+        out.add(d.name);
+      }
+    }
+  } catch {}
+  const routing = parseJson(readSafe(path.join(settings.sharedRoot, "memory_routing.json")), {});
+  if (routing && typeof routing.agents === "object") {
+    for (const [aid, info] of Object.entries(routing.agents)) {
+      if (aid === settings.agentId || !info || typeof info.vault_private_root !== "string") continue;
+      const relPriv = info.vault_private_root.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+      if (relPriv && relPriv !== settings.sharedName && relPriv !== settings.privateName && !relPriv.includes("..")) {
+        out.add(relPriv);
+      }
+    }
   }
+  return [...out];
 }
 
 function search(query, all) {
   requireVault();
   if (!query) fail("search needs a query");
-  const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash"];
+  const exclude = ["--exclude-dir=.obsidian", "--exclude-dir=.git", "--exclude-dir=.trash", "--exclude-dir=graphify-out"];
   if (!all) for (const d of otherPrivateRoots()) exclude.push(`--exclude-dir=${d}`);
+  const check = spawnSync("grep", ["-iE", "-e", query], { input: "", encoding: "utf8" });
+  if (check.error) throw check.error;
+  if (check.status !== 0 && check.status !== 1) {
+    fail((check.stderr || `invalid search regex: ${query}`).trim());
+  }
   // Limit the output at the SOURCE (cut + head in the pipeline), not after buffering it:
   // broad queries (e.g. "Java") can match tens of MB, which overflows execFileSync maxBuffer
   // (ENOBUFS). Pass the pattern via a shell variable and single-quote exclude dirs to avoid
   // quoting/injection issues.
   const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-  const script = `grep -rniE --include=*.md ${exclude.map((d) => shq(d)).join(" ")} "$OBSIDIAN_SEARCH_QUERY" . | cut -c1-400 | head -n 200`;
+  const script = `grep -rniE '--include=*.md' ${exclude.map((d) => shq(d)).join(" ")} -e "$OBSIDIAN_SEARCH_QUERY" . | cut -c1-400 | head -n 200`;
   try {
     const out = execFileSync("sh", ["-c", script], {
       cwd: S.vaultPath,
@@ -289,6 +333,7 @@ function py(script, args, cwd, { propagateExit = false } = {}) {
       cwd: cwd || S.vaultPath,
       encoding: "utf8",
       maxBuffer: 32 * 1024 * 1024,
+      timeout: 120000,
       env: toolEnv(S),
     }).trimEnd();
   } catch (e) {
@@ -378,7 +423,9 @@ function main() {
       break;
     case "lint": {
       const lintArgs = passthroughArgs();
-      out = py("12-shared/scripts/wiki_lint.py", lintArgs, undefined, { propagateExit: lintArgs.includes("--json") });
+      out = py("12-shared/scripts/wiki_lint.py", lintArgs, undefined, {
+        propagateExit: lintArgs.includes("--json") || lintArgs.includes("--strict"),
+      });
       break;
     }
     case "intake":
@@ -408,6 +455,12 @@ function main() {
     }
     case "recall": {
       if (!text) fail("recall needs a query");
+      if (flags.cwd !== undefined && typeof flags.cwd !== "string") fail("flag --cwd requires a path");
+      if (flags.vault !== undefined && typeof flags.vault !== "string") fail("flag --vault requires a path");
+      if (flags.type !== undefined && typeof flags.type !== "string") fail("flag --type requires a string value");
+      if (flags.limit !== undefined && (typeof flags.limit !== "string" || !/^\d+$/.test(flags.limit))) {
+        fail("flag --limit requires a positive integer");
+      }
       const recallArgs = [
         "--query", text,
         "--vault", typeof flags.vault === "string" ? flags.vault : S.vaultPath,
@@ -425,7 +478,8 @@ function main() {
       if (!OPS.includes(name)) fail(`unknown op "${name}". available: ${OPS.join(", ")}`);
       const agentOps = ["branch_close_pack", "bridge_health", "decision_review_board", "lesson_lint", "lesson_review_board"];
       if (agentOps.includes(name) && !opArgs.includes("--agent")) opArgs.push("--agent", S.agentId);
-      const propagateOp = opArgs.includes("--json") || name === "wiki_promote" || name === "promotion";
+      const exitOps = ["wiki_promote", "promotion", "lesson_lint", "git_raw_guard", "raw_provenance", "release_status", "release_surface_check", "memory_gates"];
+      const propagateOp = opArgs.includes("--json") || opArgs.includes("--apply") || exitOps.includes(name);
       out = py(`12-shared/scripts/${name}.py`, opArgs, undefined, { propagateExit: propagateOp });
       break;
     }
@@ -444,13 +498,13 @@ function main() {
     }
     case "gates": {
       const gatesArgs = ["check-all", ...passthroughArgs()];
-      out = py("12-shared/scripts/memory_gates.py", gatesArgs, undefined, { propagateExit: gatesArgs.includes("--json") });
+      out = py("12-shared/scripts/memory_gates.py", gatesArgs, undefined, { propagateExit: true });
       break;
     }
     case "auto-apply": {
       const args = passthroughArgs();
-      if (!args.length) args.push("plan");
-      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args], undefined, { propagateExit: args.includes("--json") });
+      if (!args.length || args[0].startsWith("-")) args.unshift("plan");
+      out = py("12-shared/scripts/auto_apply.py", ["--vault", S.vaultPath, "--agent-id", S.agentId, ...args], undefined, { propagateExit: true });
       break;
     }
     case "context":

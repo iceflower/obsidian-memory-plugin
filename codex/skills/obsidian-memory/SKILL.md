@@ -44,10 +44,10 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-promote`, `wiki-lin
 
 | Event | Action |
 |---|---|
-| SessionStart (startup/resume/clear/compact/fork) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools |
+| SessionStart (startup/resume/clear/compact/fork) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active `lessons` rules (`human_reviewed: true` or `auto_activated: true`) → repo-relevant sections of projects/repos/tools |
 | UserPromptSubmit / PostToolUse / Stop / PreCompact / SessionEnd | Record prompts, commands and patched files, and refresh a **draft** in `12-<agentId>/session-drafts/` (not canonical; skipped for trivial sessions) |
 | PostToolUse(`git push`) | Inject a memory-update reminder |
-| PreToolUse(`Bash`, `apply_patch`) | **Block** edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites and shared tool scripts (use the CLI instead) |
+| PreToolUse(`Bash`, `apply_patch`) | **Block** edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites, `12-shared/locks/`, shared tool scripts, `wiki_promote_state.jsonl`, or `obsidian-memory.json` (use the CLI instead) |
 
 Hooks run only after the user trusts them in `/hooks`. If memory context is missing at session start, tell the user to review the obsidian-memory hooks there.
 
@@ -105,7 +105,7 @@ Hooks run only after the user trusts them in `/hooks`. If memory context is miss
 
 ## Session drafts
 
-Files in `session-drafts/` with `status: draft` are non-canonical. Review them with `the `obsidian-memory:session-summary` skill`, promote to canonical files, and mark the draft `status: reviewed`.
+Files in `session-drafts/` with `status: draft` are non-canonical. Review them with the `obsidian-memory:session-summary` skill, promote to canonical files, and mark the draft `status: reviewed`.
 
 ## References (upstream)
 

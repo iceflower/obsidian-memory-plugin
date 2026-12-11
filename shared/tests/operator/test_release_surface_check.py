@@ -10,7 +10,8 @@ import tempfile
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
+TEST_PATH = Path(__file__).resolve()
+ROOT = next(candidate for candidate in (TEST_PATH.parents[1], TEST_PATH.parents[2] / "vault/scripts") if (candidate / "_operator_utils.py").is_file())
 SCRIPT = ROOT / "release_surface_check.py"
 SCRIPTS_DIR = SCRIPT.parent
 
@@ -90,8 +91,27 @@ def test_public_skill_warns_when_control_tower_is_hidden() -> None:
         assert any(f["code"] == "readme_control_tower" and f["severity"] == "warn" for f in report["findings"])
 
 
+def test_vault_profile_accepts_agents_md_and_missing_standalone_blocks() -> None:
+    module = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "obsidian-vault"
+        root.mkdir()
+        init_repo(root, "git@github.com:x/obsidian-vault.git")
+        (root / "wiki").mkdir()
+        (root / "wiki/AGENTS.md").write_text("# schema\n", encoding="utf-8")
+        (root / "12-shared").mkdir()
+        run(["git", "add", "."], root)
+        run(["git", "commit", "-m", "markers"], root)
+        args = argparse.Namespace(profile="vault", root=str(root), standalone="", monorepo="")
+        report = module.collect(args)
+        assert not any(f["severity"] == "blocker" for f in report["findings"]), report
+        missing = cli("--profile", "public-skill", "--standalone", str(Path(tmp) / "does-not-exist"), "--json")
+        assert missing.returncode == 2
+
+
 if __name__ == "__main__":
     test_vault_profile_passes_marker_detection_in_fixture()
     test_public_skill_missing_mandatory_files_blocks()
     test_public_skill_warns_when_control_tower_is_hidden()
+    test_vault_profile_accepts_agents_md_and_missing_standalone_blocks()
     print("release_surface_check tests passed")

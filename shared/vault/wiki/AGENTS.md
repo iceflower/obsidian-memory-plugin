@@ -44,11 +44,11 @@ Templates: `templates/wiki-*.md`, `drawer.md`, `wing-project.md`, `wing-person.m
 ```yaml
 ---
 title: "Page title"
-type: summary | entity | concept | synthesis | domain
+type: summary | entity | concept | synthesis | domain | wing | drawer
 created: YYYY-MM-DD
 updated: YYYY-MM-DDTHH:MM
 domain: []
-status: active | draft | stale
+status: active | draft | stale | locked
 confidence: high | medium | low
 tags: [wiki, wiki/summary]
 ---

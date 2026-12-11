@@ -21,7 +21,7 @@ import os
 import re
 from pathlib import Path
 
-from _operator_utils import markdown_table, read_text, rel, vault_root
+from _operator_utils import markdown_table, read_text, rel, resolve_private_root, vault_root
 
 REQUIRED = ["type", "status", "agent_id", "session_id", "session_date", "updated"]
 DONE_RE = re.compile(r"^\s*-\s+(\d{4}-\d{2}-\d{2})\b", re.M)
@@ -47,9 +47,36 @@ def _parse_day(value: str) -> dt.date | None:
         return None
 
 
+def _parse_updated_local_day(value: str) -> dt.date | None:
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if len(raw) == 10:
+        return _parse_day(raw)
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return _parse_day(raw)
+    if parsed.tzinfo is not None:
+        return parsed.astimezone().date()
+    return parsed.date()
+
+
+def _recently_done_section(text: str) -> str:
+    in_section = False
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("## "):
+            in_section = stripped[3:].strip().lower() in {"recently done", "done"}
+            continue
+        if in_section:
+            lines.append(line)
+    return "\n".join(lines)
+
+
 def private_root(vault: Path, agent: str) -> Path:
-    name = os.environ.get("OBSIDIAN_PRIVATE_ROOT") if os.environ.get("OBSIDIAN_AGENT_ID") == agent else ""
-    return vault / (name or f"12-{agent}")
+    return resolve_private_root(vault, agent)
 
 
 def session_report(vault_root: Path, agent: str, stale_days: int = 7, today: dt.date | None = None) -> dict:
@@ -57,10 +84,12 @@ def session_report(vault_root: Path, agent: str, stale_days: int = 7, today: dt.
     today = today or dt.date.today()
     blockers: list[str] = []
     warnings: list[str] = []
-    if not agent or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", agent):
-        return {"blockers": ["agent id is required (--agent or OBSIDIAN_AGENT_ID)"], "warnings": [], "counts": {}, "by_day": {},
+    try:
+        priv = private_root(root, agent)
+    except ValueError as exc:
+        msg = "agent id is required (--agent or OBSIDIAN_AGENT_ID)" if not agent else str(exc)
+        return {"blockers": [msg], "warnings": [], "counts": {}, "by_day": {},
                 "stale": [], "incomplete": [], "continuity_gaps": [], "agent": agent, "vault": str(root)}
-    priv = private_root(root, agent)
     drafts_dir = priv / "session-drafts"
     counts: dict[str, int] = {}
     by_day: dict[str, dict[str, int]] = {}
@@ -69,13 +98,13 @@ def session_report(vault_root: Path, agent: str, stale_days: int = 7, today: dt.
     other_agent: list[str] = []
     if not drafts_dir.is_dir():
         warnings.append(f"session drafts folder missing: {rel(drafts_dir, root)}")
-    files = sorted(drafts_dir.glob("*.md")) if drafts_dir.is_dir() else []
+    files = [p for p in sorted(drafts_dir.glob("*.md")) if p.name.lower() != "readme.md"] if drafts_dir.is_dir() else []
     for path in files:
         fm = _frontmatter(read_text(path))
         status = fm.get("status") or "missing"
         bucket = status if status in {"draft", "reviewed"} else "other"
         counts[bucket] = counts.get(bucket, 0) + 1
-        day = _parse_day(fm.get("session_date", "")) or _parse_day(fm.get("updated", ""))
+        day = _parse_day(fm.get("session_date", "")) or _parse_updated_local_day(fm.get("updated", ""))
         if day is None:
             day = dt.date.fromtimestamp(path.stat().st_mtime)
         key = day.isoformat()
@@ -84,11 +113,11 @@ def session_report(vault_root: Path, agent: str, stale_days: int = 7, today: dt.
         missing = [k for k in REQUIRED if not fm.get(k)]
         if missing:
             incomplete.append({"draft": rel(path, root), "missing": ", ".join(missing)})
-        if fm.get("agent_id") and fm["agent_id"] not in {agent, agent.split("-", 1)[0]}:
+        if fm.get("agent_id") and fm["agent_id"] != agent:
             other_agent.append(rel(path, root))
         if status == "draft" and (today - day).days > stale_days:
             stale.append({"draft": rel(path, root), "session_date": key, "age_days": (today - day).days})
-    done_days = set(DONE_RE.findall(read_text(priv / "memory_active.md"))) | set(DONE_RE.findall(read_text(priv / "memory_done_archive.md")))
+    done_days = set(DONE_RE.findall(_recently_done_section(read_text(priv / "memory_active.md")))) | set(DONE_RE.findall(read_text(priv / "memory_done_archive.md")))
     gaps = sorted(day for day in by_day if day not in done_days and day != today.isoformat())
     if stale:
         warnings.append(f"{len(stale)} draft(s) older than {stale_days} days are still status: draft — run session-summary")

@@ -44,10 +44,8 @@ For wiki work use the `wiki` skill (and `wiki-ingest`, `wiki-promote`, `wiki-lin
 
 | Event | Action |
 |---|---|
-| `pre_llm_call` (first turn of a session, and the first turn after a compaction) | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active+human-reviewed `lessons` rules → repo-relevant sections of projects/repos/tools into the user message |
-| `pre_llm_call` / `post_tool_call` / `post_llm_call` / `on_session_end` / `post_compaction` / `on_session_finalize` | Record prompts, terminal commands and written/patched files, and refresh a **draft** in `12-<agentId>/session-drafts/` (not canonical; skipped for trivial sessions) |
-| `transform_tool_result` (`terminal` with `git push`) | Append a memory-update reminder to the tool result |
-| `pre_tool_call` (`terminal`, `write_file`, `patch`) | **Ask the user for approval** before edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites and shared tool scripts (use the CLI instead) |
+| `pre_llm_call` / `post_llm_call` / `post_tool_call` / `transform_tool_result` | Inject `memory_active` → `memory_decisions` → latest 3 `memory_corrections` → active `lessons` rules (`human_reviewed: true` or `auto_activated: true`) → repo-relevant sections on turn 1/post-compaction; record prompts/commands/files and `git push` reminder |
+| `pre_tool_call` (`terminal`, `write_file`, `patch`) | **Ask the user for approval** before edits to another agent's private folder, direct edits of `memory_decisions.md`, RAW overwrites, `12-shared/locks/`, shared tool scripts, `wiki_promote_state.jsonl`, or `obsidian-memory.json` (use the CLI instead) |
 
 The plugin loads only when enabled (`hermes plugins enable obsidian-memory`). If memory context is missing at the start of a session, tell the user to check `hermes plugins` and the config file.
 

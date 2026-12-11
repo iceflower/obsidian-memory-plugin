@@ -8,8 +8,8 @@
 const fs = require("fs");
 const path = require("path");
 
-process.env.OBSIDIAN_RUNTIME = process.env.OBSIDIAN_RUNTIME || "codex";
-process.env.OBSIDIAN_CLI = process.env.OBSIDIAN_CLI || path.join(__dirname, "memory.js");
+process.env.OBSIDIAN_RUNTIME = "codex";
+process.env.OBSIDIAN_CLI = path.join(__dirname, "memory.js");
 
 const CORE = [path.join(__dirname, "..", "core"), path.join(__dirname, "..", "..", "claude", "scripts")].find((d) =>
   fs.existsSync(path.join(d, "lib.js"))

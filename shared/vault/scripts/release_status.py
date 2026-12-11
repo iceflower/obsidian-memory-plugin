@@ -11,9 +11,14 @@ from pathlib import Path
 
 from _operator_utils import markdown_table
 
+try:
+    from git_raw_guard import RAW_BINARY_EXT
+except ImportError:  # pragma: no cover
+    RAW_BINARY_EXT = {".pdf", ".docx", ".zip"}
+
 
 INTENTS = {"generic", "vault-memory", "public-obsidian-memory", "agent-skills"}
-RAW_BINARY_SUFFIXES = {".pdf", ".docx", ".zip"}
+RAW_BINARY_SUFFIXES = set(RAW_BINARY_EXT) | {".pdf", ".docx", ".zip"}
 LOCAL_RAW_PREFIXES = ("raw-sources/pdfs/", "raw-sources/00 RAW INBOX/")
 
 
@@ -24,15 +29,23 @@ class Risk:
     message: str
 
 
+def run_git_raw(repo: Path, args: list[str]) -> tuple[int, str, str]:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=False,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        return 127, "", "git executable not found"
+    return result.returncode, result.stdout, result.stderr.strip()
+
+
 def run_git(repo: Path, args: list[str]) -> tuple[int, str, str]:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args],
-        check=False,
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    return result.returncode, result.stdout.rstrip("\n"), result.stderr.strip()
+    code, out, err = run_git_raw(repo, args)
+    return code, out.rstrip("\n"), err
 
 
 def git_or_empty(repo: Path, args: list[str]) -> str:
@@ -51,11 +64,34 @@ def split_status(status: str) -> dict[str, list[str]]:
     staged: list[str] = []
     unstaged: list[str] = []
     untracked: list[str] = []
+    if "\0" in status:
+        tokens = status.split("\0")
+        idx = 0
+        while idx < len(tokens):
+            entry = tokens[idx]
+            idx += 1
+            if len(entry) < 3:
+                continue
+            code = entry[:2]
+            path = entry[3:] if len(entry) > 3 else ""
+            if "R" in code or "C" in code:
+                if idx < len(tokens):
+                    idx += 1
+            if code == "??":
+                untracked.append(path)
+                continue
+            if code[0] != " ":
+                staged.append(path)
+            if code[1] != " ":
+                unstaged.append(path)
+        return {"staged": staged, "unstaged": unstaged, "untracked": untracked}
     for line in status.splitlines():
         if not line:
             continue
         code = line[:2]
-        path = line[2:].lstrip() if len(line) > 2 else ""
+        path = line[3:] if len(line) > 3 and line[2] == " " else line[2:].lstrip()
+        if " -> " in path and ("R" in code or "C" in code):
+            path = path.split(" -> ", 1)[1]
         if code == "??":
             untracked.append(path)
             continue
@@ -108,7 +144,8 @@ def collect_repo(root: Path) -> dict[str, object]:
 
 def collect_working_tree(root: Path) -> dict[str, object]:
     status = git_or_empty(root, ["status", "--short"])
-    parts = split_status(status)
+    z_code, z_out, _z_err = run_git_raw(root, ["status", "--porcelain", "-z"])
+    parts = split_status(z_out if z_code == 0 else status)
     data: dict[str, object] = {
         "status_short": status.splitlines(),
         "staged": parts["staged"],
@@ -116,7 +153,7 @@ def collect_working_tree(root: Path) -> dict[str, object]:
         "untracked": parts["untracked"],
         "staged_with_status": git_or_empty(root, ["diff", "--cached", "--name-status"]).splitlines(),
     }
-    data["is_clean"] = not data["status_short"]
+    data["is_clean"] = not (data["status_short"] or parts["staged"] or parts["unstaged"] or parts["untracked"])
     return data
 
 
@@ -173,12 +210,12 @@ def recommended_commands(intent: str) -> list[str]:
         return [
             "git status --short --branch",
             "git diff --check",
-            "python3 -m py_compile assets/operator/*.py",
+            "python3 -m py_compile shared/vault/scripts/*.py",
             "verify standalone and monorepo skill copy if both are in scope",
             "ensure public commits include: Co-authored-by: Codex <noreply@openai.com>",
         ]
     if intent == "agent-skills":
-        return ["git status --short --branch", "git remote -v", "run the repo's skill tests", *base]
+        return ["git remote -v", "run the repo's skill tests", *base]
     return base
 
 
@@ -219,8 +256,11 @@ def collect_risks(
     staged_raw = [
         path
         for path in working_tree["staged"]
-        if Path(path).suffix.lower() in RAW_BINARY_SUFFIXES
-        and (path.startswith(LOCAL_RAW_PREFIXES) or path.startswith("raw-sources/"))
+        if path.startswith("raw-sources/quarantine/")
+        or (
+            Path(path).suffix.lower() in RAW_BINARY_SUFFIXES
+            and (path.startswith(LOCAL_RAW_PREFIXES) or path.startswith("raw-sources/"))
+        )
     ]
     if staged_raw:
         risks.append(Risk("blocker", "staged_raw_binary", f"Staged RAW binary paths detected: {', '.join(staged_raw)}."))

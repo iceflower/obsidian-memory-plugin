@@ -30,7 +30,7 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
-from _operator_utils import markdown_table, vault_root
+from _operator_utils import markdown_table, resolve_private_root, vault_root
 
 RAW_BINARY_EXT = {
     ".pdf", ".docx", ".doc", ".odt", ".zip", ".epub", ".mobi", ".pptx", ".ppt", ".xlsx", ".xls",
@@ -48,12 +48,17 @@ def _git(root: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True)
 
 
-def _private_root(agent_id: str | None) -> str:
-    explicit = os.environ.get("OBSIDIAN_PRIVATE_ROOT", "")
-    if explicit:
-        return explicit
-    agent = agent_id if agent_id is not None else os.environ.get("OBSIDIAN_AGENT_ID", "")
-    return f"12-{agent}" if agent else ""
+def _private_root(root: Path, agent_id: str | None) -> str:
+    agent = agent_id if agent_id is not None else os.environ.get("OBSIDIAN_AGENT_ID", "").strip()
+    if agent_id is None and os.environ.get("OBSIDIAN_PRIVATE_ROOT", "").strip():
+        return os.environ["OBSIDIAN_PRIVATE_ROOT"].strip().strip("/")
+    if not agent:
+        return ""
+    try:
+        resolved_priv = resolve_private_root(root, agent)
+        return resolved_priv.relative_to(root.expanduser().resolve()).as_posix().rstrip("/")
+    except ValueError:
+        return f"12-{agent}"
 
 
 def classify(path: str, size: int | None, max_bytes: int, own_root: str) -> tuple[list[str], list[str]]:
@@ -74,6 +79,16 @@ def classify(path: str, size: int | None, max_bytes: int, own_root: str) -> tupl
     return blockers, warnings
 
 
+def _staged_blob_size(root: Path, git_rel: str) -> int | None:
+    res = _git(root, "cat-file", "-s", f":{git_rel}")
+    if res.returncode == 0:
+        try:
+            return int(res.stdout.decode().strip())
+        except ValueError:
+            return None
+    return None
+
+
 def run(root: Path, tracked: bool = False, max_mb: float = 20, agent_id: str | None = None) -> dict:
     root = Path(root).expanduser().resolve()
     top = _git(root, "rev-parse", "--show-toplevel")
@@ -85,19 +100,26 @@ def run(root: Path, tracked: bool = False, max_mb: float = 20, agent_id: str | N
     if listed.returncode != 0:
         return {"mode": "read-only", "vault": str(root), "skipped": True, "reason": listed.stderr.decode().strip(), "checked": 0, "blockers": [], "warnings": []}
     names = [n for n in listed.stdout.decode("utf-8", "surrogateescape").split("\0") if n]
-    own_root = _private_root(agent_id)
+    own_root = _private_root(root, agent_id)
     max_bytes = int(max_mb * 1024 * 1024)
     blockers: list[dict] = []
     warnings: list[dict] = []
     checked = 0
     for name in names:
-        full = git_top / name
+        full = (git_top / name).resolve() if (git_top / name).exists() else git_top / name
         try:
             vault_rel = full.relative_to(root).as_posix()
         except ValueError:
-            continue  # outside the vault
+            try:
+                vault_rel = (git_top / name).relative_to(root).as_posix()
+            except ValueError:
+                continue  # outside the vault
         checked += 1
         size = full.stat().st_size if full.is_file() and not full.is_symlink() else None
+        if not tracked:
+            staged_size = _staged_blob_size(root, name)
+            if staged_size is not None:
+                size = staged_size
         b, w = classify(vault_rel, size, max_bytes, own_root)
         blockers.extend({"path": vault_rel, "issue": issue} for issue in b)
         warnings.extend({"path": vault_rel, "issue": issue} for issue in w)

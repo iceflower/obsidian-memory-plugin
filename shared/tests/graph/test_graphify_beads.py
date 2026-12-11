@@ -1,8 +1,8 @@
 """
 Standalone fixture checks for Beads-inspired graphify behavior.
 
-Run from 12-shared/graph:
-    python tests/test_graphify_beads.py
+Run in-place or from 12-shared/graph:
+    python3 shared/tests/graph/test_graphify_beads.py
 """
 
 import json
@@ -14,8 +14,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "tests" / "fixtures" / "minimal-vault"
+TEST_DIR = Path(__file__).resolve().parent
+FIXTURE = TEST_DIR / "fixtures" / "minimal-vault"
+ROOT = next(c for c in (TEST_DIR.parent, TEST_DIR.parents[1] / "vault/graph") if (c / "extract_vault.py").is_file())
 EXTRACT = ROOT / "extract_vault.py"
 SUGGEST = ROOT / "suggest_wikilinks.py"
 HYBRID = ROOT / "hybrid_retrieval.py"

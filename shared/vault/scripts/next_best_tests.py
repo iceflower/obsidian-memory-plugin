@@ -11,7 +11,7 @@ Derives a prioritized list from:
 Public function: suggest(root, agent, gates_report=None, runtime_root=None) -> {"suggestions": [...]}.
 
 Usage:
-  python3 12-shared/scripts/next_best_tests.py [--agent A] [--no-hash] [--limit N] [--json]
+  python3 12-shared/scripts/next_best_tests.py [--agent A] [--hash | --no-hash] [--limit N] [--json]
 """
 from __future__ import annotations
 
@@ -22,15 +22,28 @@ import re
 import subprocess
 from pathlib import Path
 
-from _operator_utils import markdown_table, vault_root
+from _operator_utils import markdown_table, resolve_private_root, vault_root
 
 
 def _s(priority: int, area: str, why: str, command: str) -> dict:
     return {"priority": priority, "area": area, "why": why, "command": command}
 
 
+def _agent_private_dir(root: Path, agent: str) -> Path | None:
+    target_agent = (agent or os.environ.get("OBSIDIAN_AGENT_ID", "")).strip()
+    if not target_agent:
+        return None
+    try:
+        return resolve_private_root(root, target_agent)
+    except ValueError:
+        return None
+
+
 def _auto_lessons(root: Path, agent: str) -> list[str]:
-    directory = root / (os.environ.get("OBSIDIAN_PRIVATE_ROOT") or f"12-{agent}") / "lessons"
+    priv = _agent_private_dir(root, agent)
+    if priv is None:
+        return []
+    directory = priv / "lessons"
     out = []
     if not directory.is_dir():
         return out
@@ -49,6 +62,8 @@ def suggest(root: Path, agent: str, gates_report: dict | None = None, runtime_ro
     for gate in gates_report.get("gates", []):
         if gate["kind"] == "blocking" and gate["status"] in {"fail", "error"}:
             items.append(_s(1, gate["gate"], f"blocking gate {gate['status']}: {gate['blockers']} blocker(s) — {gate['summary']}", gate["command"] or f"memory_gates.py --only {gate['gate']}"))
+        elif gate["status"] == "error":
+            items.append(_s(2, gate["gate"], f"advisory gate error: {gate['blockers']} blocker(s) — {gate['summary']}", gate["command"] or f"memory_gates.py --only {gate['gate']}"))
         elif gate["status"] == "warn":
             items.append(_s(3, gate["gate"], f"advisory debt: {gate['warnings'] + gate['blockers']} item(s) — {gate['summary']}", gate["command"]))
         elif "skipped" in gate.get("summary", "") and gate["gate"] in {"git_raw_guard", "git_diff_check"}:
@@ -80,15 +95,20 @@ def suggest(root: Path, agent: str, gates_report: dict | None = None, runtime_ro
     except Exception:
         pass
 
-    eval_dir = root / (os.environ.get("OBSIDIAN_PRIVATE_ROOT") or f"12-{agent}") / "retrieval-eval"
-    if not (eval_dir.is_dir() and any(eval_dir.iterdir())):
+    priv = _agent_private_dir(root, agent)
+    eval_dir = (priv / "retrieval-eval") if priv is not None else None
+    has_baseline = bool(eval_dir and (eval_dir / "baselines").is_dir() and any((eval_dir / "baselines").glob("*.jsonl")))
+    if not has_baseline:
         items.append(_s(4, "retrieval", "no retrieval_eval baseline yet; QUALIFY requires measured failures before any new retrieval/context layer", "retrieval_eval.py report, then export-baseline"))
 
-    git = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
-    if git.returncode == 0:
-        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True).stdout.splitlines()
-        if len(dirty) > 200:
-            items.append(_s(3, "git", f"{len(dirty)} uncommitted vault changes; large unsynced diffs weaken sync-file locks", "commit/sync the vault, then rerun git_raw_guard.py --tracked"))
+    try:
+        git = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"], capture_output=True, text=True)
+        if git.returncode == 0:
+            dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True).stdout.splitlines()
+            if len(dirty) > 200:
+                items.append(_s(3, "git", f"{len(dirty)} uncommitted vault changes; large unsynced diffs weaken sync-file locks", "commit/sync the vault, then rerun git_raw_guard.py --tracked"))
+    except FileNotFoundError:
+        pass
 
     items.sort(key=lambda x: (x["priority"], x["area"]))
     return {"vault": str(root), "agent": agent, "suggestions": items, "gates_passed": gates_report.get("passed")}
@@ -99,15 +119,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--vault", "--root", dest="vault", default=str(vault_root()))
     ap.add_argument("--agent", default=os.environ.get("OBSIDIAN_AGENT_ID", ""))
     ap.add_argument("--runtime-root", type=Path)
-    ap.add_argument("--hash", action="store_true", help="re-hash RAW files in raw_provenance (slow)")
+    ap.add_argument("--hash", dest="hash", action="store_true", help="re-hash RAW files in raw_provenance (slow)")
+    ap.add_argument("--no-hash", dest="hash", action="store_false", help="skip re-hashing RAW files (default)")
     ap.add_argument("--limit", type=int, default=20)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     report = suggest(Path(args.vault).expanduser().resolve(), args.agent, runtime_root=args.runtime_root, no_hash=not args.hash)
+    if args.limit is not None and args.limit >= 0:
+        report["suggestions"] = report["suggestions"][: args.limit]
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0
-    rows = [[s["priority"], s["area"], s["why"], s["command"]] for s in report["suggestions"][: args.limit]]
+    rows = [[s["priority"], s["area"], s["why"], s["command"]] for s in report["suggestions"]]
     print("# Next best checks\n")
     print(markdown_table(["priority", "area", "why", "command"], rows) if rows else "Nothing to suggest — gates pass and no pending review state.")
     print("\nRead-only suggestions; nothing was run beyond read-only gates.")
