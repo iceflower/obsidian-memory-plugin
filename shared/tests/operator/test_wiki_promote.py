@@ -237,7 +237,7 @@ def test_tiered_identifier_sanitization_and_secret_blocking() -> None:
             mode="new_page",
             targets=[(
                 "wiki/wings/example-service.md",
-                "---\ntitle: Example Service\ntype: wing\nwing_type: project\ncreated: 2026-12-10\nupdated: 2026-12-10\nstatus: active\n---\n\n"
+                "---\ntitle: Example Service\ntype: wing\nwing_type: project\ncreated: 2026-12-10\nupdated: 2026-12-10\nstatus: active\ntopic_keywords: [\"192.168.1.101\"]\n---\n\n"
                 "- [결정] 192.168.1.101 (`node.example-tailnet.ts.net`), contact dev@example.com.\n",
             )],
             evidence=ev,
@@ -289,7 +289,7 @@ def test_scope_both_drawer_zero_hop_index_log_and_zero_lint_findings() -> None:
             "- [함정] Kover 미지원 Kotlin 바이트코드로 브랜치 지표가 하락할 수 있음 (상세: [[example-service]] · 근거: [[drawer-2026-12-11-kotlin-kover]]).\n"
         )
         wing_text = (
-            "---\ntitle: Example Service\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\nconfidence: high\n---\n\n"
+            "---\ntitle: Example Service\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\nconfidence: high\ntopic_keywords: [Kotlin, Kover]\n---\n\n"
             "## Decisions\n"
             "- [결정] [[Kotlin]] 버전 업그레이드는 Kover 지원 전까지 보류.\n\n"
             "## Source Evidence\n"
@@ -407,7 +407,7 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
             wp.build_proposal(
                 vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[],
                 scope="project_wing", mode="supersede",
-                targets=[("wiki/wings/example-infra.md", "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n- [결정] Pinpoint UI moved to :20001.\n")],
+                targets=[("wiki/wings/example-infra.md", "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\ntopic_keywords: [Pinpoint]\n---\n\n- [결정] Pinpoint UI moved to :20001.\n")],
                 evidence=ev, today="2026-12-11", supersede_decision_line=4, new_decision="Move Pinpoint UI to :20001", by="user",
             )
         except wp.promotion.ProposalError as exc:
@@ -421,7 +421,7 @@ def test_supersede_atomic_decision_sync_and_mark() -> None:
             scope="project_wing", mode="supersede",
             targets=[(
                 "wiki/wings/example-infra.md",
-                "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\n---\n\n"
+                "---\ntitle: Example Infra\ntype: wing\nwing_type: project\ncreated: 2026-12-01\nupdated: 2026-12-01\nstatus: active\ntopic_keywords: [Pinpoint]\n---\n\n"
                 "## Decisions\n- [결정] Pinpoint UI exposed on :20001.\n\n"
                 "## History\n- 2026-12-01 ~ 2026-12-11: Formerly exposed on :8080.\n",
             )],
@@ -538,7 +538,7 @@ def test_custom_private_root_discovery_and_drawer_enforcement() -> None:
             assert queued_cid in cids and corr_cid in cids
 
             wing_text = (
-                "---\ntitle: Custom Priv Wing\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\n---\n\n"
+                "---\ntitle: Custom Priv Wing\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\ntopic_keywords: [OBSIDIAN_PRIVATE_ROOT, Custom root]\n---\n\n"
                 "## Decisions\n- [함정] Honor OBSIDIAN_PRIVATE_ROOT [[drawer-2026-12-11-priv]].\n"
             )
             ev = [("custom-priv-agent/memory_corrections.md", 1, "## 2026-12-10 — Custom root pitfall")]
@@ -609,7 +609,7 @@ def test_concurrent_state_ledger_append_and_mark_lock() -> None:
             mode="new_page",
             targets=[(
                 "wiki/wings/concurrent-wing.md",
-                "---\ntitle: Concurrent\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\n---\n\n- [결정] Rule A.\n",
+                "---\ntitle: Concurrent\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\ntopic_keywords: [Rule A]\n---\n\n- [결정] Rule A.\n",
             )],
             evidence=[("12-shared/memory_decisions.md", 1, "Rule A for wiki")],
             today="2026-12-11",
@@ -695,6 +695,275 @@ def test_resolve_private_root_rejects_shared_and_cross_agent_env_hijack() -> Non
                 os.environ["OBSIDIAN_AGENT_ID"] = old_aid
 
 
+def _wing(title: str, keywords_line: str, body: str) -> str:
+    return (
+        f"---\ntitle: {title}\ntype: wing\nwing_type: project\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\n"
+        f"{keywords_line}---\n\n{body}"
+    )
+
+
+def _entity(title: str, body: str, folder_type: str = "entity") -> str:
+    return f"---\ntitle: {title}\ntype: {folder_type}\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: active\n---\n\n{body}"
+
+
+def test_one_topic_per_drawer_blocks_mixed_promotions() -> None:
+    """Replays the 2026-12-11 (two wings + unrelated evidence) and 2026-12-12 (unbridged core page) jumbles."""
+    wp = load("wiki_promote")
+    lint = load("wiki_lint")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vault = root / "vault"
+        runtime = root / "runtime"
+        base_vault(vault)
+        write(
+            vault / "12-shared/memory_decisions.md",
+            "- 2026-12-11: 사내 k3s 공용 PostgreSQL(postgres-k8s) 운영 표준 확정(OPS-15). Status: active.\n"
+            "- 2026-12-11: 신제품 기술 스택은 Kotlin + Spring Boot + PostgreSQL 까지만 확정. Status: active.\n"
+            "- 2026-12-11: Jira 티켓은 jira-ticket 스킬로 만들고 보드 배치를 검증한다. Status: active.\n",
+        )
+        k3s_ev = ("12-shared/memory_decisions.md", 1, "- 2026-12-11: 사내 k3s 공용 PostgreSQL(postgres-k8s) 운영 표준 확정(OPS-15)")
+        b2b_ev = ("12-shared/memory_decisions.md", 2, "신제품 기술 스택은 Kotlin + Spring Boot + PostgreSQL 까지만 확정")
+        jira_ev = ("12-shared/memory_decisions.md", 3, "Jira 티켓은 jira-ticket 스킬로 만들고 보드 배치를 검증한다")
+        k3s_kw = 'topic_keywords: [k3s, postgres-k8s, "OPS-15"]\n'
+        k3s_wing = _wing(
+            "K3s Infra",
+            k3s_kw,
+            "## Decisions\n- [결정] postgres-k8s 운영 표준 (OPS-15).\n\n## Source Evidence\n- Drawers: [[drawer-2026-12-11-k3s-postgres]]\n",
+        )
+        b2b_wing = _wing(
+            "New Product",
+            "topic_keywords: [신제품]\n",
+            "## Decisions\n- [결정] 신제품 확정 스택.\n\n## Source Evidence\n- Drawers: [[drawer-2026-12-11-k3s-postgres]]\n",
+        )
+        pg = _entity("PostgreSQL", "- [실측] 공용 PostgreSQL 운영 (상세: [[wing-k3s]] · 근거: [[drawer-2026-12-11-k3s-postgres]])\n")
+        kotlin = _entity("Kotlin", "- [함정] JdbcClient.single() NULL 컬럼 [[drawer-2026-12-11-k3s-postgres]]\n")
+
+        def propose(**kw):
+            base = dict(vault_root=vault, runtime_root=runtime, agent_id="agent-a", candidate_ids=[], today="2026-12-11")
+            base.update(kw)
+            return wp.build_proposal(**base)
+
+        def rejects(fragment: str, **kw) -> str:
+            try:
+                propose(**kw)
+            except wp.promotion.ProposalError as exc:
+                assert fragment in str(exc), str(exc)
+                return str(exc)
+            raise AssertionError(f"expected a rejection containing {fragment!r}")
+
+        # 1. Two wings in one proposal (the 2026-12-11 jumble) are rejected before any drawer is written.
+        rejects(
+            "at most one wiki/wings page", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-k3s.md", k3s_wing), ("wiki/wings/wing-product.md", b2b_wing)],
+            evidence=[k3s_ev, b2b_ev, jira_ev], drawer_slug="k3s-postgres", auto_drawer=True,
+        )
+        # 2. One wing, but evidence from other topics: each off-topic line is named.
+        msg = rejects(
+            "outside the topic of [[wing-k3s]]", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-k3s.md", k3s_wing)], evidence=[k3s_ev, b2b_ev, jira_ev],
+            drawer_slug="k3s-postgres", auto_drawer=True,
+        )
+        assert "memory_decisions.md:2" in msg and "memory_decisions.md:3" in msg and "memory_decisions.md:1," not in msg
+        # 3. A wing has to declare its topic.
+        rejects(
+            "must declare topic_keywords", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-k3s.md", k3s_wing.replace(k3s_kw, ""))], evidence=[k3s_ev],
+        )
+        # 4. Free-text drawer content cannot smuggle another topic in.
+        rejects(
+            "would mix topics", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-k3s.md", k3s_wing)], evidence=[k3s_ev],
+            drawer_slug="k3s-postgres", auto_drawer=True,
+            drawer_summary="- [결정] postgres-k8s 운영 표준\n- [결정] 신제품 스택 확정",
+        )
+        # 5. scope=both with a core page that is not about the wing (the 2026-12-12 case).
+        rejects(
+            "in every core wiki target (missing in: Kotlin)", scope="both", mode="new_page",
+            targets=[("wiki/entities/PostgreSQL.md", pg), ("wiki/entities/Kotlin.md", kotlin), ("wiki/wings/wing-k3s.md", k3s_wing)],
+            evidence=[k3s_ev], drawer_slug="k3s-postgres", auto_drawer=True,
+        )
+        # 6. --topic-keyword cannot widen a wing's topic.
+        rejects(
+            "only applies to drawers without a wing", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-k3s.md", k3s_wing)], evidence=[k3s_ev],
+            drawer_slug="k3s-postgres", auto_drawer=True, topic_keywords=["Jira"],
+        )
+        # 7. The wing of a drawer must link it.
+        rejects(
+            "must link [[drawer-2026-12-11-k3s-postgres]]", scope="both", mode="new_page",
+            targets=[("wiki/entities/PostgreSQL.md", pg), ("wiki/wings/wing-k3s.md", k3s_wing.replace("- Drawers: [[drawer-2026-12-11-k3s-postgres]]\n", "-\n"))],
+            evidence=[k3s_ev], drawer_slug="k3s-postgres", auto_drawer=True,
+        )
+
+        # 8. A single-topic proposal passes: the drawer is bound to exactly that wing and keeps clean bullets.
+        prop = propose(
+            scope="both", mode="new_page",
+            targets=[("wiki/entities/PostgreSQL.md", pg), ("wiki/wings/wing-k3s.md", k3s_wing)],
+            evidence=[k3s_ev], drawer_slug="k3s-postgres", auto_drawer=True,
+        )["proposal"]
+        drawer_text = next(c for c in prop["changes"] if c["target_path"] == "wiki/drawers/drawer-2026-12-11-k3s-postgres.md")["new_text"]
+        assert 'wing_target: "wiki/wings/wing-k3s.md"' in drawer_text
+        assert 'wings_updated: ["wing-k3s"]' in drawer_text
+        assert 'topic_keywords: ["k3s", "postgres-k8s", "OPS-15"]' in drawer_text
+        assert "- - " not in drawer_text and "- 2026-12-11: 사내 k3s 공용" in drawer_text
+        wp.promotion.approve_proposal(runtime_root=runtime, proposal_id=prop["proposal_id"], operator_approved=True, note="ok")
+        wp.promotion.apply_proposal(vault_root=vault, runtime_root=runtime, proposal_id=prop["proposal_id"], operator_approved=True)
+        report = lint.lint(vault, 100000, refresh_graph=False)
+        assert not {"mixed_drawers", "drawer_wing_bridge_missing", "drawer_off_topic_items", "wing_topic_keywords_missing"} & set(report["counts"]), report["findings"]
+
+        # 9. That drawer cannot be reused by, or linked from, another wing ...
+        rejects(
+            "belongs to wing(s) wing-k3s", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-product.md", b2b_wing)], evidence=[b2b_ev], drawer_slug="drawer-2026-12-11-k3s-postgres",
+        )
+        rejects(
+            "which belongs to wing wing-k3s", scope="project_wing", mode="new_page",
+            targets=[("wiki/wings/wing-product.md", b2b_wing)], evidence=[b2b_ev],
+        )
+        # ... and a core page citing it must carry the 0-hop [[wing-k3s]] bridge.
+        rejects(
+            "without the 0-hop link [[wing-k3s]]", scope="core_wiki", mode="new_page",
+            targets=[("wiki/entities/Kotlin.md", kotlin)], evidence=[k3s_ev],
+        )
+
+        # 10. Private evidence must be frozen in this topic's drawer, not just "some linked drawer".
+        write(vault / "12-agent-a/memory_active.md", "---\nupdated: 2026-12-11\n---\n\n## Recently Done\n- 2026-12-11: k3s postgres-k8s 백업 CronJob 검증 완료\n")
+        done_ev = ("12-agent-a/memory_active.md", 6, "k3s postgres-k8s 백업 CronJob 검증 완료")
+        wing_now = (vault / "wiki/wings/wing-k3s.md").read_text(encoding="utf-8")
+        additive = wing_now.replace("## Source Evidence", "- [실측] postgres-k8s 백업 검증.\n\n## Source Evidence")
+        rejects(
+            "not frozen in any linked drawer of this topic", scope="project_wing", mode="additive",
+            targets=[("wiki/wings/wing-k3s.md", additive)], evidence=[done_ev],
+        )
+        with_backup = additive.replace(
+            "- Drawers: [[drawer-2026-12-11-k3s-postgres]]",
+            "- Drawers: [[drawer-2026-12-11-k3s-postgres]] · [[drawer-2026-12-11-k3s-backup]]",
+        )
+        ok = propose(scope="project_wing", mode="additive", targets=[("wiki/wings/wing-k3s.md", with_backup)], evidence=[done_ev], drawer_slug="k3s-backup", auto_drawer=True)
+        assert ok["proposal"]["metadata"]["drawer"] == "wiki/drawers/drawer-2026-12-11-k3s-backup.md"
+
+        # 11. --drawer-file: another wing's binding or keywords are rejected; binding and evidence are filled in.
+        with_notes = with_backup.replace("k3s-backup", "k3s-notes")
+        file_text = (
+            "---\ntitle: K3s backup notes\ntype: drawer\ncreated: 2026-12-11\nupdated: 2026-12-11\nstatus: locked\n"
+            "wing_target: \"wiki/wings/wing-product.md\"\n---\n\n## Discoveries & Insights\n- [실측] postgres-k8s 백업 검증\n\n## Source Evidence\n- Related raw source:\n"
+        )
+        rejects(
+            "is bound to another wing (wing-product)", scope="project_wing", mode="additive",
+            targets=[("wiki/wings/wing-k3s.md", with_notes)], evidence=[done_ev], drawer_slug="k3s-notes", drawer_text=file_text,
+        )
+        unbound = file_text.replace('wing_target: "wiki/wings/wing-product.md"\n', "")
+        rejects(
+            "must equal the topic_keywords", scope="project_wing", mode="additive",
+            targets=[("wiki/wings/wing-k3s.md", with_notes)], evidence=[done_ev], drawer_slug="k3s-notes",
+            drawer_text=unbound.replace("status: locked\n", "status: locked\ntopic_keywords:\n  - Jira\n"),
+        )
+        notes = propose(
+            scope="project_wing", mode="additive", targets=[("wiki/wings/wing-k3s.md", with_notes)], evidence=[done_ev],
+            drawer_slug="k3s-notes", drawer_text=unbound,
+        )["proposal"]
+        notes_text = next(c for c in notes["changes"] if c["target_path"] == "wiki/drawers/drawer-2026-12-11-k3s-notes.md")["new_text"]
+        assert 'wing_target: "wiki/wings/wing-k3s.md"' in notes_text and 'wings_updated: ["wing-k3s"]' in notes_text
+        assert "- Related raw source:\n- `12-agent-a/memory_active.md` (line 6): k3s postgres-k8s 백업 CronJob 검증 완료\n" in notes_text
+
+        # 12. A drawer without a wing backs exactly one core page and declares its own topic.
+        write(
+            vault / "12-agent-a/memory_corrections.md",
+            "## 2026-12-12 — JdbcClient single NULL\n- Error: Kotlin JdbcClient.single() failed on a NULL column\n- Fix: use optional()\n",
+        )
+        corr_ev = ("12-agent-a/memory_corrections.md", 2, "Kotlin JdbcClient.single() failed on a NULL column")
+        kotlin_core = kotlin.replace("drawer-2026-12-11-k3s-postgres", "drawer-2026-12-11-kotlin-jdbc")
+        spring = _entity("Spring Kotlin", "- [함정] JdbcClient NULL [[drawer-2026-12-11-kotlin-jdbc]]\n", "concept")
+        rejects(
+            "must declare its topic", scope="core_wiki", mode="new_page",
+            targets=[("wiki/entities/Kotlin.md", kotlin_core)], evidence=[corr_ev], drawer_slug="kotlin-jdbc", auto_drawer=True,
+        )
+        rejects(
+            "may back only one core wiki page", scope="core_wiki", mode="new_page",
+            targets=[("wiki/entities/Kotlin.md", kotlin_core), ("wiki/concepts/Spring Kotlin.md", spring)],
+            evidence=[corr_ev], drawer_slug="kotlin-jdbc", auto_drawer=True, topic_keywords=["JdbcClient"],
+        )
+        rejects(
+            "would mix topics", scope="core_wiki", mode="new_page",
+            targets=[("wiki/entities/Kotlin.md", kotlin_core)], evidence=[corr_ev, k3s_ev],
+            drawer_slug="kotlin-jdbc", auto_drawer=True, topic_keywords=["JdbcClient"],
+        )
+        core_prop = propose(
+            scope="core_wiki", mode="new_page", targets=[("wiki/entities/Kotlin.md", kotlin_core)], evidence=[corr_ev],
+            drawer_slug="kotlin-jdbc", auto_drawer=True, topic_keywords=["JdbcClient", "jdbcclient"],
+        )["proposal"]
+        core_drawer = next(c for c in core_prop["changes"] if c["target_path"].startswith("wiki/drawers/"))["new_text"]
+        assert 'wing_target: ""' in core_drawer and "wings_updated: []" in core_drawer and 'topic_keywords: ["JdbcClient"]' in core_drawer
+
+        # The CLI wires --topic-keyword (repeatable) through to the drawer.
+        replacement = root / "kotlin-core.md"
+        replacement.write_text(kotlin_core, encoding="utf-8")
+        cli_args = [
+            "propose", "--vault", str(vault), "--runtime-root", str(runtime), "--agent-id", "agent-a",
+            "--scope", "core_wiki", "--mode", "new_page", "--target", "wiki/entities/Kotlin.md", "--replacement", str(replacement),
+            "--evidence", f"{corr_ev[0]}:{corr_ev[1]}:{corr_ev[2]}", "--drawer-slug", "kotlin-jdbc", "--auto-drawer", "--today", "2026-12-11",
+        ]
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert wp.main(cli_args) == 2
+        assert "must declare its topic" in err.getvalue(), err.getvalue()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert wp.main([*cli_args, "--topic-keyword", "JdbcClient", "--topic-keyword", "Kotlin"]) == 0
+        cli_drawer = next(c for c in json.loads(out.getvalue())["proposal"]["changes"] if c["target_path"].startswith("wiki/drawers/"))["new_text"]
+        assert 'topic_keywords: ["JdbcClient", "Kotlin"]' in cli_drawer
+
+        # 13. Candidates are grouped by wing topic so agents can split proposals per wing.
+        cands = wp.discover_candidates(vault, runtime_root=runtime, agent_id="agent-a")["candidates"]
+        k3s_c = next(c for c in cands if c["source_kind"] == "decision" and "postgres-k8s" in c["text"])
+        b2b_c = next(c for c in cands if c["source_kind"] == "decision" and "신제품" in c["text"])
+        assert k3s_c["topic_wings"] == ["wiki/wings/wing-k3s.md"] and b2b_c["topic_wings"] == []
+
+        # 14. A drawer named in a successor's `supersedes` is retired history: no reuse, no new links.
+        write(
+            vault / "wiki/drawers/drawer-2026-12-14-k3s-postgres-v2.md",
+            "---\ntitle: v2\ntype: drawer\ncreated: 2026-12-14\nupdated: 2026-12-14\nstatus: locked\n"
+            'wing_target: "wiki/wings/wing-k3s.md"\nwings_updated: ["wing-k3s"]\nsupersedes: ["[[drawer-2026-12-11-k3s-postgres]]"]\n---\n\n'
+            "## Discoveries & Insights\n- k3s postgres-k8s\n",
+        )
+        rejects(
+            "is superseded", scope="project_wing", mode="additive",
+            targets=[("wiki/wings/wing-k3s.md", additive)], evidence=[k3s_ev], drawer_slug="drawer-2026-12-11-k3s-postgres",
+        )
+        rejects(
+            "a superseded drawer kept as history", scope="core_wiki", mode="new_page",
+            targets=[("wiki/entities/Kotlin.md", kotlin.replace("[[drawer-", "[[wing-k3s]] [[drawer-"))], evidence=[k3s_ev],
+        )
+
+
+def test_frontmatter_list_and_topic_matching_helpers() -> None:
+    utils = load("_operator_utils")
+    text = (
+        "---\ntitle: X\ntopic_keywords: [\"PR #26\", k3s]\nwings_updated:\n  - \"wiki/wings/a.md\"\n  - b\n"
+        "wing_target: \"[[c]]\"\nblank:\n---\n\nbody\n"
+    )
+    assert utils.frontmatter_list(text, "topic_keywords") == ["PR #26", "k3s"]
+    assert utils.frontmatter_list(text, "wings_updated") == ["wiki/wings/a.md", "b"]
+    assert utils.frontmatter_list(text, "blank") == [] and utils.frontmatter_list(text, "missing") == []
+    assert utils.frontmatter_list("---\nk: a, b\n---\n", "k") == ["a", "b"]
+    assert utils.drawer_bound_wings(text) == {"a", "b", "c"}
+    assert utils.matched_topic_keywords("Deploy  K3S   cluster", ["k3s cluster", "kafka"]) == ["k3s cluster"]
+    assert utils.invalid_topic_keywords(["a", " b ", "ok"]) == ["a", " b "]
+    drawer = (
+        "---\ntype: drawer\n---\n\n## Session Context\n- **Agent:** off topic\n\n## Discoveries & Insights\n"
+        "- [실측] k3s fact\n  continued without keyword\n- off topic item\n\n## Source Evidence\n"
+        "- `12-shared/k3s.md` (line 3): unrelated quote\n- Related raw source:\n"
+    )
+    assert utils.off_topic_drawer_items(drawer, ["k3s"]) == [(11, "off topic item"), (14, "unrelated quote")]
+
+    wp = load("wiki_promote")
+    frozen = "- `12-shared/memory_decisions.md` (line 254): x\n- see 12-agent/memory_active.md:32\n"
+    assert wp._drawer_contains_evidence(frozen, "12-shared/memory_decisions.md", 254)
+    assert not wp._drawer_contains_evidence(frozen, "12-shared/memory_decisions.md", 25)
+    assert wp._drawer_contains_evidence(frozen, "12-agent/memory_active.md", 32)
+    assert not wp._drawer_contains_evidence(frozen, "12-agent/memory_active.md", 3)
+
+
 if __name__ == "__main__":
     test_candidate_discovery_sources_and_all_agents()
     test_tiered_identifier_sanitization_and_secret_blocking()
@@ -704,4 +973,6 @@ if __name__ == "__main__":
     test_custom_private_root_discovery_and_drawer_enforcement()
     test_concurrent_state_ledger_append_and_mark_lock()
     test_resolve_private_root_rejects_shared_and_cross_agent_env_hijack()
+    test_one_topic_per_drawer_blocks_mixed_promotions()
+    test_frontmatter_list_and_topic_matching_helpers()
     print("wiki_promote tests passed")

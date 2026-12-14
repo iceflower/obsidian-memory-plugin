@@ -206,6 +206,50 @@ def test_wings_and_drawers_validation() -> None:
         assert any(x["page"] == "wiki/drawers/drawer-2026-12-11-x.md" and "folder expects drawer" in x["missing"] for x in f2["incomplete_frontmatter"])
 
 
+def test_drawer_topic_integrity_findings() -> None:
+    lint = load("wiki_lint")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        base_vault(root)
+        write(root / "wiki/index.md", "[[Alpha]] [[summary-src]] [[domain-x]] [[wing-a]] [[wing-b]] [[Concept-c]]\n")
+        write(root / "wiki/wings/wing-a.md", page("wing", "A", "[[drawer-2026-12-11-mixed]] [[drawer-2026-12-12-a]] [[drawer-2026-12-13-shared]]", extra="topic_keywords: [alpha-svc]\n"))
+        write(root / "wiki/wings/wing-b.md", page("wing", "B", "[[drawer-2026-12-13-shared]]"))
+        # Declared binding to two wings (the 2026-12-11 pattern).
+        write(root / "wiki/drawers/drawer-2026-12-11-mixed.md", page("drawer", "Mixed", "## Discoveries & Insights\n- alpha-svc", extra='wings_updated: ["wing-a", "wing-b"]\n'))
+        # No declared binding, but linked from two wings.
+        write(root / "wiki/drawers/drawer-2026-12-13-shared.md", page("drawer", "Shared", "## Discoveries & Insights\n- alpha-svc"))
+        # Single-topic drawer of wing-a with one off-topic item, cited by a concept without the [[wing-a]] bridge (the 2026-12-12 pattern).
+        a_body = "## Discoveries & Insights\n- [실측] alpha-svc deploy\n- Kotlin JdbcClient pitfall\n"
+        a_extra = 'wing_target: "wiki/wings/wing-a.md"\nwings_updated: ["wing-a"]\n'
+        write(root / "wiki/drawers/drawer-2026-12-12-a.md", page("drawer", "A drawer", a_body, extra=a_extra))
+        write(root / "wiki/concepts/Concept-c.md", page("concept", "C", "[[drawer-2026-12-12-a]] [[Alpha]]"))
+
+        f = lint.lint(root, 100000, refresh_graph=False)["findings"]
+        assert f["mixed_drawers"] == [
+            {"drawer": "wiki/drawers/drawer-2026-12-11-mixed.md", "wings": "wing-a, wing-b"},
+            {"drawer": "wiki/drawers/drawer-2026-12-13-shared.md", "wings": "wing-a, wing-b"},
+        ], f.get("mixed_drawers")
+        assert f["drawer_wing_bridge_missing"] == [{"page": "wiki/concepts/Concept-c.md", "drawer": "drawer-2026-12-12-a", "wing": "wing-a"}]
+        assert [(x["drawer"], x["item"]) for x in f["drawer_off_topic_items"]] == [("wiki/drawers/drawer-2026-12-12-a.md", "Kotlin JdbcClient pitfall")]
+        assert f["wing_topic_keywords_missing"] == [{"page": "wiki/wings/wing-b.md"}]
+        assert "## mixed_drawers (2)" in lint.render_md(lint.lint(root, 100000, refresh_graph=False))
+
+        # Bridging the concept and removing the other topic clears those findings.
+        write(root / "wiki/concepts/Concept-c.md", page("concept", "C", "[[drawer-2026-12-12-a]] [[wing-a]] [[Alpha]]"))
+        write(root / "wiki/drawers/drawer-2026-12-12-a.md", page("drawer", "A drawer", a_body.replace("- Kotlin JdbcClient pitfall\n", ""), extra=a_extra))
+        f2 = lint.lint(root, 100000, refresh_graph=False)["findings"]
+        assert "drawer_wing_bridge_missing" not in f2 and "drawer_off_topic_items" not in f2, f2
+
+        # A locked mixed drawer is never rewritten: a successor declares `supersedes` and the old one becomes history.
+        write(
+            root / "wiki/drawers/drawer-2026-12-14-a-split.md",
+            page("drawer", "A split", "## Discoveries & Insights\n- alpha-svc split", extra='wings_updated: ["wing-a"]\nsupersedes: ["[[drawer-2026-12-11-mixed]]"]\n'),
+        )
+        write(root / "wiki/wings/wing-a.md", page("wing", "A", "[[drawer-2026-12-11-mixed]] [[drawer-2026-12-12-a]] [[drawer-2026-12-13-shared]] [[drawer-2026-12-14-a-split]]", extra="topic_keywords: [alpha-svc]\n"))
+        f3 = lint.lint(root, 100000, refresh_graph=False)["findings"]
+        assert f3["mixed_drawers"] == [{"drawer": "wiki/drawers/drawer-2026-12-13-shared.md", "wings": "wing-a, wing-b"}], f3["mixed_drawers"]
+
+
 if __name__ == "__main__":
     test_clean_vault_has_no_findings()
     test_detects_broken_link_orphan_index_drift_and_provenance_gap()
@@ -214,4 +258,5 @@ if __name__ == "__main__":
     test_lint_refreshes_derived_graph_and_supports_no_graph_and_json()
     test_nonstandard_annotation_delimiters()
     test_wings_and_drawers_validation()
+    test_drawer_topic_integrity_findings()
     print("wiki_lint / wiki_review tests passed")

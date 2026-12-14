@@ -13,7 +13,17 @@ from pathlib import Path, PurePosixPath
 
 import promotion
 import wiki_promote
-from _operator_utils import FRONTMATTER_RE, resolve_private_root, strip_frontmatter, validate_agent_id, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    drawer_bound_wings,
+    frontmatter_list,
+    off_topic_drawer_items,
+    resolve_private_root,
+    strip_frontmatter,
+    validate_agent_id,
+    vault_root,
+)
+from _operator_utils import wing_stem as wing_key  # `wing_stem` is a local name below
 
 
 class ConsolidationError(RuntimeError):
@@ -187,12 +197,14 @@ def render_wing(source_rel: str, source_text: str, fields: dict[str, str], targe
     def bullets(items: list[tuple[str, int]]) -> str:
         return "\n".join(f"- {value} ← [[{source_stem}]]" for value, _ in items) or f"- See [[{source_stem}]]."
 
+    keywords_json = json.dumps(frontmatter_list(source_text, "topic_keywords"), ensure_ascii=False)
     return f"""---
 title: {json.dumps(fields.get('title', Path(target).stem), ensure_ascii=False)}
 type: wing
 wing_type: project
 created: {date}
 updated: {date}
+topic_keywords: {keywords_json}
 domain: []
 status: active
 confidence: medium
@@ -343,7 +355,25 @@ def consolidate_drawer(vault_root: Path, runtime_root: Path, source_rel: str, pa
         raise ConsolidationError("drawer requires session_date, created, or updated frontmatter")
     target = wing_target(fields, path)
     ensure_target_contained(vault_root, target, "wiki/wings", "wing target")
+    # One drawer = one topic: a drawer already bound to another wing is never compiled into
+    # a second one, and when the topic is declared (the wing's topic_keywords, else the
+    # drawer's own) every knowledge item must mention it.
+    other_wings = drawer_bound_wings(source_text) - {wing_key(target)}
+    if other_wings:
+        raise ConsolidationError(
+            f"drawer is already bound to wing(s) {', '.join(sorted(other_wings))}; a drawer belongs to one wing (target {target})"
+        )
     wing_path = vault_root / target
+    keywords = frontmatter_list(wing_path.read_text(encoding="utf-8"), "topic_keywords") if wing_path.is_file() else []
+    keywords = keywords or frontmatter_list(source_text, "topic_keywords")
+    if keywords:
+        off_topic = off_topic_drawer_items(source_text, keywords)
+        if off_topic:
+            shown = "; ".join(f"line {n}: {' '.join(item.split())[:80]}" for n, item in off_topic[:5])
+            raise ConsolidationError(
+                f"drawer mixes topics: {len(off_topic)} item(s) mention none of the topic keywords ({', '.join(keywords)}) of {target} — {shown}; "
+                "promote the other topics separately instead of compiling them into this wing"
+            )
     if wing_path.exists():
         old_wing = wing_path.read_text(encoding="utf-8")
         if f"[[{path.stem}]]" in old_wing or source_rel in old_wing:

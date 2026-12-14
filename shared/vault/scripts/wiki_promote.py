@@ -12,7 +12,22 @@ import sys
 from pathlib import Path, PurePosixPath
 
 import promotion
-from _operator_utils import FRONTMATTER_RE, WIKILINK_RE, _safe_private_rel, rel, strip_markdown_code, validate_agent_id, vault_root
+from _operator_utils import (
+    FRONTMATTER_RE,
+    WIKILINK_RE,
+    _safe_private_rel,
+    drawer_bound_wings,
+    frontmatter_list,
+    invalid_topic_keywords,
+    matched_topic_keywords,
+    off_topic_drawer_items,
+    rel,
+    retired_drawer_stems,
+    strip_markdown_code,
+    topic_match_text,
+    validate_agent_id,
+    vault_root,
+)
 
 
 CORE_FOLDERS = {"entities", "concepts", "synthesis"}
@@ -222,6 +237,24 @@ def _wiki_targets_index(vault_root: Path) -> list[tuple[str, str, str]]:
             fm = parse_frontmatter(path.read_text(encoding="utf-8", errors="ignore")[:4000])
             targets.append((rel(path, vault_root), path.stem.lower(), str(fm.get("title", "")).lower()))
     return targets
+
+
+def _wing_topics_index(vault_root: Path) -> list[tuple[str, list[str]]]:
+    """(wing path, topic_keywords) for every wing that declares its topic."""
+    wings = vault_root / "wiki/wings"
+    if not wings.is_dir():
+        return []
+    out: list[tuple[str, list[str]]] = []
+    for path in sorted(wings.glob("*.md")):
+        keywords = frontmatter_list(path.read_text(encoding="utf-8", errors="ignore")[:4000], "topic_keywords")
+        if keywords:
+            out.append((rel(path, vault_root), keywords))
+    return out
+
+
+def topic_wings_for(wing_topics: list[tuple[str, list[str]]], text: str) -> list[str]:
+    """Wings whose topic_keywords occur in a candidate (group candidates per wing before proposing)."""
+    return [path for path, keywords in wing_topics if matched_topic_keywords(text, keywords)]
 
 
 def matching_wiki_targets(wiki_index: list[tuple[str, str, str]], text: str) -> list[str]:
@@ -597,6 +630,7 @@ def discover_candidates(
     state = _load_state(root)
     live_proposals = _pending_proposals_by_candidate(runtime_root)
     wiki_index = _wiki_targets_index(root)
+    wing_topics = _wing_topics_index(root)
 
     raw_items: list[dict] = []
     roots = _agent_roots(root, agent_id, all_agents, private_root=private_root)
@@ -661,6 +695,7 @@ def discover_candidates(
                 "suggested_scope": scope,
                 "identifier_flags": flags,
                 "matching_wiki_targets": matches,
+                "topic_wings": topic_wings_for(wing_topics, item["text"]),
                 "live_proposals": live_proposals.get(cid, []),
             }
         )
@@ -809,6 +844,68 @@ def _insert_log_entry(old_log: str, entry: str) -> str:
     return entry + "\n" + old_log
 
 
+_BULLET_PREFIX_RE = re.compile(r"^[-*+]\s+")
+
+
+def _one_line(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _evidence_bullet(path: str, line: int, quote: str) -> str:
+    return f"- `{path}` (line {line}): {_one_line(quote)}"
+
+
+def _drawer_contains_evidence(text: str, path: str, line: int) -> bool:
+    """True when a drawer already freezes evidence `path:line` (auto-drawer or `path:line` form)."""
+    return f"`{path}` (line {line})" in text or re.search(re.escape(f"{path}:{line}") + r"(?!\d)", text) is not None
+
+
+def _append_missing_evidence(text: str, evidence: list[tuple[str, int, str]]) -> str:
+    """Freeze every evidence item in the drawer's `## Source Evidence` section."""
+    missing = [_evidence_bullet(p, ln, q) for p, ln, q in evidence if not _drawer_contains_evidence(text, p, ln)]
+    if not missing:
+        return text
+    lines = text.splitlines()
+    start = next((i for i, ln in enumerate(lines) if ln.strip().casefold() == "## source evidence"), -1)
+    if start == -1:
+        return text.rstrip("\n") + "\n\n## Source Evidence\n" + "\n".join(missing) + "\n"
+    end = next((j for j in range(start + 1, len(lines)) if re.match(r"^#{1,2}\s", lines[j])), len(lines))
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    return "\n".join([*lines[:end], *missing, *lines[end:]]).rstrip("\n") + "\n"
+
+
+def _set_frontmatter_value(text: str, key: str, value: str) -> str:
+    """Set `key: value`, replacing a previous scalar, inline list or block list."""
+    match = FRONTMATTER_RE.match(text)
+    if not match:
+        raise promotion.ProposalError("frontmatter is missing")
+    kept: list[str] = []
+    skipping = False
+    for line in match.group(1).splitlines(keepends=True):
+        if re.match(rf"^{re.escape(key)}:", line):
+            skipping = True
+            continue
+        if skipping and re.match(r"^[ \t]*-[ \t]", line):
+            continue
+        skipping = False
+        kept.append(line)
+    stripped = text[: match.start(1)] + "".join(kept) + text[match.end(1) :]
+    return replace_frontmatter_field(stripped, key, value)
+
+
+def _dedupe_keywords(keywords: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for keyword in keywords:
+        clean = str(keyword or "").strip()
+        key = topic_match_text(clean)
+        if clean and key not in seen:
+            seen.add(key)
+            out.append(clean)
+    return out
+
+
 def _render_auto_drawer(
     *,
     stem: str,
@@ -817,12 +914,14 @@ def _render_auto_drawer(
     evidence: list[tuple[str, int, str]],
     agent_id: str,
     today: str,
-    wings_updated: list[str] | None = None,
+    wing_target: str = "",
+    topic_keywords: list[str] | None = None,
 ) -> str:
-    ev_lines = "\n".join(f"- `{p}` (line {ln}): {' '.join(q.splitlines())}" for p, ln, q in evidence)
+    ev_lines = "\n".join(_evidence_bullet(p, ln, q) for p, ln, q in evidence)
     origins = ", ".join(sorted({p for p, _, _ in evidence}))
-    summary_block = summary.strip() or "\n".join(f"- {' '.join(q.splitlines())}" for _, _, q in evidence)
-    wings_json = json.dumps(wings_updated or [], ensure_ascii=False)
+    # Quotes of bullet memory lines already start with "- "; strip it so items are not "- - ...".
+    summary_block = summary.strip() or "\n".join(f"- {_BULLET_PREFIX_RE.sub('', _one_line(q))}" for _, _, q in evidence)
+    wings_json = json.dumps([PurePosixPath(wing_target).stem] if wing_target else [], ensure_ascii=False)
     return f"""---
 title: {json.dumps(title, ensure_ascii=False)}
 type: drawer
@@ -831,7 +930,9 @@ updated: {today}
 session_date: {today}
 agent_id: {json.dumps(agent_id, ensure_ascii=False)}
 compiled: true
+wing_target: {json.dumps(wing_target, ensure_ascii=False)}
 wings_updated: {wings_json}
+topic_keywords: {json.dumps(topic_keywords or [], ensure_ascii=False)}
 domain: []
 tags:
   - wiki
@@ -920,6 +1021,7 @@ def build_proposal(
     auto_drawer: bool = False,
     drawer_title: str | None = None,
     drawer_summary: str = "",
+    topic_keywords: list[str] | None = None,
     supersede_decision_line: int | None = None,
     new_decision: str | None = None,
     by: str = "agent",
@@ -977,16 +1079,52 @@ def build_proposal(
         raise promotion.ProposalError("scope=core_wiki requires only core wiki targets (entities/concepts/synthesis)")
     if scope == "project_wing" and (not wing_targets or core_targets):
         raise promotion.ProposalError("scope=project_wing requires only wiki/wings targets")
+
+    # One proposal = one topic. A wing is the topic unit, so a proposal (and the drawer it
+    # creates or reuses) may touch at most one wing, every core page in it must bridge to
+    # that wing, and every piece of evidence must fall inside the wing's topic_keywords.
+    if len(wing_targets) > 1:
+        names = ", ".join(PurePosixPath(t).stem for t, _ in wing_targets)
+        raise promotion.ProposalError(
+            f"one wiki_promote proposal covers one topic and may update at most one wiki/wings page (got {len(wing_targets)}: {names}); "
+            "split it into one proposal per wing, each with its own drawer"
+        )
+    wing_rel, wing_text = wing_targets[0] if wing_targets else ("", "")
+    wing_name = PurePosixPath(wing_rel).stem if wing_rel else ""
+    wing_key = wing_name.casefold()
     if scope == "both":
         if not core_targets or not wing_targets:
             raise promotion.ProposalError("scope=both requires both a core wiki target and a wiki/wings target")
-        core_links: set[str] = set()
-        for _, text in core_targets:
-            core_links |= _linked_stems(text)
-        for wing_rel, _ in wing_targets:
-            wing_stem = PurePosixPath(wing_rel).stem.casefold()
-            if wing_stem not in core_links:
-                raise promotion.ProposalError(f"scope=both requires 0-hop wikilink [[{PurePosixPath(wing_rel).stem}]] inside a core wiki target")
+        unbridged = [PurePosixPath(t).stem for t, text in core_targets if wing_key not in _linked_stems(text)]
+        if unbridged:
+            raise promotion.ProposalError(
+                f"scope=both requires the 0-hop wikilink [[{wing_name}]] in every core wiki target (missing in: {', '.join(unbridged)}); "
+                "a page that is not about this wing's topic belongs in a separate proposal"
+            )
+
+    wing_keywords: list[str] = []
+    if wing_rel:
+        wing_keywords = frontmatter_list(wing_text, "topic_keywords")
+        if not wing_keywords:
+            raise promotion.ProposalError(
+                f"{wing_rel} must declare topic_keywords in its frontmatter (e.g. topic_keywords: [\"repo-or-service\", \"TICKET-\"]); "
+                "they define the wing's topic, and evidence or drawer items outside them are rejected"
+            )
+        too_short = invalid_topic_keywords(wing_keywords)
+        if too_short:
+            raise promotion.ProposalError(f"{wing_rel}: topic_keywords entries must have at least 2 characters: {', '.join(too_short)}")
+        off_topic = [f"{p}:{ln}" for p, ln, q in evidence if not matched_topic_keywords(q, wing_keywords)]
+        if off_topic:
+            raise promotion.ProposalError(
+                f"evidence outside the topic of [[{wing_name}]] (topic_keywords: {', '.join(wing_keywords)}): {', '.join(off_topic)}; "
+                "promote it in a separate proposal under its own wing or core page (or, if it truly belongs here, quote a line naming the topic "
+                "or extend the wing's topic_keywords, which needs human review)"
+            )
+    extra_keywords = _dedupe_keywords(list(topic_keywords or []))
+    if extra_keywords and wing_rel:
+        raise promotion.ProposalError(
+            f"--topic-keyword only applies to drawers without a wing; drawers of [[{wing_name}]] use its topic_keywords (edit the wing frontmatter instead)"
+        )
 
     if mode == "new_page" and not any_new_target:
         raise promotion.ProposalError("mode=new_page requires at least one non-existing target")
@@ -995,13 +1133,21 @@ def build_proposal(
     ):
         raise promotion.ProposalError("supersede requires a ## History section or supersession metadata")
 
-    # Drawer creation or reuse
+    # Drawer creation or reuse. A drawer holds one topic: it is bound to this proposal's
+    # single wing (or, without a wing, to exactly one core page plus declared keywords),
+    # and every item it freezes must mention one of its topic keywords.
     changes: list[promotion.ChangeSpec] = []
     created_drawer_rel: str | None = None
+    created_drawer_text = ""
+    drawers_dir = root / "wiki/drawers"
+    drawer_files = {p.stem.casefold(): p for p in sorted(drawers_dir.glob("*.md"))} if drawers_dir.is_dir() else {}
+    retired_drawers = retired_drawer_stems(
+        {stem: path.read_text(encoding="utf-8", errors="ignore") for stem, path in drawer_files.items()}
+    )
     linked_drawers: set[str] = set()
     for _, _, _, text, _ in validated_targets:
         for stem in _linked_stems(text):
-            if stem.startswith("drawer-") or (root / f"wiki/drawers/{stem}.md").is_file():
+            if stem.startswith("drawer-") or stem in drawer_files:
                 linked_drawers.add(stem)
 
     if drawer_slug:
@@ -1012,19 +1158,57 @@ def build_proposal(
         if drawer_text is not None or auto_drawer:
             if drawer_disk.exists():
                 raise promotion.ProposalError(f"drawer already exists: {drawer_rel}")
-            rendered_drawer = (
-                drawer_text
-                if drawer_text is not None
-                else _render_auto_drawer(
+            if not wing_rel and len(core_targets) != 1:
+                raise promotion.ProposalError(
+                    f"a drawer holds one topic: without a wing it may back only one core wiki page (got {len(core_targets)}); "
+                    f"split the proposal, or link the same drawer from a later proposal with --drawer-slug {drawer_stem}"
+                )
+            if drawer_text is not None:
+                rendered_drawer = drawer_text
+                declared_wings = drawer_bound_wings(rendered_drawer)
+                file_keywords = frontmatter_list(rendered_drawer, "topic_keywords")
+                if wing_rel:
+                    if declared_wings - {wing_key}:
+                        raise promotion.ProposalError(
+                            f"drawer file for {drawer_rel} is bound to another wing ({', '.join(sorted(declared_wings - {wing_key}))}); "
+                            f"a drawer created with [[{wing_name}]] belongs to that wing only"
+                        )
+                    if file_keywords and {topic_match_text(k) for k in file_keywords} != {topic_match_text(k) for k in wing_keywords}:
+                        raise promotion.ProposalError(
+                            f"drawer file topic_keywords must equal the topic_keywords of [[{wing_name}]] (or be omitted)"
+                        )
+                    drawer_keywords = wing_keywords
+                    rendered_drawer = _set_frontmatter_value(rendered_drawer, "wing_target", json.dumps(wing_rel, ensure_ascii=False))
+                    rendered_drawer = _set_frontmatter_value(rendered_drawer, "wings_updated", json.dumps([wing_name], ensure_ascii=False))
+                else:
+                    if declared_wings:
+                        raise promotion.ProposalError(
+                            f"drawer file for {drawer_rel} is bound to wing {', '.join(sorted(declared_wings))}; "
+                            "create a wing's drawer in a proposal that updates that wing"
+                        )
+                    drawer_keywords = _dedupe_keywords([*extra_keywords, *file_keywords])
+                rendered_drawer = _set_frontmatter_value(rendered_drawer, "topic_keywords", json.dumps(drawer_keywords, ensure_ascii=False))
+                rendered_drawer = _append_missing_evidence(rendered_drawer, evidence)
+            else:
+                drawer_keywords = wing_keywords or extra_keywords
+                rendered_drawer = _render_auto_drawer(
                     stem=drawer_stem,
                     title=drawer_title or f"Drawer — {drawer_stem.removeprefix('drawer-')}",
                     summary=drawer_summary,
                     evidence=evidence,
                     agent_id=agent_id,
                     today=today,
-                    wings_updated=[PurePosixPath(t).stem for t, _ in wing_targets],
+                    wing_target=wing_rel,
+                    topic_keywords=drawer_keywords,
                 )
-            )
+            if not drawer_keywords:
+                raise promotion.ProposalError(
+                    f"drawer {drawer_rel} has no wing, so it must declare its topic: pass --topic-keyword <keyword> "
+                    "(repeatable) or topic_keywords in --drawer-file"
+                )
+            too_short = invalid_topic_keywords(drawer_keywords)
+            if too_short:
+                raise promotion.ProposalError(f"drawer {drawer_rel}: topic keywords must have at least 2 characters: {', '.join(too_short)}")
             check_secrets(rendered_drawer, drawer_rel)
             fm_drawer = parse_frontmatter(rendered_drawer)
             if fm_drawer.get("type") != "drawer" or fm_drawer.get("status") != "locked":
@@ -1032,21 +1216,98 @@ def build_proposal(
             missing_d = [k for k in REQUIRED_KEYS if not fm_drawer.get(k)]
             if missing_d:
                 raise promotion.ProposalError(f"drawer {drawer_rel} missing frontmatter keys: {', '.join(missing_d)}")
+            off_items = off_topic_drawer_items(rendered_drawer, drawer_keywords)
+            if off_items:
+                shown = "; ".join(f"line {n}: {_one_line(item)[:80]}" for n, item in off_items[:5])
+                raise promotion.ProposalError(
+                    f"drawer {drawer_rel} would mix topics: {len(off_items)} item(s) mention none of its topic keywords "
+                    f"({', '.join(drawer_keywords)}) — {shown}; keep only this topic's items and promote the rest in a separate proposal and drawer"
+                )
             rendered_drawer = _bump_updated(rendered_drawer, today)
             changes.append(promotion.ChangeSpec(drawer_rel, rendered_drawer, "create locked 1st-party evidence drawer", expect_missing=True))
             created_drawer_rel = drawer_rel
+            created_drawer_text = rendered_drawer
         else:
             if not drawer_disk.is_file():
                 raise promotion.ProposalError(f"drawer is missing: {drawer_rel} (pass --drawer-file or --auto-drawer to create)")
+            if extra_keywords:
+                raise promotion.ProposalError("--topic-keyword only applies when creating a drawer (--auto-drawer or --drawer-file)")
+            if drawer_stem.casefold() in retired_drawers:
+                raise promotion.ProposalError(
+                    f"drawer [[{drawer_stem}]] is superseded (kept as history); reuse or link its successor drawer instead"
+                )
+            reused_wings = drawer_bound_wings(drawer_disk.read_text(encoding="utf-8", errors="ignore"))
+            if len(reused_wings) > 1 or (wing_rel and reused_wings - {wing_key}):
+                raise promotion.ProposalError(
+                    f"drawer [[{drawer_stem}]] belongs to wing(s) {', '.join(sorted(reused_wings))}; "
+                    + (f"a proposal for [[{wing_name}]] cannot reuse it" if wing_rel else "a drawer bound to several wings cannot be reused")
+                )
         if drawer_stem.casefold() not in linked_drawers:
             raise promotion.ProposalError(f"target page must link [[{drawer_stem}]] so drawer is not orphaned")
+        if wing_rel and drawer_stem.casefold() not in _linked_stems(wing_text):
+            raise promotion.ProposalError(f"{wing_rel} must link [[{drawer_stem}]] (e.g. in ## Source Evidence): the drawer belongs to this wing")
+    elif extra_keywords:
+        raise promotion.ProposalError("--topic-keyword only applies when creating a drawer (--drawer-slug with --auto-drawer or --drawer-file)")
 
-    private_evidence = [p for p, _, _ in evidence if _is_private_evidence_path(root, p, own_private_rel)]
-    if private_evidence:
-        existing_linked = [s for s in linked_drawers if (root / f"wiki/drawers/{s}.md").is_file()]
-        if not created_drawer_rel and not existing_linked:
+    created_key = PurePosixPath(created_drawer_rel).stem.casefold() if created_drawer_rel else ""
+
+    def _drawer_wings(stem_key: str) -> set[str]:
+        if stem_key == created_key:
+            return drawer_bound_wings(created_drawer_text)
+        path = drawer_files.get(stem_key)
+        return drawer_bound_wings(path.read_text(encoding="utf-8", errors="ignore")) if path else set()
+
+    # A newly added drawer link must stay inside one topic: a wing may only add its own
+    # drawers, and a core page that cites a wing's drawer must also carry the 0-hop
+    # [[wing]] bridge (otherwise an unrelated page piggybacks on that wing's evidence).
+    for norm_rel, folder, _, text, old_text in validated_targets:
+        page_links = _linked_stems(text)
+        for stem_key in sorted(page_links - _linked_stems(old_text)):
+            if stem_key != created_key and stem_key not in drawer_files:
+                continue
+            if stem_key in retired_drawers:
+                raise promotion.ProposalError(
+                    f"{norm_rel} newly links [[{stem_key}]], a superseded drawer kept as history; link its successor drawer instead"
+                )
+            bound = _drawer_wings(stem_key)
+            if len(bound) > 1:
+                raise promotion.ProposalError(
+                    f"{norm_rel} links [[{stem_key}]], a drawer bound to several wings ({', '.join(sorted(bound))}); link a single-topic drawer instead"
+                )
+            if folder == "wings":
+                if bound and bound != {wing_key}:
+                    raise promotion.ProposalError(
+                        f"{norm_rel} links [[{stem_key}]], which belongs to wing {next(iter(bound))}; a drawer belongs to exactly one wing"
+                    )
+            elif bound and not bound <= page_links:
+                owner = next(iter(bound))
+                raise promotion.ProposalError(
+                    f"{norm_rel} links drawer [[{stem_key}]] of wing [[{owner}]] without the 0-hop link [[{owner}]]; "
+                    "add the bridge, or keep this page out of that wing's topic"
+                )
+
+    # Private-origin evidence must be frozen in a drawer: the one created here, or an
+    # existing drawer of the same topic that already contains that exact evidence line.
+    private_items = [(p, ln) for p, ln, _ in evidence if _is_private_evidence_path(root, p, own_private_rel)]
+    if private_items and not created_drawer_rel:
+        snapshot_texts = []
+        for stem_key in sorted(linked_drawers):
+            path = drawer_files.get(stem_key)
+            if not path or stem_key in retired_drawers:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            bound = drawer_bound_wings(text)
+            if len(bound) <= 1 and (not wing_rel or bound <= {wing_key}):
+                snapshot_texts.append(text)
+        if not snapshot_texts:
             raise promotion.ProposalError(
                 "private-origin evidence requires a locked wiki/drawers/ snapshot linked from a target page"
+            )
+        unfrozen = [f"{p}:{ln}" for p, ln in private_items if not any(_drawer_contains_evidence(t, p, ln) for t in snapshot_texts)]
+        if unfrozen:
+            raise promotion.ProposalError(
+                "private-origin evidence requires a locked wiki/drawers/ snapshot linked from a target page; "
+                f"not frozen in any linked drawer of this topic: {', '.join(unfrozen)} (create one with --drawer-slug ... --auto-drawer)"
             )
 
     for norm_rel, _, _, bumped, old_text in validated_targets:
@@ -1262,6 +1523,12 @@ def main(argv: list[str] | None = None) -> int:
     p_parser.add_argument("--auto-drawer", action="store_true")
     p_parser.add_argument("--drawer-title")
     p_parser.add_argument("--drawer-summary", default="")
+    p_parser.add_argument(
+        "--topic-keyword",
+        action="append",
+        default=[],
+        help="topic keyword for a new drawer without a wing (repeatable); a wing's drawers use the wing's topic_keywords",
+    )
     p_parser.add_argument("--supersede-decision-line", type=int)
     p_parser.add_argument("--new-decision")
     p_parser.add_argument("--by", default="agent", choices=["user", "agent", "source"])
@@ -1319,6 +1586,7 @@ def main(argv: list[str] | None = None) -> int:
                 auto_drawer=args.auto_drawer,
                 drawer_title=args.drawer_title,
                 drawer_summary=args.drawer_summary,
+                topic_keywords=args.topic_keyword,
                 supersede_decision_line=args.supersede_decision_line,
                 new_decision=args.new_decision,
                 by=args.by,

@@ -34,8 +34,8 @@ Do not copy raw operational noise into the wiki. Keep runtime habits/preferences
 | concept | `wiki/concepts/` | `{name}.md` | Method, framework, idea |
 | synthesis | `wiki/synthesis/` | `synthesis-{topic}.md` | Answer/analysis combining sources (create after user approval) |
 | domain | `wiki/domains/` | `domain-{name}.md` | Map of Content |
-| wing | `wiki/wings/` | `{slug}.md` | Project, environment, or person context + decisions (`index.md` & `wiki_lint` tracked) |
-| drawer | `wiki/drawers/` | `drawer-{date}-{slug}.md` | Locked shared snapshot of 1st-party session/correction/done evidence |
+| wing | `wiki/wings/` | `{slug}.md` | Project, environment, or person context + decisions; declares its topic in `topic_keywords` (`index.md` & `wiki_lint` tracked) |
+| drawer | `wiki/drawers/` | `drawer-{date}-{slug}.md` | Locked snapshot of 1st-party evidence about ONE topic, bound to one wing (`wing_target`) |
 
 Templates: `templates/wiki-*.md`, `drawer.md`, `wing-project.md`, `wing-person.md`.
 
@@ -88,7 +88,7 @@ Use public routes only, and record the route in the RAW frontmatter (`access_rou
 
 ## LINT
 
-`python3 12-shared/scripts/wiki_lint.py` (canonical-read-only): checks broken links, nonstandard annotation delimiters (`]] — `, `]]: `), orphan pages, missing frontmatter, stale pages, converted files without summaries, missing index rows, duplicate entities, and provenance gaps without modifying canonical files, and also refreshes the derived graph in `12-shared/graph/graphify-out/` (pass `--no-graph` to skip).
+`python3 12-shared/scripts/wiki_lint.py` (canonical-read-only): checks broken links, nonstandard annotation delimiters (`]] — `, `]]: `), orphan pages, missing frontmatter, stale pages, converted files without summaries, missing index rows, duplicate entities, provenance gaps, and drawer topic integrity (`mixed_drawers`, `drawer_wing_bridge_missing`, `drawer_off_topic_items`, `wing_topic_keywords_missing`) without modifying canonical files, and also refreshes the derived graph in `12-shared/graph/graphify-out/` (pass `--no-graph` to skip).
 Make fixes deliberately by hand, and record meaningful LINT runs in `wiki/log.md`.
 
 `python3 12-shared/scripts/wiki_review.py` (read-only) lists **semantic-review candidates** for the LLM to judge: pages older than a summary that links to them (newer evidence may contradict them), oversized pages, concept/synthesis pages without a limits/counter-view section, new entity/concept/synthesis pages with fewer than 2 content links. Candidates, not findings — read the pages, then edit (bump `updated:`) or, if the newer sources change nothing, add `reviewed: YYYY-MM-DD` instead of bumping `updated:`.
@@ -100,6 +100,8 @@ Use `wiki_reconcile.py candidates` to focus on newer evidence. The agent reads t
 ## PROMOTE (Memory -> LLM Wiki)
 
 Use `wiki_promote.py candidates [--all-agents] [--include-drafts] --json` to inspect unpromoted decisions, corrections, active lessons, recently done items, and queued writes (`12-{agent}/wiki-promote-queue.jsonl`). Triage each item into `core_wiki` (universal facts/pitfalls in `entities`/`concepts`/`synthesis`, internal IPs/hosts/emails generalized), `project_wing` (project/env decisions & context in `wiki/wings/`), `both` (Core Wiki summary + `[[wing-...]]` `0-hop` link), or `memory_only` (`mark --status skipped --apply` with `MEMORY_OPERATOR_APPROVED=1`). Private-origin evidence (`12-{agent}/`) must be frozen in a locked `wiki/drawers/drawer-*.md` snapshot linked from the target page, and added wiki lines must carry `[실측]`, `[함정]`, or `[결정]`. Use `wiki_promote.py propose` (`--mode additive|new_page|supersede`, `--supersede-decision-line N` for atomic `12-shared/memory_decisions.md` supersession) and apply via `promotion.py`. State is deduplicated in `12-shared/wiki_promote_state.jsonl`.
+
+**One drawer = one topic.** Never batch unrelated memory items into one proposal or drawer; group candidates by topic first (`topic_wings` in the candidates output). A proposal updates at most one `wiki/wings/` page, and with `both` every Core Wiki target links that wing (`0-hop`). A wing declares its topic with frontmatter `topic_keywords` (repo, service, ticket prefix, ...): every evidence quote of a proposal that updates the wing, and every knowledge item of a drawer bound to it, must mention one of them. A drawer is bound to exactly one wing (`wing_target`, `wings_updated`, `topic_keywords` snapshot) and is linked from that wing; a page that cites a wing's drawer also links the wing. A drawer without a wing backs exactly one Core Wiki page and declares `--topic-keyword`. Private evidence must be frozen in a drawer of the same topic. `wiki_promote.py` rejects violations, `memory_consolidate.py` never compiles a drawer into a second wing, and `wiki_lint.py` reports existing ones. A locked drawer is never rewritten: to split or replace a mixed one, create successor drawers with `supersedes: ["[[old-drawer]]"]`; the old drawer stays as history, exempt from these checks and not reusable or newly linkable.
 
 ## Graph (Graphify style, derived output)
 

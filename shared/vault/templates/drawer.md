@@ -8,6 +8,7 @@ agent_id: ""
 compiled: false
 wing_target: ""
 wings_updated: []
+topic_keywords: []
 domain: []
 tags:
   - wiki
@@ -20,6 +21,8 @@ supersedes:
 superseded_by:
 source: "conversation/session"
 ---
+
+<!-- One drawer = one topic: bind it to a single wing_target and keep every item below about that topic. Each item must mention one of the topic keywords (the wing's topic_keywords, or this drawer's own when it has no wing). -->
 
 ## Session Context
 - **Agent:**
