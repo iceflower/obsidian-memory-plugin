@@ -6,7 +6,12 @@ Checks (see wiki/AGENTS.md -> LINT):
   converted markdown without summary, index drift, duplicate entities,
   provenance gaps between manifest / converted markdown / summaries,
   nonstandard annotation delimiters (standard is `[[link]] (note)`;
-  `[[link]] — note` / `[[link]]: note` are findings).
+  `[[link]] — note` / `[[link]]: note` are findings), and drawer topic
+  integrity (one drawer = one topic): drawers bound to or linked from several
+  wings, pages citing a wing's drawer without the 0-hop [[wing]] link, wings
+  without `topic_keywords`, and drawer items outside the drawer's topic keywords.
+  Drawers named in a successor's `supersedes` (or carrying `superseded_by`) are
+  retired history and are not checked.
 
 Never modifies canonical vault files (`wiki/`, `raw-sources/`, `12-shared/*.md`,
 `review-state.jsonl`). When graph tools (`12-shared/graph/` or `memory/graph/`) are
@@ -31,9 +36,13 @@ from _operator_utils import (
     FRONTMATTER_RE,
     WIKILINK_RE,
     blank_inline_code,
+    drawer_bound_wings,
+    frontmatter_list,
     markdown_table,
+    off_topic_drawer_items,
     read_text,
     rel,
+    retired_drawer_stems,
     strip_markdown_code,
     vault_root,
 )
@@ -259,6 +268,10 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
     entities: dict[str, list[str]] = defaultdict(list)
     summaries: list[tuple[Path, dict]] = []
     pages = 0
+    # Drawer topic integrity inputs (keys are casefolded stems).
+    drawer_pages: dict[str, dict] = {}
+    wing_pages: dict[str, dict] = {}
+    page_links: dict[str, set[str]] = {}
 
     for path in iter_md(wiki):
         text = read_text(path)
@@ -309,9 +322,49 @@ def lint(root: Path, stale_days: int, *, refresh_graph: bool = True) -> dict:
         if folder == "summaries":
             summaries.append((path, fm))
 
+        links = {_strip_md_ext(PurePosixPath(t.strip()).name).casefold() for t in WIKILINK_RE.findall(strip_code(text))}
+        if folder == "drawers":
+            drawer_pages[stem.casefold()] = {
+                "rel": r,
+                "text": text,
+                "bound": drawer_bound_wings(text),
+                "keywords": frontmatter_list(text, "topic_keywords"),
+            }
+        elif folder == "wings":
+            keywords = frontmatter_list(text, "topic_keywords")
+            wing_pages[stem.casefold()] = {"stem": stem, "links": links, "keywords": keywords}
+            if not keywords:
+                findings["wing_topic_keywords_missing"].append({"page": r})
+        else:
+            page_links[r] = links
+
     for key, paths in entities.items():
         if len(paths) > 1:
             findings["duplicate_entities"].append({"pages": ", ".join(paths)})
+
+    # One drawer = one topic: a drawer belongs to at most one wing (declared binding plus
+    # wings that link it), pages citing it must bridge to that wing, and its items must
+    # mention its topic keywords (its own snapshot, else the wing's).
+    retired = retired_drawer_stems({key: drawer["text"] for key, drawer in drawer_pages.items()})
+    for drawer_key, drawer in sorted(drawer_pages.items()):
+        if drawer_key in retired:
+            continue  # superseded snapshot kept as history
+        linking_wings = {wing for wing, info in wing_pages.items() if drawer_key in info["links"]}
+        wings = drawer["bound"] | linking_wings
+        if len(wings) > 1:
+            findings["mixed_drawers"].append({"drawer": drawer["rel"], "wings": ", ".join(sorted(wings))})
+            continue
+        owner = next(iter(wings)) if wings else ""
+        if owner:
+            for page, links in sorted(page_links.items()):
+                if drawer_key in links and owner not in links:
+                    findings["drawer_wing_bridge_missing"].append({"page": page, "drawer": PurePosixPath(drawer["rel"]).stem, "wing": owner})
+        keywords = drawer["keywords"]
+        if not keywords and owner:
+            keywords = wing_pages.get(owner, {}).get("keywords") or []
+        if keywords:
+            for line_no, item in off_topic_drawer_items(drawer["text"], keywords):
+                findings["drawer_off_topic_items"].append({"drawer": drawer["rel"], "line": line_no, "item": item[:120]})
 
     # Provenance: converted <-> summary <-> manifest
     manifest = load_manifest(root)
@@ -370,7 +423,11 @@ def render_md(report: dict) -> str:
         lines.append("- graph: skipped (--no-graph)")
     if not total:
         lines += ["", "No findings."]
-    order = ["broken_wikilinks", "nonstandard_annotation_delimiters", "orphans", "incomplete_frontmatter", "stale", "converted_without_summary", "index_drift", "duplicate_entities", "provenance_gaps"]
+    order = [
+        "broken_wikilinks", "nonstandard_annotation_delimiters", "orphans", "incomplete_frontmatter", "stale",
+        "converted_without_summary", "index_drift", "duplicate_entities", "provenance_gaps",
+        "mixed_drawers", "drawer_wing_bridge_missing", "drawer_off_topic_items", "wing_topic_keywords_missing",
+    ]
     for key in order:
         items = report["findings"].get(key) or []
         if not items:

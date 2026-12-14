@@ -9,6 +9,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import Iterable
 
@@ -148,6 +149,179 @@ def strip_frontmatter(text: str) -> str:
     if not match:
         return text
     return re.sub(r"^[ \t]*\r?\n", "", text[match.end() :], count=1)
+
+
+# --- Drawer / wing topic binding -------------------------------------------------
+# A drawer holds exactly one topic: it is bound to at most one wing, and every item it
+# asserts must mention one of its topic keywords (the wing's `topic_keywords`, or the
+# drawer's own list when it has no wing). These helpers are shared by wiki_promote
+# (proposal-time enforcement), memory_consolidate (drawer -> wing compile) and wiki_lint.
+
+MIN_TOPIC_KEYWORD_CHARS = 2
+# `## ` sections of a drawer whose items are knowledge and must stay on the drawer topic.
+# Metadata sections (Session Context, Artifacts) and verbatim logs are not checked.
+DRAWER_TOPIC_SECTIONS = frozenset({
+    "what was done",
+    "decisions made",
+    "decisions",
+    "discoveries & insights",
+    "discoveries",
+    "user feedback",
+    "follow-up tasks",
+    "lesson candidates",
+    "lessons",
+    "corrections",
+    "source evidence",
+})
+_EVIDENCE_PREFIX_RE = re.compile(r"^`[^`]*`\s*\(line\s+\d+\)\s*:\s*")
+_ITEM_MARKER_RE = re.compile(r"^\s*(?:>\s*)*(?:[-*+]\s+)?")
+_EMPTY_LABEL_RE = re.compile(r"^\**[^:*]{1,60}:\**\s*$")  # template placeholders such as "Related raw source:"
+
+
+def frontmatter_list(text: str, key: str) -> list[str]:
+    """Read a YAML string list from frontmatter.
+
+    Accepts an inline list (`key: [a, "b"]`), a block list (`key:` + `  - a` lines) or a
+    comma-separated scalar (`key: a, b`). Quotes and blank entries are dropped.
+    """
+    match = FRONTMATTER_RE.match(text or "")
+    if not match:
+        return []
+    lines = match.group(1).splitlines()
+    key_re = re.compile(rf"^{re.escape(key)}:[ \t]*(.*?)[ \t]*$")
+    for index, line in enumerate(lines):
+        found = key_re.match(line)
+        if not found:
+            continue
+        raw = found.group(1)
+        items: list[str] = []
+        if raw.startswith("["):
+            try:
+                loaded = json.loads(raw)
+            except json.JSONDecodeError:
+                loaded = None
+            items = [str(item) for item in loaded] if isinstance(loaded, list) else raw.strip("[]").split(",")
+        elif raw:
+            items = raw.split(",")
+        else:
+            for follow in lines[index + 1 :]:
+                item = re.match(r"^[ \t]*-[ \t]+(.*?)[ \t]*$", follow)
+                if not item:
+                    break
+                items.append(item.group(1))
+        cleaned = (str(item).strip().strip('"').strip("'").strip() for item in items)
+        return [item for item in cleaned if item]
+    return []
+
+
+def topic_match_text(text: str) -> str:
+    """Normalize text for keyword matching (NFC, casefold, collapsed whitespace)."""
+    return " ".join(unicodedata.normalize("NFC", str(text or "")).casefold().split())
+
+
+def matched_topic_keywords(text: str, keywords: Iterable[str]) -> list[str]:
+    """Keywords that occur in `text` (case-insensitive substring match)."""
+    hay = topic_match_text(text)
+    return [keyword for keyword in keywords if (needle := topic_match_text(keyword)) and needle in hay]
+
+
+def invalid_topic_keywords(keywords: Iterable[str]) -> list[str]:
+    return [keyword for keyword in keywords if len(topic_match_text(keyword)) < MIN_TOPIC_KEYWORD_CHARS]
+
+
+def link_stem(value: str) -> str:
+    """Casefolded page stem from `wiki/wings/x.md`, `x`, `x.md` or `[[x]]` / `[[x|alias]]`."""
+    raw = str(value or "").strip().strip('"').strip("'").strip()
+    if raw.startswith("[[") and raw.endswith("]]"):
+        raw = raw[2:-2].split("|", 1)[0]
+    name = PurePosixPath(raw).name if raw else ""
+    if name.casefold().endswith(".md"):
+        name = name[:-3]
+    return name.strip().casefold()
+
+
+wing_stem = link_stem
+
+
+def retired_drawer_stems(drawer_texts: dict[str, str]) -> set[str]:
+    """Casefolded stems of drawers that have a successor.
+
+    A locked drawer is never rewritten; when it is split or replaced, the successor drawer
+    declares `supersedes: ["[[old-drawer]]"]` (a drawer may also carry `superseded_by`).
+    Retired drawers stay as history: they are exempt from topic-binding checks and must not
+    be reused or newly linked.
+    """
+    retired: set[str] = set()
+    for stem, text in drawer_texts.items():
+        retired.update(link_stem(item) for item in frontmatter_list(text, "supersedes"))
+        if frontmatter_list(text, "superseded_by"):
+            retired.add(stem.casefold())
+    retired.discard("")
+    return retired
+
+
+def drawer_bound_wings(text: str) -> set[str]:
+    """Casefolded wing stems a drawer declares through `wing_target` and `wings_updated`."""
+    match = FRONTMATTER_RE.match(text or "")
+    if not match:
+        return set()
+    stems = {wing_stem(item) for item in frontmatter_list(text, "wings_updated")}
+    target = re.search(r"(?m)^wing_target:[ \t]*(.*?)[ \t]*$", match.group(1))
+    if target:
+        stems.add(wing_stem(target.group(1)))
+    return {stem for stem in stems if stem}
+
+
+def drawer_topic_items(text: str, sections: Iterable[str] = DRAWER_TOPIC_SECTIONS) -> list[tuple[int, str]]:
+    """(1-based line, text) of each knowledge item under the given `## ` drawer sections.
+
+    An item is a top-level bullet (with its nested/continuation lines) or a paragraph.
+    Template placeholders (`-`, `(none)`) and HTML comments are skipped. In
+    `## Source Evidence`, the `` `path` (line N): `` prefix is dropped so a keyword that
+    only appears in a file path does not count.
+    """
+    wanted = {section.casefold() for section in sections}
+    match = FRONTMATTER_RE.match(text or "")
+    skip = text[: match.end()].count("\n") + 1 if match else 0
+    items: list[list] = []
+    current: list | None = None
+    section = ""
+    for number, raw in enumerate((text or "").splitlines(), 1):
+        if number <= skip:
+            continue
+        line = raw.rstrip()
+        stripped = line.strip()
+        heading = re.match(r"^(#{1,6})\s+(.*)$", stripped)
+        if heading:
+            current = None
+            level = len(heading.group(1))
+            if level == 2:
+                section = heading.group(2).strip().casefold()
+            elif level == 1:
+                section = ""
+            continue
+        if not stripped:
+            current = None
+            continue
+        if section not in wanted or stripped in {"-", "*", "(none)", "- (none)"} or stripped.startswith("<!--"):
+            continue
+        content = _ITEM_MARKER_RE.sub("", line, count=1).strip()
+        if section == "source evidence":
+            content = _EVIDENCE_PREFIX_RE.sub("", content, count=1)
+        if not content or _EMPTY_LABEL_RE.match(content):
+            continue
+        if current is None or re.match(r"^[-*+]\s+", line):
+            current = [number, content]
+            items.append(current)
+        else:
+            current[1] = f"{current[1]} {content}"
+    return [(number, content) for number, content in items]
+
+
+def off_topic_drawer_items(text: str, keywords: Iterable[str]) -> list[tuple[int, str]]:
+    """Drawer knowledge items that mention none of `keywords`."""
+    keyword_list = list(keywords)
+    return [(number, content) for number, content in drawer_topic_items(text) if not matched_topic_keywords(content, keyword_list)]
 
 
 def load_json(path: Path) -> dict:

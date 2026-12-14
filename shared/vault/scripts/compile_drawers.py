@@ -27,7 +27,7 @@ from pathlib import Path
 
 import memory_consolidate
 import promotion
-from _operator_utils import markdown_table, rel, vault_root
+from _operator_utils import drawer_bound_wings, markdown_table, rel, vault_root, wing_stem
 
 DRAWERS = Path("wiki/drawers")
 
@@ -96,7 +96,8 @@ def list_candidates(vault_root: Path, runtime_root: Path, agent_id: str) -> dict
             if owner == "" or not agent_id or p.get("agent_id") == agent_id
         ]
         live = [p for p in matching_proposals if p["status"] in {"pending", "approved"}]
-        eligible = owner in {"", agent_id} and bool(target) and bool(date) and not live
+        bound_elsewhere = drawer_bound_wings(text) - {wing_stem(target)} if target else set()
+        eligible = owner in {"", agent_id} and bool(target) and bool(date) and not live and not bound_elsewhere
         reason = ""
         if owner not in {"", agent_id}:
             reason = f"owned by {owner}"
@@ -104,6 +105,8 @@ def list_candidates(vault_root: Path, runtime_root: Path, agent_id: str) -> dict
             reason = "missing session_date/created/updated"
         elif not target:
             reason = "invalid wing target"
+        elif bound_elsewhere:
+            reason = f"already bound to another wing ({', '.join(sorted(bound_elsewhere))})"
         elif live:
             reason = f"proposal {live[0]['proposal_id']} is {live[0]['status']}"
         candidates.append({

@@ -497,30 +497,53 @@ def test_decision_target_symlink_cannot_read_another_agents_private_file() -> No
         assert not (runtime / "proposals").exists()
 
 
-def test_drawer_wings_updated_preserves_existing_entries() -> None:
+def test_drawer_wings_updated_keeps_one_wing_per_drawer() -> None:
     consolidate = load_module()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         vault = root / "vault"
         runtime = root / "runtime"
         source_rel = "wiki/drawers/drawer-2026-11-12-alpha.md"
-        source_text = drawer_document().replace(
-            "wings_updated: []",
-            'wings_updated:\n  - "wiki/wings/previous.md"',
-        )
-        write(vault / source_rel, source_text)
 
-        proposal = consolidate.consolidate(
-            vault_root=vault,
-            runtime_root=runtime,
-            source=source_rel,
-            agent_id="agent",
-        )
+        # A drawer already bound to another wing is never compiled into a second wing.
+        write(vault / source_rel, drawer_document().replace("wings_updated: []", 'wings_updated:\n  - "wiki/wings/previous.md"'))
+        try:
+            consolidate.consolidate(vault_root=vault, runtime_root=runtime, source=source_rel, agent_id="agent")
+        except consolidate.ConsolidationError as exc:
+            assert "already bound to wing(s) previous" in str(exc) and "one wing" in str(exc), str(exc)
+        else:
+            raise AssertionError("a drawer bound to another wing must not be compiled into a second wing")
 
+        # Listing its own wing already (path or stem form) is fine and is not duplicated.
+        write(vault / source_rel, drawer_document().replace("wings_updated: []", 'wings_updated:\n  - "project-alpha"'))
+        proposal = consolidate.consolidate(vault_root=vault, runtime_root=runtime, source=source_rel, agent_id="agent")
         drawer = next(item for item in proposal["changes"] if item["target_path"] == source_rel)
-        assert "wiki/wings/previous.md" in drawer["new_text"]
-        assert "wiki/wings/project-alpha.md" in drawer["new_text"]
-        assert 'wings_updated: ["wiki/wings/previous.md", "wiki/wings/project-alpha.md"]' in drawer["new_text"]
+        assert 'wings_updated: ["project-alpha", "wiki/wings/project-alpha.md"]' in drawer["new_text"]
+
+
+def test_drawer_compile_rejects_items_outside_the_wing_topic() -> None:
+    consolidate = load_module()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        vault = root / "vault"
+        runtime = root / "runtime"
+        source_rel = "wiki/drawers/drawer-2026-11-12-alpha.md"
+        write(vault / source_rel, drawer_document())
+        write(
+            vault / "wiki/wings/project-alpha.md",
+            "---\ntitle: Alpha\ntype: wing\ncreated: 2026-11-01\nupdated: 2026-11-01\nstatus: active\n"
+            "topic_keywords: [Alpha, rollout]\n---\n\n## Current State\n- Alpha.\n",
+        )
+        try:
+            consolidate.consolidate(vault_root=vault, runtime_root=runtime, source=source_rel, agent_id="agent")
+        except consolidate.ConsolidationError as exc:
+            assert "mixes topics" in str(exc) and "staging checklist caught" in str(exc), str(exc)
+        else:
+            raise AssertionError("drawer items outside the wing topic_keywords must not be compiled")
+
+        write(vault / source_rel, drawer_document().replace("The staging checklist caught", "The Alpha staging checklist caught"))
+        proposal = consolidate.consolidate(vault_root=vault, runtime_root=runtime, source=source_rel, agent_id="agent")
+        assert any(item["target_path"] == "wiki/wings/project-alpha.md" for item in proposal["changes"])
 
 
 def test_symlinked_wing_drawer_and_lesson_roots_are_rejected() -> None:
@@ -622,7 +645,8 @@ if __name__ == "__main__":
     test_session_source_stale_hash_is_also_rejected()
     test_wing_target_symlink_cannot_read_another_agents_private_file()
     test_decision_target_symlink_cannot_read_another_agents_private_file()
-    test_drawer_wings_updated_preserves_existing_entries()
+    test_drawer_wings_updated_keeps_one_wing_per_drawer()
+    test_drawer_compile_rejects_items_outside_the_wing_topic()
     test_symlinked_wing_drawer_and_lesson_roots_are_rejected()
     test_expired_proposal_does_not_block_fresh_consolidation_and_created_sets_reviewed()
     print("memory_consolidate tests passed")

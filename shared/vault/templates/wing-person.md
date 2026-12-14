@@ -5,6 +5,7 @@ wing_type: person
 created: {{date}}
 updated: {{date}}
 domain: []
+topic_keywords: []
 status: active
 confidence: medium
 relationship: client | mentor | contact | colleague | partner
@@ -18,6 +19,8 @@ tags:
   - wiki/wing
   - wing/person
 ---
+
+<!-- topic_keywords: names that define this wing's topic (repo, service, ticket prefix, product, person). wiki_promote rejects evidence and drawer items that mention none of them, so unrelated topics cannot be mixed in. -->
 
 ## Current State
 

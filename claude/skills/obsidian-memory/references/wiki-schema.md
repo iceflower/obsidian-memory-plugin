@@ -13,8 +13,8 @@ The wiki layer stores accumulated knowledge from sources. It should be linked, s
 | concept | `wiki/concepts/` | `{name}.md` | Methodology, framework, idea |
 | synthesis | `wiki/synthesis/` | `synthesis-{topic}.md` | Cross-source answer or analysis |
 | domain | `wiki/domains/` | `domain-{name}.md` | Map of Content |
-| wing | `wiki/wings/` | `{slug}.md` | Project, environment, or person context and operational decisions |
-| drawer | `wiki/drawers/` | `drawer-{date}-{slug}.md` | Locked 1st-party snapshot of session/correction/done evidence |
+| wing | `wiki/wings/` | `{slug}.md` | Project, environment, or person context and operational decisions; declares its topic in `topic_keywords` |
+| drawer | `wiki/drawers/` | `drawer-{date}-{slug}.md` | Locked 1st-party snapshot of evidence about ONE topic, bound to one wing |
 
 Slug format: lowercase, hyphens instead of spaces, no special characters unless the vault explicitly supports them.
 
@@ -80,6 +80,22 @@ source_collected_at: YYYY-MM-DDTHH:MM
 ```yaml
 entity_type: person | company | tool | product | project | source
 ```
+
+### Wing and Drawer Fields (one drawer = one topic)
+
+```yaml
+# wing
+topic_keywords: ["example-repo", "example-service", "TICKET-"]  # names that define the wing's topic
+# drawer
+wing_target: "wiki/wings/example-service.md"  # the ONE wing it belongs to ("" when it backs a single Core Wiki page)
+wings_updated: ["example-service"]
+topic_keywords: ["example-repo", "example-service", "TICKET-"]  # snapshot of the wing's keywords, or the drawer's own without a wing
+```
+
+- A drawer holds one topic: it is bound to at most one wing and linked from that wing. A page that cites a wing's drawer also links the wing (`0-hop`).
+- Every knowledge item of a drawer (`What Was Done`, `Decisions`, `Discoveries`, `User Feedback`, `Follow-up Tasks`, `Lesson Candidates`, `Source Evidence`) must mention one of its topic keywords. `Session Context`, `Artifacts`, and verbatim logs are not checked.
+- A promotion proposal updates at most one wing; unrelated memory items get their own proposal and drawer.
+- A locked drawer is never rewritten. To split or replace a mixed drawer, create successor drawers with `supersedes: ["[[old-drawer]]"]` and relink the pages; the old drawer stays as history (exempt from these checks, not reusable or newly linkable).
 
 ---
 
@@ -219,10 +235,14 @@ Do not create synthesis just because a question was answered.
 | Index drift | Add missing rows |
 | Duplicate entities | Merge and update references |
 | Provenance gaps | Repair manifest/frontmatter/source links |
+| Mixed drawers (`mixed_drawers`) | Split into single-topic drawers, one per wing, and relink |
+| Drawer cited without its wing (`drawer_wing_bridge_missing`) | Add the `[[wing]]` link, or cite a drawer of the page's own topic |
+| Drawer items outside its topic (`drawer_off_topic_items`) | Move them to the right wing's drawer |
+| Wing without `topic_keywords` (`wing_topic_keywords_missing`) | Declare the wing's topic keywords (human review) |
 
 ## Epistemic Tags & Memory Promotion
 
-When knowledge originates from agent memory (`wiki_promote.py`) rather than external literature (`summary-*`), keep it distinct with inline epistemic tags (`[실측]`, `[함정]`, `[결정]`). Universal facts/pitfalls live in `entities/`/`concepts/`/`synthesis/` (with internal IPs, `*.ts.net` hosts, and emails generalized), project/environment specifics live in `wiki/wings/`, and private-origin evidence (`12-{agent}/`) is frozen into a locked `wiki/drawers/drawer-*.md` snapshot.
+When knowledge originates from agent memory (`wiki_promote.py`) rather than external literature (`summary-*`), keep it distinct with inline epistemic tags (`[실측]`, `[함정]`, `[결정]`). Universal facts/pitfalls live in `entities/`/`concepts/`/`synthesis/` (with internal IPs, `*.ts.net` hosts, and emails generalized), project/environment specifics live in `wiki/wings/`, and private-origin evidence (`12-{agent}/`) is frozen into a locked `wiki/drawers/drawer-*.md` snapshot. Each drawer holds one topic (see Wing and Drawer Fields).
 
 After LINT, log findings if they are useful for future operators.
 

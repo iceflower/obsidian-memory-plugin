@@ -43,7 +43,13 @@ CLI promote propose \
   --json
 ```
 
-Rules enforced by `wiki_promote.py`:
+Here `wiki/wings/example-service.md` declares `topic_keywords: [Kotlin, Kover]`, `Kotlin.md` links `[[example-service]]` and the drawer, and the evidence quote mentions `Kotlin`.
+
+Rules enforced by `wiki_promote.py` (one drawer = one topic first):
+- One proposal = one topic: at most one `wiki/wings/` target, and with `scope=both` every Core Wiki target links that wing (`0-hop`). Group candidates by `topic_wings` (wings whose `topic_keywords` match) and split unrelated items into separate proposals and drawers.
+- The wing declares its topic in frontmatter `topic_keywords`; every evidence quote must mention one of them. A new drawer is bound to that wing (`wing_target`, `wings_updated`, `topic_keywords` snapshot), must be linked from it, and each of its knowledge items, including `--drawer-summary` and `--drawer-file` text, must mention a keyword.
+- A drawer without a wing backs exactly one Core Wiki page and declares its topic with `--topic-keyword` (repeatable).
+- Another wing's drawer cannot be reused or linked from this wing, and a page that newly cites a wing's drawer must also link that wing. Private evidence must already be frozen (`path` + line) in a reused drawer of the same topic.
 - Core Wiki targets reject private IPv4s, `*.ts.net` hosts, and emails (generalize them there; keep specifics in `wiki/wings/` and `wiki/drawers/`). Secrets are rejected everywhere.
 - Private-origin evidence (`12-{agent}/...`) requires a locked `wiki/drawers/drawer-*.md` snapshot linked from the target page.
 - Added wiki content must carry an epistemic tag (`[실측]`, `[함정]`, `[결정]`), and `scope=both` requires a `0-hop` `[[wing-...]]` link inside a Core Wiki target.
@@ -91,7 +97,7 @@ CLI op memory_consolidate --vault "$VAULT" --runtime "$RUNTIME" \
   --agent-id "$AGENT" --source wiki/drawers/drawer-example.md --json
 ```
 
-A drawer may set `wing_target: wiki/wings/example.md`. Without it, the target is derived from the drawer title. The structured `## What Was Done`, `## Discoveries & Insights`, `## Decisions Made`, and `## Lesson Candidates` sections drive deterministic conversion.
+A drawer may set `wing_target: wiki/wings/example.md`. Without it, the target is derived from the drawer title. A drawer already bound to another wing (`wing_target`/`wings_updated`) is never compiled into a second wing, and when the target wing (or the drawer) declares `topic_keywords`, every knowledge item must mention one of them. The structured `## What Was Done`, `## Discoveries & Insights`, `## Decisions Made`, and `## Lesson Candidates` sections drive deterministic conversion.
 
 - Wing and drawer updates are in the same proposal.
 - Decision candidates are appended with `Status: review`; they are not active decisions.
